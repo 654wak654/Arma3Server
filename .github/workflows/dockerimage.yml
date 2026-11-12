@@ -6,15 +6,15 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v1
+    - uses: actions/checkout@v7
     - name: Build the Docker image
       run: docker build . --tag "arma3server:$(date +%s)"
 
   docker-compose:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v1
+    - uses: actions/checkout@v7
     - name: Copy .env file
       run: cp .env.example .env
     - name: Build the Docker image
-      run: docker-compose build
+      run: docker compose build

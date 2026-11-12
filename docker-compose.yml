@@ -1,4 +1,3 @@
-version: '3.8'
 services:
   arma3:
     build: .
@@ -12,5 +11,8 @@ services:
       - './mods:/arma3/mods'
       - './servermods:/arma3/servermods'
       - './keys:/arma3/keys'
+      - 'steamcmd:/steamcmd'
     env_file: .env
     restart: unless-stopped
+volumes:
+  steamcmd:

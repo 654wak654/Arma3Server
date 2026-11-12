@@ -12,7 +12,12 @@ RUN apt-get update \
         lib32gcc-s1 \
         libcurl4 \
         wget \
+        curl \
         ca-certificates \
+        libstdc++6 \
+        libssl3 \
+        libc6 \
+        libavahi-client3 \
     && \
     apt-get remove --purge -y \
     && \
@@ -26,7 +31,9 @@ RUN apt-get update \
     && \
     wget -qO- 'https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz' | tar zxf - -C /steamcmd
 
-ENV ARMA_BINARY=./arma3server
+ENV PYTHONUNBUFFERED=1
+
+ENV ARMA_BINARY=./arma3server_x64
 ENV ARMA_CONFIG=server.cfg
 ENV ARMA_PARAMS=
 ENV ARMA_PROFILE=main
@@ -34,10 +41,13 @@ ENV ARMA_WORLD=empty
 ENV ARMA_LIMITFPS=1000
 ENV ARMA_CDLC=
 ENV HEADLESS_CLIENTS=0
+ENV HEADLESS_CLIENTS_PROFILE="\$profile-hc-\$i"
 ENV PORT=2302
 ENV STEAM_BRANCH=public
 ENV STEAM_BRANCH_PASSWORD=
+ENV STEAM_ADDITIONAL_DEPOT=
 ENV MODS_LOCAL=true
+ENV CLEAR_KEYS=false
 ENV MODS_PRESET=
 ENV SKIP_INSTALL=false
 

@@ -1,6 +1,8 @@
 import os
 import re
+import shutil
 import subprocess
+from string import Template
 
 import local
 import workshop
@@ -17,6 +19,8 @@ def env_defined(key):
 CONFIG_FILE = os.environ["ARMA_CONFIG"]
 KEYS = "/arma3/keys"
 
+if env_defined("CLEAR_KEYS") and os.environ["CLEAR_KEYS"] == "true" and os.path.isdir(KEYS):
+    shutil.rmtree(KEYS)
 if not os.path.isdir(KEYS):
     if os.path.exists(KEYS):
         os.remove(KEYS)
@@ -33,8 +37,28 @@ if os.environ["SKIP_INSTALL"] in ["", "false"]:
         steamcmd.extend(["-beta", os.environ["STEAM_BRANCH"]])
     if env_defined("STEAM_BRANCH_PASSWORD"):
         steamcmd.extend(["-betapassword", os.environ["STEAM_BRANCH_PASSWORD"]])
-    steamcmd.extend(["validate", "+quit"])
+    steamcmd.extend(["validate"])
+    if env_defined("STEAM_ADDITIONAL_DEPOT"):
+        for depot in os.environ["STEAM_ADDITIONAL_DEPOT"].split("|"):
+            depot_parts = depot.split(",")
+            steamcmd.extend(
+                ["+login", os.environ["STEAM_USER"], os.environ["STEAM_PASSWORD"]]
+            )
+            steamcmd.extend(
+                ["+download_depot", "233780", depot_parts[0], depot_parts[1]]
+            )
+    steamcmd.extend(["+quit"])
     subprocess.call(steamcmd)
+
+if env_defined("STEAM_ADDITIONAL_DEPOT"):
+    for depot in os.environ["STEAM_ADDITIONAL_DEPOT"].split("|"):
+        depot_parts = depot.split(",")
+        depot_dir = (
+            f"/steamcmd/linux32/steamapps/content/app_233780/depot_{depot_parts[0]}/"
+        )
+        for file in os.listdir(depot_dir):
+            shutil.copytree(depot_dir + file, "/arma3/", dirs_exist_ok=True)
+            print(f"Moved {file} to /arma3")
 
 # Mods
 
@@ -82,14 +106,19 @@ if clients != 0:
         launch += ' -config="/tmp/arma3.cfg"'
 
     client_launch = launch
-    client_launch += " -client -connect=127.0.0.1"
+    client_launch += " -client -connect=127.0.0.1 -port={}".format(os.environ["PORT"])
     if "password" in config_values:
         client_launch += " -password={}".format(config_values["password"])
 
     for i in range(0, clients):
-        hc_launch = client_launch + ' -name="{}-hc-{}"'.format(
-            os.environ["ARMA_PROFILE"], i
+        hc_template = Template(
+            os.environ["HEADLESS_CLIENTS_PROFILE"]
+        )  # eg. '$profile-hc-$i'
+        hc_name = hc_template.substitute(
+            profile=os.environ["ARMA_PROFILE"], i=i, ii=i + 1
         )
+
+        hc_launch = client_launch + ' -name="{}"'.format(hc_name)
         print("LAUNCHING ARMA CLIENT {} WITH".format(i), hc_launch)
         subprocess.Popen(hc_launch, shell=True)
 
