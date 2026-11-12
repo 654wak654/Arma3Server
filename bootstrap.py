@@ -13,6 +13,7 @@ import urllib.request
 import zlib
 
 ROOT_PATH = Path(__file__).resolve().parent
+TEMP_DIR = ROOT_PATH / ".tmp_bootstrap"
 DEFAULT_META_URL = "https://mts2.mcore.xyz"
 USER_AGENT = "MCo-Server-Bootstrap/2.6"
 
@@ -66,7 +67,7 @@ def encode_url_path(path: str) -> str:
 
 
 def pull_profiles(meta_url: str):
-    temp_archive = Path("/tmp/profiles.7z")
+    temp_archive = TEMP_DIR / "profiles.7z"
     temp_archive.unlink(missing_ok=True)
     url = f"{meta_url.rstrip('/')}/profiles.7z"
 
@@ -128,25 +129,36 @@ def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int]]]:
 def download_and_extract_modfile(base_url: str, rel_path: str):
     archive_rel = f"{rel_path}.7z"
     url = f"{base_url}/{encode_url_path(archive_rel)}"
-    temp_path = Path("/tmp/mods") / archive_rel
-    extract_path = (ROOT_PATH / "mods" / rel_path).parent
+    temp_path = TEMP_DIR / "dl" / archive_rel
+    stage_dir = TEMP_DIR / "ext" / rel_path
+    target_path = ROOT_PATH / "mods" / rel_path
 
     logger.info(f"Downloading '{archive_rel}'...")
     http_download(url, temp_path)
 
     logger.info(f"Extracting '{archive_rel}'...")
-    extract_path.mkdir(parents=True, exist_ok=True)
+    rmtree(stage_dir, ignore_errors=True)
+    stage_dir.mkdir(parents=True, exist_ok=True)
     try:
         run(
-            ["7z", "x", str(temp_path), f"-o{extract_path}", "-aoa"],
+            ["7z", "x", str(temp_path), f"-o{stage_dir}", "-aoa"],
             stdout=DEVNULL,
             check=True,
         )
+        extracted = [
+            p for p in stage_dir.iterdir()
+            if p.is_file() and not p.name.lower().endswith(".chash")
+        ]
+        if len(extracted) != 1:
+            raise RuntimeError(f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}")
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        extracted[0].replace(target_path)
     finally:
         temp_path.unlink(missing_ok=True)
+        rmtree(stage_dir, ignore_errors=True)
 
     if rel_path.endswith(".bikey"):
-        copy2(ROOT_PATH / "mods" / rel_path, ROOT_PATH / "keys")
+        copy2(target_path, ROOT_PATH / "keys")
 
 
 if __name__ == "__main__":
@@ -167,24 +179,27 @@ if __name__ == "__main__":
     )
 
     meta_url = getenv("MCO_META_URL", DEFAULT_META_URL)
+    rmtree(TEMP_DIR, ignore_errors=True)
+    try:
+        # Restore saved server profiles if available
+        pull_profiles(meta_url)
 
-    # Restore saved server profiles if available
-    pull_profiles(meta_url)
+        # Create keys folder
+        (ROOT_PATH / "keys").mkdir(parents=True, exist_ok=True)
 
-    # Create keys folder
-    (ROOT_PATH / "keys").mkdir(parents=True, exist_ok=True)
+        # Fetch manifest and download/extract mods from R2
+        base_url, mod_entries = fetch_manifest(meta_url)
+        logger.info(f"Syncing {len(mod_entries)} mod files from {base_url}...")
 
-    # Fetch manifest and download/extract mods from R2
-    base_url, mod_entries = fetch_manifest(meta_url)
-    logger.info(f"Syncing {len(mod_entries)} mod files from {base_url}...")
-
-    workers = min(8, (os.cpu_count() or 4) * 2)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(download_and_extract_modfile, base_url, rel_path)
-            for rel_path, _ in mod_entries
-        ]
-        for future in as_completed(futures):
-            future.result()
+        workers = min(8, (os.cpu_count() or 4) * 2)
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [
+                executor.submit(download_and_extract_modfile, base_url, rel_path)
+                for rel_path, _ in mod_entries
+            ]
+            for future in as_completed(futures):
+                future.result()
+    finally:
+        rmtree(TEMP_DIR, ignore_errors=True)
 
     logger.info("Bootstrap complete.")
