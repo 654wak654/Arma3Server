@@ -1,21 +1,39 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from logging import FileHandler, Formatter, StreamHandler, getLogger
+import http.client
 import os
-from os import getenv
-from pathlib import Path
-from shutil import copy2, copyfileobj, rmtree
-from subprocess import DEVNULL, run
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
-import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from logging import FileHandler, Formatter, StreamHandler, getLogger
+from os import getenv
+from pathlib import Path
+from shutil import copy2, copyfileobj, disk_usage, rmtree
+from subprocess import DEVNULL, run
 
 ROOT_PATH = Path(__file__).resolve().parent
 TEMP_DIR = ROOT_PATH / ".tmp_bootstrap"
 DEFAULT_META_URL = "https://mts2.mcore.xyz"
 USER_AGENT = "MCo-Server-Bootstrap/2.6"
+
+_tls = threading.local()
+_conns_lock = threading.Lock()
+_all_conns: list[http.client.HTTPConnection] = []
+
+
+def _resolve_dl_dir() -> Path:
+    shm = Path("/dev/shm")
+    try:
+        if shm.is_dir() and disk_usage(shm).free >= 4 * 1024**3:
+            return shm / ".tmp_bootstrap"
+    except OSError:
+        pass
+    return TEMP_DIR
+
+
+DL_DIR = _resolve_dl_dir()
 
 logger = getLogger("bootstrap_logger")
 logger.setLevel("INFO")
@@ -39,17 +57,119 @@ def load_env(env_path: Path):
         os.environ.setdefault(key.strip(), value)
 
 
+def _get_conn(scheme: str, netloc: str) -> tuple[http.client.HTTPConnection, bool]:
+    conns = getattr(_tls, "conns", None)
+    if conns is None:
+        conns = {}
+        _tls.conns = conns
+    key = (scheme, netloc)
+    conn = conns.get(key)
+    if conn is not None:
+        return conn, True
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(netloc, timeout=60)
+    elif scheme == "http":
+        conn = http.client.HTTPConnection(netloc, timeout=60)
+    else:
+        raise ValueError(f"Unsupported URL scheme: {scheme}")
+    conns[key] = conn
+    with _conns_lock:
+        _all_conns.append(conn)
+    return conn, False
+
+
+def _drop_conn(scheme: str, netloc: str, conn: http.client.HTTPConnection):
+    conns = getattr(_tls, "conns", None)
+    if conns is not None and conns.get((scheme, netloc)) is conn:
+        conns.pop((scheme, netloc), None)
+    try:
+        conn.close()
+    except (OSError, http.client.HTTPException):
+        pass
+
+
+def _close_all_conns():
+    with _conns_lock:
+        conns = list(_all_conns)
+        _all_conns.clear()
+    for conn in conns:
+        try:
+            conn.close()
+        except (OSError, http.client.HTTPException):
+            pass
+
+
 def http_download(url: str, dest: Path | None = None) -> bytes | None:
+    headers = {"User-Agent": USER_AGENT, "Connection": "keep-alive"}
     for attempt in range(1, 4):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                if dest is None:
-                    return resp.read()
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with dest.open("wb") as out:
-                    copyfileobj(resp, out, length=131072)
-                return None
+            current_url = url
+            for _ in range(6):
+                parsed = urllib.parse.urlsplit(current_url)
+                scheme = parsed.scheme.lower()
+                netloc = parsed.netloc
+                if not scheme or not netloc:
+                    raise ValueError(f"Invalid URL: {current_url}")
+                target = parsed.path or "/"
+                if parsed.query:
+                    target = f"{target}?{parsed.query}"
+
+                conn, reused = _get_conn(scheme, netloc)
+                try:
+                    conn.request("GET", target, headers=headers)
+                    resp = conn.getresponse()
+                except Exception:
+                    _drop_conn(scheme, netloc, conn)
+                    if not reused:
+                        raise
+                    conn, _ = _get_conn(scheme, netloc)
+                    try:
+                        conn.request("GET", target, headers=headers)
+                        resp = conn.getresponse()
+                    except Exception:
+                        _drop_conn(scheme, netloc, conn)
+                        raise
+
+                try:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        location = resp.getheader("Location")
+                        resp.read()
+                        if resp.will_close:
+                            _drop_conn(scheme, netloc, conn)
+                        if location:
+                            current_url = urllib.parse.urljoin(current_url, location)
+                            continue
+
+                    if resp.status < 200 or resp.status >= 300:
+                        resp.read()
+                        if resp.will_close:
+                            _drop_conn(scheme, netloc, conn)
+                        raise urllib.error.HTTPError(
+                            current_url, resp.status, resp.reason, resp.headers, None
+                        )
+
+                    if dest is None:
+                        data = resp.read()
+                        if resp.will_close:
+                            _drop_conn(scheme, netloc, conn)
+                        return data
+
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    with dest.open("wb") as out:
+                        copyfileobj(resp, out, length=131072)
+                    if resp.length:
+                        raise http.client.IncompleteRead(b"", resp.length)
+                    if resp.will_close:
+                        _drop_conn(scheme, netloc, conn)
+                    return None
+                except urllib.error.HTTPError:
+                    raise
+                except Exception:
+                    _drop_conn(scheme, netloc, conn)
+                    if dest is not None:
+                        dest.unlink(missing_ok=True)
+                    raise
+            raise RuntimeError(f"Too many redirects for '{url}'")
         except urllib.error.HTTPError as err:
             if err.code == 404 or attempt == 3:
                 raise
@@ -60,6 +180,7 @@ def http_download(url: str, dest: Path | None = None) -> bytes | None:
                 raise
             logger.warning(f"Download retry {attempt}/3 for '{url}': {err}")
             time.sleep(attempt * 2)
+    return None
 
 
 def encode_url_path(path: str) -> str:
@@ -67,7 +188,7 @@ def encode_url_path(path: str) -> str:
 
 
 def pull_profiles(meta_url: str):
-    temp_archive = TEMP_DIR / "profiles.7z"
+    temp_archive = DL_DIR / "profiles.7z"
     temp_archive.unlink(missing_ok=True)
     url = f"{meta_url.rstrip('/')}/profiles.7z"
 
@@ -129,7 +250,7 @@ def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int]]]:
 def download_and_extract_modfile(base_url: str, rel_path: str):
     archive_rel = f"{rel_path}.7z"
     url = f"{base_url}/{encode_url_path(archive_rel)}"
-    temp_path = TEMP_DIR / "dl" / archive_rel
+    temp_path = DL_DIR / "dl" / archive_rel
     stage_dir = TEMP_DIR / "ext" / rel_path
     target_path = ROOT_PATH / "mods" / rel_path
 
@@ -145,6 +266,7 @@ def download_and_extract_modfile(base_url: str, rel_path: str):
             stdout=DEVNULL,
             check=True,
         )
+        temp_path.unlink(missing_ok=True)
         extracted = [
             p for p in stage_dir.iterdir()
             if p.is_file() and not p.name.lower().endswith(".chash")
@@ -179,6 +301,7 @@ if __name__ == "__main__":
     )
 
     meta_url = getenv("MCO_META_URL", DEFAULT_META_URL)
+    rmtree(DL_DIR, ignore_errors=True)
     rmtree(TEMP_DIR, ignore_errors=True)
     try:
         # Restore saved server profiles if available
@@ -200,6 +323,8 @@ if __name__ == "__main__":
             for future in as_completed(futures):
                 future.result()
     finally:
+        _close_all_conns()
+        rmtree(DL_DIR, ignore_errors=True)
         rmtree(TEMP_DIR, ignore_errors=True)
 
     logger.info("Bootstrap complete.")
