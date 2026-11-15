@@ -1,7 +1,7 @@
 services:
   arma3:
     build: .
-    image: synixebrett/arma3server
+    image: ghcr.io/654wak654/arma3server:master
     platform: linux/amd64
     container_name: arma3
     network_mode: host

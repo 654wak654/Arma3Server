@@ -1,7 +1,7 @@
 FROM debian:bookworm-slim
 
 LABEL maintainer="Brett - github.com/brettmayson"
-LABEL org.opencontainers.image.source=https://github.com/brettmayson/arma3server
+LABEL org.opencontainers.image.source=https://github.com/654wak654/Arma3Server
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN apt-get update \
