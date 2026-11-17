@@ -38,7 +38,10 @@ DL_DIR = _resolve_dl_dir()
 logger = getLogger("bootstrap_logger")
 logger.setLevel("INFO")
 formatter = Formatter("[%(asctime)s] %(message)s")
-for handler in (FileHandler(ROOT_PATH / "bootstrap_logs.txt"), StreamHandler(sys.stdout)):
+for handler in (
+    FileHandler(ROOT_PATH / "bootstrap_logs.txt"),
+    StreamHandler(sys.stdout),
+):
     handler.setFormatter(formatter)
     logger.addHandler(handler)
 
@@ -219,7 +222,9 @@ def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int]]]:
     raw = http_download(f"{meta_url.rstrip('/')}/modfiles.dbzip")
     text = zlib.decompress(raw).decode("utf-8")
     if text == "bip":
-        raise RuntimeError("Mod repository is currently updating ('bip'); aborting bootstrap.")
+        raise RuntimeError(
+            "Mod repository is currently updating ('bip'); aborting bootstrap."
+        )
 
     lines = text.splitlines()
     headers = {}
@@ -235,7 +240,7 @@ def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int]]]:
         raise RuntimeError("Manifest missing baseUrl header")
 
     entries = []
-    for line in lines[idx + 1:]:
+    for line in lines[idx + 1 :]:
         if not line:
             continue
         parts = line.split("\t")
@@ -268,11 +273,14 @@ def download_and_extract_modfile(base_url: str, rel_path: str):
         )
         temp_path.unlink(missing_ok=True)
         extracted = [
-            p for p in stage_dir.iterdir()
+            p
+            for p in stage_dir.iterdir()
             if p.is_file() and not p.name.lower().endswith(".chash")
         ]
         if len(extracted) != 1:
-            raise RuntimeError(f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}")
+            raise RuntimeError(
+                f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}"
+            )
         target_path.parent.mkdir(parents=True, exist_ok=True)
         extracted[0].replace(target_path)
     finally:
