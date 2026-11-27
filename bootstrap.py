@@ -218,7 +218,7 @@ def pull_profiles(meta_url: str):
     logger.info("Restored configs/profiles from profiles.7z.")
 
 
-def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int]]]:
+def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int, bool]]]:
     raw = http_download(f"{meta_url.rstrip('/')}/modfiles.dbzip")
     text = zlib.decompress(raw).decode("utf-8")
     if text == "bip":
@@ -246,46 +246,54 @@ def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int]]]:
         parts = line.split("\t")
         rel_path = parts[0]
         if rel_path.startswith("@"):
-            entries.append((rel_path, int(parts[2])))
+            raw_size = int(parts[1])
+            compressed_size = int(parts[2])
+            entries.append((rel_path, compressed_size, raw_size == compressed_size))
 
     entries.sort(key=lambda item: item[1], reverse=True)
     return base_url, entries
 
 
-def download_and_extract_modfile(base_url: str, rel_path: str):
-    archive_rel = f"{rel_path}.7z"
-    url = f"{base_url}/{encode_url_path(archive_rel)}"
-    temp_path = DL_DIR / "dl" / archive_rel
-    stage_dir = TEMP_DIR / "ext" / rel_path
+def download_and_extract_modfile(base_url: str, rel_path: str, is_raw: bool):
     target_path = ROOT_PATH / "mods" / rel_path
 
-    logger.info(f"Downloading '{archive_rel}'...")
-    http_download(url, temp_path)
+    if is_raw:
+        url = f"{base_url}/{encode_url_path(rel_path)}"
+        logger.info(f"Downloading '{rel_path}'...")
+        http_download(url, target_path)
+    else:
+        archive_rel = f"{rel_path}.7z"
+        url = f"{base_url}/{encode_url_path(archive_rel)}"
+        temp_path = DL_DIR / "dl" / archive_rel
+        stage_dir = TEMP_DIR / "ext" / rel_path
 
-    logger.info(f"Extracting '{archive_rel}'...")
-    rmtree(stage_dir, ignore_errors=True)
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        run(
-            ["7z", "x", str(temp_path), f"-o{stage_dir}", "-aoa"],
-            stdout=DEVNULL,
-            check=True,
-        )
-        temp_path.unlink(missing_ok=True)
-        extracted = [
-            p
-            for p in stage_dir.iterdir()
-            if p.is_file() and not p.name.lower().endswith(".chash")
-        ]
-        if len(extracted) != 1:
-            raise RuntimeError(
-                f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}"
-            )
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        extracted[0].replace(target_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
+        logger.info(f"Downloading '{archive_rel}'...")
+        http_download(url, temp_path)
+
+        logger.info(f"Extracting '{archive_rel}'...")
         rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            run(
+                ["7z", "x", str(temp_path), f"-o{stage_dir}", "-aoa"],
+                stdout=DEVNULL,
+                check=True,
+            )
+            temp_path.unlink(missing_ok=True)
+            extracted = [
+                p
+                for p in stage_dir.iterdir()
+                if p.is_file() and not p.name.lower().endswith(".chash")
+            ]
+            if len(extracted) != 1:
+                raise RuntimeError(
+                    f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}"
+                )
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            extracted[0].replace(target_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+            rmtree(stage_dir, ignore_errors=True)
 
     if rel_path.endswith(".bikey"):
         copy2(target_path, ROOT_PATH / "keys")
@@ -325,8 +333,13 @@ if __name__ == "__main__":
         workers = min(8, (os.cpu_count() or 4) * 2)
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = [
-                executor.submit(download_and_extract_modfile, base_url, rel_path)
-                for rel_path, _ in mod_entries
+                executor.submit(
+                    download_and_extract_modfile,
+                    base_url,
+                    rel_path,
+                    is_raw,
+                )
+                for rel_path, _, is_raw in mod_entries
             ]
             for future in as_completed(futures):
                 future.result()
