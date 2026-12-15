@@ -6,6 +6,7 @@
   let terrainCanvas = null;
   let state = null;
   let layerMode = "BOTH"; // BOTH | TRUTH | FOW
+  let sidebarTab = "FEED"; // FEED | EVENTS
 
   // Camera state in world meters
   const cam = { x: 15360, y: 15360, scale: 0.03 };
@@ -493,6 +494,56 @@
       feed.appendChild(card);
     }
 
+    // Live Event Log Tab
+    const evLogs = [...(state.event_log || [])].reverse();
+    const relays = state.pending_relays || [];
+    const tabBtn = document.getElementById("tabEventsBtn");
+    if (tabBtn) {
+      tabBtn.textContent = relays.length > 0 ? `EVENTS (${evLogs.length} · ${relays.length} TX)` : `EVENTS (${evLogs.length})`;
+    }
+    const evList = document.getElementById("eventList");
+    if (evList) {
+      evList.textContent = "";
+      for (const r of relays) {
+        const rb = document.createElement("div");
+        rb.className = "relay-banner mono";
+        rb.textContent = `TX IN FLIGHT: G${r.from_gid} (${r.faction}/${r.tier}) — ${r.kind} · ETA ${r.eta_s}s`;
+        evList.appendChild(rb);
+      }
+      if (evLogs.length === 0 && relays.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.style.padding = "12px 4px";
+        empty.textContent = "No live battlefield events recorded yet.";
+        evList.appendChild(empty);
+      }
+      for (const ev of evLogs) {
+        const row = document.createElement("div");
+        row.className = `ev-row cat-${ev.cat || "INFO"}${ev.pos ? " clickable" : ""}`;
+        if (ev.pos) {
+          row.title = `Click to pan map to [${ev.pos[0]}, ${ev.pos[1]}]`;
+          row.onclick = () => {
+            cam.x = ev.pos[0];
+            cam.y = ev.pos[1];
+            if (cam.scale < 0.08) cam.scale = 0.12;
+            draw();
+          };
+        }
+        const tSpan = document.createElement("span");
+        tSpan.className = "mono muted";
+        tSpan.textContent = fmtTime(ev.t);
+        const cSpan = document.createElement("span");
+        cSpan.className = "ev-cat mono";
+        cSpan.textContent = ev.cat || "INFO";
+        const mSpan = document.createElement("span");
+        mSpan.textContent = ev.text || "";
+        row.appendChild(tSpan);
+        row.appendChild(cSpan);
+        row.appendChild(mSpan);
+        evList.appendChild(row);
+      }
+    }
+
     draw();
   }
 
@@ -513,6 +564,14 @@
       layerMode = btn.dataset.layer;
       document.querySelectorAll("[data-layer]").forEach((b) => b.classList.toggle("active", b === btn));
       draw();
+    };
+  });
+  document.querySelectorAll("[data-tab]").forEach((btn) => {
+    btn.onclick = () => {
+      sidebarTab = btn.dataset.tab;
+      document.querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("active", b === btn));
+      document.getElementById("feedList").classList.toggle("hidden", sidebarTab !== "FEED");
+      document.getElementById("eventList").classList.toggle("hidden", sidebarTab !== "EVENTS");
     };
   });
   document.getElementById("modelSel").onchange = (e) => {

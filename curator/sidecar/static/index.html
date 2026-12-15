@@ -64,7 +64,10 @@
 
     <aside class="sidebar">
       <div class="panel-hdr">
-        <h2>Commander Feed</h2>
+        <div class="seg" role="tablist" aria-label="Sidebar View">
+          <button data-tab="FEED" class="active">AI FEED</button>
+          <button data-tab="EVENTS" id="tabEventsBtn">EVENTS</button>
+        </div>
         <span class="mono muted" id="evalSummary">0 props</span>
       </div>
 
@@ -74,6 +77,7 @@
       </form>
 
       <div id="feedList" class="feed-list scroller"></div>
+      <div id="eventList" class="event-list scroller hidden"></div>
     </aside>
   </main>
 

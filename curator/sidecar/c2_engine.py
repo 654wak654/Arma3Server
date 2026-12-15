@@ -81,7 +81,9 @@ class C2Engine:
         self.pending_los_commands: list[dict[str, Any]] = []
         self._seq = 0
         self._last_contact_relay_by_gid: dict[int, float] = {}
+        self._last_isolated_log_by_gid: dict[int, float] = {}
         self._pending_blasts: dict[str, dict[str, Any]] = {}
+        self.last_step_logs: list[dict[str, Any]] = []
 
     def reset(self, seed: int | None = None) -> None:
         if seed is not None:
@@ -91,7 +93,9 @@ class C2Engine:
         self.comms_links.clear()
         self.pending_los_commands.clear()
         self._last_contact_relay_by_gid.clear()
+        self._last_isolated_log_by_gid.clear()
         self._pending_blasts.clear()
+        self.last_step_logs.clear()
         self._seq = 0
 
     def _next_id(self, prefix: str) -> str:
@@ -189,6 +193,7 @@ class C2Engine:
         """Advance C2 timers on CBA_missionTime, process signals, and return newly delivered intel."""
         now = self.wm.mission_time
         delivered_now: list[CommanderIntelItem] = []
+        self.last_step_logs = []
 
         # 1. Inspect signals (blasts, shots, OOB sweep)
         for sig in signals:
@@ -220,12 +225,24 @@ class C2Engine:
             grp = self.wm.groups.get(rel.from_gid)
             if grp is None or not self.group_can_reach_command(grp):
                 rel.cancelled = True
+                self.last_step_logs.append({
+                    "t": now,
+                    "cat": "RELAY",
+                    "text": f"Relay cancelled: G{rel.from_gid} ({rel.faction}) lost comms/RTO before transmitting",
+                    "pos": rel.raw_pos[:2],
+                })
                 continue
             if now >= rel.deliver_at:
                 rel.delivered = True
                 # LOW-tier under heavy fire has a small chance of a garbled/dropped call
                 if rel.tier == "LOW" and grp.combat_effective < grp.start_count and self.rng.random() < 0.20:
                     rel.cancelled = True
+                    self.last_step_logs.append({
+                        "t": now,
+                        "cat": "RELAY",
+                        "text": f"Relay dropped: G{rel.from_gid} ({rel.faction}) call garbled under heavy fire",
+                        "pos": grp.pos[:2],
+                    })
                     continue
                 item = self._materialize_intel(rel, grp, now)
                 self.commander_inbox.append(item)
@@ -293,12 +310,29 @@ class C2Engine:
             if (now - last_t) < 45.0:
                 continue
             if not self.group_can_reach_command(g):
+                if (now - self._last_isolated_log_by_gid.get(g.gid, -999.0)) >= 60.0:
+                    self._last_isolated_log_by_gid[g.gid] = now
+                    best_iso = max(confirmed, key=lambda p: p["knows"])
+                    place = self.wm.atlas.describe_pos(g.pos[0], g.pos[1]) if self.wm.atlas else ""
+                    self.last_step_logs.append({
+                        "t": now,
+                        "cat": "CONTACT",
+                        "text": f"G{g.gid} ({g.faction}, {g.radio_tier}) spotted {best_iso['target']} (knows={best_iso['knows']:.1f}) {('near ' + place + ' ') if place else ''}— no comms to call HQ",
+                        "pos": [round(g.pos[0]), round(g.pos[1])],
+                    })
                 continue
 
             self._last_contact_relay_by_gid[g.gid] = now
             best = max(confirmed, key=lambda p: p["knows"])
             lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
             delay = self.rng.uniform(lo, hi)
+            place = self.wm.atlas.describe_pos(g.pos[0], g.pos[1]) if self.wm.atlas else ""
+            self.last_step_logs.append({
+                "t": now,
+                "cat": "RELAY",
+                "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) spotted {best['target']} {('near ' + place + ' ') if place else ''}— calling HQ (ETA {int(delay)}s)",
+                "pos": [round(g.pos[0]), round(g.pos[1])],
+            })
 
             # Request live dynamic SR ridge LOS from moving patrols/reserves so it's recorded for replay
             los_req_id = ""
@@ -363,6 +397,7 @@ class C2Engine:
         if best_obs is None:
             return
         lo, hi = RELAY_DELAYS.get(best_obs.tier, (25.0, 45.0))
+        delay = self.rng.uniform(lo, hi)
         rid = self._next_id("blst")
         self.pending_relays[rid] = PendingRelay(
             relay_id=rid,
@@ -370,13 +405,19 @@ class C2Engine:
             faction=best_obs.faction,
             tier=best_obs.tier,
             started_at=now,
-            deliver_at=now + self.rng.uniform(lo, hi),
+            deliver_at=now + delay,
             raw_pos=bpos,
             engine_error=max(80.0, best_dist * 0.12),
             target_count_true=0,
             kind=f"blast_observed:{best_reason}",
             origin=best_obs.origin,
         )
+        self.last_step_logs.append({
+            "t": now,
+            "cat": "RELAY",
+            "text": f"G{best_obs.gid} ({best_obs.faction}, {best_obs.radio_tier}/{best_obs.tier}) detected blast ({best_reason}) — calling HQ (ETA {int(delay)}s)",
+            "pos": [round(bpos[0]), round(bpos[1])],
+        })
         self._raise_nearby_jumpiness(bpos, best_obs.faction, 2200.0, "JUMPY")
 
     def _process_shot(self, sdata: dict[str, Any], now: float) -> None:
@@ -399,6 +440,7 @@ class C2Engine:
                 continue
             self._last_contact_relay_by_gid[g.gid] = now
             lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
+            delay = self.rng.uniform(lo, hi)
             rid = self._next_id("acou")
             self.pending_relays[rid] = PendingRelay(
                 relay_id=rid,
@@ -406,13 +448,19 @@ class C2Engine:
                 faction=g.faction,
                 tier=g.tier,
                 started_at=now,
-                deliver_at=now + self.rng.uniform(lo, hi),
+                deliver_at=now + delay,
                 raw_pos=spos,
                 engine_error=max(150.0, d * 0.35),
                 target_count_true=0,
                 kind="acoustic_fire",
                 origin=g.origin,
             )
+            self.last_step_logs.append({
+                "t": now,
+                "cat": "RELAY",
+                "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) heard gunfire ({int(d)}m) — calling HQ (ETA {int(delay)}s)",
+                "pos": [round(spos[0]), round(spos[1])],
+            })
             break
 
     def _materialize_intel(self, rel: PendingRelay, grp: GroupState, now: float) -> CommanderIntelItem:

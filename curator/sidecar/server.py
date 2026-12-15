@@ -64,9 +64,25 @@ class CuratorApp:
         self.last_arma_wall = 0.0
         self.ext_stats: dict[str, Any] = {"ext": "", "sent": 0, "dropped": 0}
         self.command_queue: collections.deque[dict[str, Any]] = collections.deque(maxlen=64)
+        self.event_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
         self.sse_clients: list[queue.Queue[str]] = []
         self._llm_busy = False
         self._resync_requested_on_boot = False
+
+    def log_event(self, cat: str, text: str, pos: list[Any] | None = None, t: float | None = None) -> None:
+        p2 = [round(float(pos[0])), round(float(pos[1]))] if (pos and len(pos) >= 2) else None
+        self.event_log.append({
+            "t": round(float(self.wm.mission_time if t is None else t), 1),
+            "cat": cat,
+            "text": text,
+            "pos": p2,
+        })
+
+    def _place_suffix(self, pos: list[Any] | None) -> str:
+        if not pos or len(pos) < 2 or self.wm.atlas is None:
+            return ""
+        desc = self.wm.atlas.describe_pos(float(pos[0]), float(pos[1]))
+        return f" near {desc}" if desc else ""
 
     def broadcast_sse(self, event_name: str, data: dict[str, Any]) -> None:
         msg = f"event: {event_name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
@@ -138,19 +154,67 @@ class CuratorApp:
             new_intel = self.c2.step(signals)
             transitions = self.fsm.update(new_intel, signals)
 
+            # Populate live UI event log from raw signals, C2 relays, FSM transitions, and stand-downs
+            for sig in signals:
+                st = sig.get("type", "")
+                sd = sig.get("data") or {}
+                spos = sd.get("pos")
+                if st == "scan_done":
+                    en = sum(1 for g in self.wm.groups.values() if g.side in ("EAST", "GUER", "INDEP") and g.combat_effective > 0)
+                    cv = sum(1 for g in self.wm.groups.values() if g.side == "CIV" and g.count > 0)
+                    self.log_event("SCAN", f"Scan complete: {en} enemy groups, {cv} civ groups, {len(self.wm.sites)} sites", t=sig.get("t"))
+                elif st == "unit_killed":
+                    gid = sd.get("gid", -1)
+                    who = sd.get("name") if sd.get("player") else f"G{gid} ({sd.get('side', '?')})"
+                    by = " by player" if sd.get("k_player") else (f" by {sd.get('k_side')}" if sd.get("k_side") else "")
+                    self.log_event("KILL", f"{who} killed{by}{self._place_suffix(spos)}", spos, sig.get("t"))
+                elif st == "civ_killed":
+                    by = " by player" if sd.get("k_player") else ""
+                    self.log_event("CIV_KILL", f"Civilian killed{by}{self._place_suffix(spos)}", spos, sig.get("t"))
+                elif st == "blast":
+                    cls = sd.get("cls", "vehicle/object")
+                    self.log_event("BLAST", f"Explosion ({cls}){self._place_suffix(spos)}", spos, sig.get("t"))
+                elif st == "shot":
+                    if sd.get("player"):
+                        tag = "heavy" if sd.get("heavy") else ("suppressed" if sd.get("sup") else "loud")
+                        self.log_event("SHOT", f"WEST {tag} gunfire{self._place_suffix(spos)}", spos, sig.get("t"))
+                    else:
+                        gid = sd.get("gid", -1)
+                        grp = self.wm.groups.get(int(gid)) if gid is not None else None
+                        fac = grp.faction if grp else sd.get("side", "AI")
+                        self.log_event("SHOT", f"G{gid} ({fac}) fired{self._place_suffix(spos)}", spos, sig.get("t"))
+                elif st == "ace_uncon":
+                    self.log_event("ACE", f"{sd.get('name', 'Player')} {'unconscious' if sd.get('state') else 'conscious'}{self._place_suffix(spos)}", spos, sig.get("t"))
+                elif st == "zeus_edit":
+                    self.log_event("ZEUS", f"Zeus {sd.get('act', 'edit')} {sd.get('cls') or ('G' + str(sd.get('gid', '')))}{self._place_suffix(spos)}", spos, sig.get("t"))
+                elif st == "task_resolved":
+                    tk = sig.get("task") or {}
+                    self.log_event("TASK", f"Task {tk.get('state', '')}: {tk.get('title') or tk.get('id', '')}", tk.get("pos"), sig.get("t"))
+
+            for clog in self.c2.last_step_logs:
+                self.log_event(clog["cat"], clog["text"], clog.get("pos"), clog.get("t"))
+
             for tr in transitions:
                 self.recorder.write("fsm_transition", self.wm.mission_time, {"transition": tr, "state": self.fsm.state})
+                self.log_event("FSM", f"Posture: {tr}")
             for it in new_intel:
                 self.recorder.write("c2_intel", it.t, asdict(it))
+                self.log_event("FOW", it.distorted_text, it.reported_pos, it.t)
 
             # Combat-intensity-scaled stand-down recovery (3.5m..30m quiet -> AWARE + resume patrol/garrison)
             if any(sig.get("type") == "oob_sweep_done" for sig in signals):
                 for sd in self.wm.collect_due_stand_downs():
-                    self.recorder.write("stand_down", self.wm.mission_time, {**sd, "executed": self.fsm.mode in ("ASSISTANT", "AUTO")})
-                    if self.fsm.mode in ("ASSISTANT", "AUTO"):
+                    executed = self.fsm.mode in ("ASSISTANT", "AUTO")
+                    self.recorder.write("stand_down", self.wm.mission_time, {**sd, "executed": executed})
+                    self.log_event(
+                        "STAND_DOWN",
+                        f"G{sd['group_id']} stand-down ({round(sd['quiet_s']/60, 1)}m quiet, intensity={sd['intensity']}) -> AWARE {sd['duty']}{'' if executed else ' [shadow]'}",
+                        sd.get("home_pos"),
+                    )
+                    if executed:
                         aid = f"sd_{sd['group_id']}_{int(self.wm.mission_time)}"
                         self.command_queue.append({
-                            "op": "exec",
+                            "op": "action",
                             "action_id": aid,
                             "snapshot_id": self.wm.snapshot_id,
                             "t": self.wm.mission_time,
@@ -275,6 +339,7 @@ class CuratorApp:
             note = {"t": round(self.wm.mission_time, 1), "author": author, "text": text}
             self.fsm.director_notes.append(note)
             self.recorder.write("director_note", self.wm.mission_time, note)
+            self.log_event("ZEUS", f"Note ({author}): {text}")
             should_wake = (self.fsm.mode != "PAUSED") and (not self._llm_busy) and (self.fsm.state not in ("STAGING", "CONCLUDED"))
             if should_wake:
                 self._llm_busy = True
@@ -375,6 +440,18 @@ class CuratorApp:
                 "sites": [asdict(s) for s in self.wm.sites.values()],
                 "comms_links": self.c2.comms_links,
                 "fow_intel": [asdict(it) for it in self.c2.commander_inbox[-20:]],
+                "pending_relays": [
+                    {
+                        "from_gid": r.from_gid,
+                        "faction": r.faction,
+                        "tier": r.tier,
+                        "kind": r.kind,
+                        "eta_s": max(0, int(round(r.deliver_at - self.wm.mission_time))),
+                    }
+                    for r in self.c2.pending_relays.values()
+                    if not r.cancelled and not r.delivered
+                ],
+                "event_log": list(self.event_log)[-80:],
                 "proposals": [asdict(pr) for pr in self.fsm.proposals[-40:]],
                 "bookmarks": self.fsm.bookmarks[-30:],
                 "director_notes": self.fsm.director_notes[-10:],
