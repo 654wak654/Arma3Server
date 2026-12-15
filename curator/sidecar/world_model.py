@@ -31,9 +31,10 @@ def perception_seen_age(p: dict[str, Any], now: float) -> float:
     return now - last_seen
 
 
-def is_fresh_visual(p: dict[str, Any], now: float, max_age: float) -> bool:
+def is_fresh_visual(p: dict[str, Any], now: float, max_age: float, max_err: float = 25.0) -> bool:
     age = perception_seen_age(p, now)
-    return 0.0 <= age <= max_age
+    err = float(p.get("pos_error", 0.0))
+    return (0.0 <= age <= max_age) and (err < max_err)
 
 
 @dataclass
@@ -290,16 +291,23 @@ class WorldModel:
         clusters: list[list[GroupState]] = []
         for g in enemy_grps:
             placed = False
+            g_looter = ("IND_L_F" in g.faction.upper()) or ("LOOTER" in g.faction.upper())
             for cl in clusters:
                 cx = sum(m.start_pos[0] for m in cl) / len(cl)
                 cy = sum(m.start_pos[1] for m in cl) / len(cl)
-                if math.hypot(g.start_pos[0] - cx, g.start_pos[1] - cy) <= 220.0 and cl[0].faction == g.faction:
+                cl_looter = ("IND_L_F" in cl[0].faction.upper()) or ("LOOTER" in cl[0].faction.upper())
+                if (
+                    math.hypot(g.start_pos[0] - cx, g.start_pos[1] - cy) <= 220.0
+                    and cl[0].side == g.side
+                    and g_looter == cl_looter
+                ):
                     cl.append(g)
                     placed = True
                     break
             if not placed:
                 clusters.append([g])
 
+        tier_rank = {"LOW": 0, "NORM": 1, "HIGH": 2, "SUPER": 3}
         new_sites: dict[str, SiteCluster] = {}
         for idx, cl in enumerate(clusters, start=1):
             cx = sum(m.start_pos[0] for m in cl) / len(cl)
@@ -309,7 +317,11 @@ class WorldModel:
             label = self.atlas.describe_pos(cx, cy) if self.atlas else f"Site {idx}"
             start_str = sum(m.start_count for m in cl)
             cur_str = sum(m.combat_effective for m in cl)
-            tier = cl[0].tier
+            tier = max((m.tier for m in cl), key=lambda t: tier_rank.get(t, 1))
+            fac_counts: dict[str, int] = {}
+            for m in cl:
+                fac_counts[m.faction] = fac_counts.get(m.faction, 0) + m.start_count
+            dom_fac = max(fac_counts, key=lambda f: fac_counts[f])
 
             prev = prev_sites.get(sid)
             if prev is not None:
@@ -329,7 +341,7 @@ class WorldModel:
                     site_id=sid,
                     name=label,
                     pos=[round(cx, 1), round(cy, 1), round(cz, 1)],
-                    faction=cl[0].faction,
+                    faction=dom_fac,
                     tier=tier,
                     gids=[m.gid for m in cl],
                     start_strength=start_str,
@@ -689,7 +701,7 @@ class WorldModel:
                 p for p in existing.perceptions
                 if p["knows"] >= 1.5 and is_fresh_visual(p, now, 45.0)
             ]
-            if active_percep or existing.lambs_contact_until > now:
+            if active_percep:
                 min_d = 9999.0
                 for p in active_percep:
                     tp = p.get("pos_asl")
@@ -761,9 +773,7 @@ class WorldModel:
                 continue
             if (now - g.last_stand_down) < 120.0:
                 continue
-            # Never stand down while still perceiving or in LAMBS contact
-            if g.lambs_contact_until > (now - 30.0):
-                continue
+            # Never stand down while still having fresh visual perception of players
             if any(
                 p["knows"] >= 1.5 and is_fresh_visual(p, now, 60.0)
                 for p in g.perceptions

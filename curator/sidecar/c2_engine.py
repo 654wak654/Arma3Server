@@ -157,7 +157,7 @@ class C2Engine:
         return False, "out_of_range"
 
     def group_can_reach_command(self, g: GroupState) -> bool:
-        """BFS over same-faction comms graph: reaches LR node, or local SR cluster if faction has no LR."""
+        """BFS over comms graph: reaches LR node, or local SR cluster if faction has no LR."""
         if g.combat_effective <= 0:
             return False
         fac_u = g.faction.upper()
@@ -166,18 +166,21 @@ class C2Engine:
         if g.radio_tier == "LR":
             return True
 
-        same_fac = [
+        same_side = [
             o for o in self.wm.groups.values()
-            if o.faction == g.faction and o.combat_effective > 0
+            if o.side == g.side
+            and o.combat_effective > 0
+            and "IND_L_F" not in o.faction.upper()
+            and "LOOTER" not in o.faction.upper()
         ]
-        has_any_lr = any(o.radio_tier == "LR" for o in same_fac)
+        has_same_fac_lr = any(o.radio_tier == "LR" and o.faction == g.faction for o in same_side)
 
         visited: set[int] = {g.gid}
         q: collections.deque[GroupState] = collections.deque([g])
-        reached_radio_peer = False
+        reached_radio_peer = g.radio_tier == "SR"
         while q:
             cur = q.popleft()
-            for o in same_fac:
+            for o in same_side:
                 if o.gid in visited:
                     continue
                 ok, _ = self.can_communicate(cur, o)
@@ -189,7 +192,7 @@ class C2Engine:
                     reached_radio_peer = True
                 visited.add(o.gid)
                 q.append(o)
-        return (not has_any_lr) and reached_radio_peer
+        return (not has_same_fac_lr) and reached_radio_peer
 
     def can_receive_order(self, g: GroupState) -> bool:
         """Two-way C2: a group can receive orders iff it is reachable on the live comms graph."""
@@ -367,13 +370,15 @@ class C2Engine:
                 if p["knows"] < 2.0:
                     continue
                 age = perception_seen_age(p, now)
-                recent_visual = (0.0 <= age <= 60.0)
+                pos_err = float(p.get("pos_error", 0.0))
+                recent_visual = (0.0 <= age <= 60.0) and (pos_err < 25.0)
                 active_combat = (
                     bool(p.get("known_by_grp"))
                     and g.behaviour == "COMBAT"
                     and p["knows"] >= 3.0
                     and (0.0 <= age <= 120.0)
-                    and (g.lambs_contact_until > (now - 30.0))
+                    and (pos_err < 25.0)
+                    and ((now - g.last_combat_activity) <= 45.0)
                 )
                 if recent_visual or active_combat:
                     confirmed.append(p)

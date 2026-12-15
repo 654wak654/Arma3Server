@@ -58,7 +58,10 @@ private _isProtected = {
     if (_grp getVariable ["mco_curator_locked", false]) exitWith { "group_locked" };
     if (_grp getVariable ["lambs_danger_disableGroupAI", false]) exitWith { "lambs_disabled_locked" };
     private _ldr = leader _grp;
-    if !(_ldr checkAIFeature "PATH") exitWith { "pinned_no_path" };
+    private _isGarrison =
+        (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
+        || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
+    if (!(_ldr checkAIFeature "PATH") && { !_isGarrison }) exitWith { "pinned_no_path" };
     if (({ (captive _x) || { _x getVariable ["ace_captives_isHandcuffed", false] } } count _alive) == count _alive) exitWith { "captives" };
     private _v = vehicle _ldr;
     if (_v isKindOf "StaticWeapon") exitWith { "static_crew" };
@@ -68,8 +71,23 @@ private _isProtected = {
     ""
 };
 
+private _canReceiveIntel = {
+    params ["_grp"];
+    if (isNull _grp) exitWith { "group_null" };
+    if !(side _grp in [east, independent]) exitWith { "invalid_side" };
+    if (!local _grp) exitWith { "group_not_local" };
+    if (({ isPlayer _x } count units _grp) > 0) exitWith { "contains_players" };
+    private _alive = (units _grp) select { alive _x };
+    if (_alive isEqualTo []) exitWith { "group_dead" };
+    if (({ !isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) } count _alive) > 0) exitWith { "zeus_remote_controlled" };
+    if (_grp getVariable ["mco_curator_locked", false]) exitWith { "group_locked" };
+    if (({ (captive _x) || { _x getVariable ["ace_captives_isHandcuffed", false] } } count _alive) == count _alive) exitWith { "captives" };
+    ""
+};
+
 private _unstickGrp = {
     params ["_grp", ["_stance", "AUTO"]];
+    _grp enableAttack true;
     {
         if (
             alive _x
@@ -89,6 +107,7 @@ private _unstickGrp = {
                 _x setUnitPos _stance;
                 _x forceSpeed -1;
             };
+            _x enableAI "FIREWEAPON";
         };
     } forEach (units _grp);
 };
@@ -118,7 +137,7 @@ switch (_kind) do {
         if (isNull _fg || { isNull _tg }) exitWith { [false, "relay_group_missing"] call _audit; };
         if (({ alive _x } count units _fg) == 0 || { ({ alive _x } count units _tg) == 0 }) exitWith { [false, "relay_group_dead"] call _audit; };
         if !(side _fg in [east, independent]) exitWith { [false, "relay_sender_bad_side"] call _audit; };
-        private _tgProt = [_tg] call _isProtected;
+        private _tgProt = [_tg] call _canReceiveIntel;
         if (_tgProt != "") exitWith { [false, format ["relay_target_%1", _tgProt]] call _audit; };
 
         private _delay = ((_cmd getOrDefault ["delay_s", 20]) max 5) min 90;
@@ -161,7 +180,10 @@ switch (_kind) do {
                 ]] call mco_curator_fnc_sendPacket;
             };
 
-            if (behaviour (leader _tg) isNotEqualTo "CARELESS") then {
+            private _tLdr = leader _tg;
+            private _tv = vehicle _tLdr;
+            private _inVeh = _tv isNotEqualTo _tLdr;
+            if (behaviour _tLdr isNotEqualTo "CARELESS") then {
                 _tg setBehaviour "COMBAT";
             };
             // Only reveal real players that _fg actually knows about (earned knowledge; never reveal on non-visual cues)
@@ -173,11 +195,19 @@ switch (_kind) do {
                     && { (_x distance2D _pos) <= 450 }
                 };
                 if !(_players isEqualTo []) then {
-                    { _tg reveal [_x, _revealVal]; } forEach (_players select [0, 3]);
+                    private _effRev = if (_inVeh) then { _revealVal max 2.2 } else { _revealVal };
+                    { _tg reveal [_x, _effRev]; } forEach (_players select [0, 3]);
                 };
             };
             if (_pos isNotEqualTo []) then {
-                (leader _tg) doWatch [_pos select 0, _pos select 1, (getTerrainHeightASL _pos) + 1.5];
+                private _watchAgl = [_pos select 0, _pos select 1, 1.5];
+                if (_inVeh) then {
+                    private _gnr = gunner _tv;
+                    private _cmdr = commander _tv;
+                    if (!isNull _gnr && { alive _gnr }) then { _gnr doWatch _watchAgl; };
+                    if (!isNull _cmdr && { alive _cmdr }) then { _cmdr doWatch _watchAgl; };
+                };
+                _tLdr doWatch _watchAgl;
             };
         }, [_fg, _tg, _pos, _revealVal, _intelKind, _aid, _snapId], _delay] call CBA_fnc_waitAndExecute;
 
@@ -195,7 +225,7 @@ switch (_kind) do {
 
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
-        _grp setBehaviour "AWARE";
+        _grp setBehaviourStrong "AWARE";
         _grp setSpeedMode "LIMITED";
         _grp setCombatMode "YELLOW";
 
@@ -224,7 +254,7 @@ switch (_kind) do {
 
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
-        _grp setBehaviour "AWARE";
+        _grp setBehaviourStrong "AWARE";
 
         private _orderOk = true;
         switch (_order) do {
@@ -243,13 +273,13 @@ switch (_kind) do {
                 if (surfaceIsWater _flankPt) then { _flankPt = _pos; };
                 private _wpF = _grp addWaypoint [_flankPt, 20];
                 _wpF setWaypointType "MOVE";
-                _wpF setWaypointBehaviour "STEALTH";
-                _wpF setWaypointSpeed "LIMITED";
+                _wpF setWaypointBehaviour "AWARE";
+                _wpF setWaypointSpeed "NORMAL";
                 _wpF setWaypointCompletionRadius 35;
                 private _wpS = _grp addWaypoint [_pos, 30];
                 _wpS setWaypointType "SAD";
-                _wpS setWaypointBehaviour "AWARE";
-                _wpS setWaypointSpeed "NORMAL";
+                _wpS setWaypointBehaviour "STEALTH";
+                _wpS setWaypointSpeed "LIMITED";
             };
             case "hunt_area": {
                 // Non-homing move + local area search around reported noisy position (no player-homing taskHunt!)
@@ -270,7 +300,7 @@ switch (_kind) do {
                 [_grp, _pos, false, 20] spawn lambs_wp_fnc_taskAssault;
             };
             case "defend_garrison": {
-                [_grp, _pos, _rad min 120, [], false] call lambs_wp_fnc_taskGarrison;
+                [_grp, _pos, _rad min 120, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
                 _grp setBehaviour "AWARE";
             };
             default {
@@ -499,10 +529,23 @@ switch (_kind) do {
                 _g leaveVehicle _v;
                 private _blds = nearestObjects [_v, ["House"], 100] select { damage _x < 0.7 && { count (_x buildingPos -1) >= 2 } };
                 if !(_blds isEqualTo []) then {
-                    _drv doMove (selectRandom ((_blds select 0) buildingPos -1));
+                    private _shelterPos = selectRandom ((_blds select 0) buildingPos -1);
+                    [
+                        { params ["_u"]; !alive _u || { vehicle _u isEqualTo _u } },
+                        {
+                            params ["_u", "_dest"];
+                            if (alive _u && { vehicle _u isEqualTo _u }) then {
+                                _u forceSpeed -1;
+                                (group _u) setSpeedMode "FULL";
+                                _u doMove _dest;
+                            };
+                        },
+                        [_drv, _shelterPos],
+                        8
+                    ] call CBA_fnc_waitUntilAndExecute;
                 };
             } else {
-                private _away = (_pos getDir _v) + (selectRandom [-75, 75]);
+                private _away = (_pos getDir _v) + (random 60) - 30;
                 private _detour = _v getPos [450, _away];
                 private _nr = _detour nearRoads 120;
                 if !(_nr isEqualTo []) then { _detour = getPosATL (_nr select 0); };
@@ -667,24 +710,28 @@ switch (_kind) do {
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
 
-        // Live safety check: abort if group just re-engaged players
+        // Live safety check: abort if group had fresh visual contact with players in last 30s
         private _players = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
-        private _maxKa = 0;
+        private _ldr = leader _grp;
+        private _freshContact = false;
         {
-            private _ka = _grp knowsAbout _x;
-            if (_ka > _maxKa) then { _maxKa = _ka; };
+            if ((_grp knowsAbout _x) >= 1.5) then {
+                private _tk = _ldr targetKnowledge _x;
+                private _tSeen = _tk select 2;
+                private _pErr = _tk select 5;
+                if (_tSeen > 0 && { (time - _tSeen) <= 30 } && { _pErr < 25 }) exitWith { _freshContact = true; };
+            };
         } forEach _players;
-        if (_maxKa >= 1.5 && { CBA_missionTime <= ((_grp getVariable ["lambs_danger_contact", -999]) + 45) }) exitWith {
+        if (_freshContact) exitWith {
             [false, "still_in_contact"] call _audit;
         };
 
-        private _ldr = leader _grp;
         if (_homePos isEqualTo []) then { _homePos = getPosATL _ldr; };
 
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
         { _grp forgetTarget _x; } forEach _players;
-        _grp setBehaviour "AWARE";
+        _grp setBehaviourStrong "AWARE";
         _grp setCombatMode "YELLOW";
         _grp setSpeedMode "LIMITED";
 

@@ -78,10 +78,13 @@ switch (_step) do {
             private _pos = getPosASL _ldr;
             private _v = vehicle _ldr;
             private _inVeh = _v isNotEqualTo _ldr;
+            private _isGarrison =
+                (_x getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
+                || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
             private _locked =
                 (_x getVariable ["mco_curator_locked", false])
                 || { _x getVariable ["lambs_danger_disableGroupAI", false] }
-                || { !(_ldr checkAIFeature "PATH") };
+                || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } };
             private _eff = _alive select {
                 !(_x getVariable ["ACE_isUnconscious", false])
                 && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }

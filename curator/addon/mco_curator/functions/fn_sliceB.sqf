@@ -28,11 +28,14 @@ private _arr = [];
     private _uncon = { _x getVariable ["ACE_isUnconscious", false] } count _alive;
     private _cap = { _x getVariable ["ace_captives_isHandcuffed", false] } count _alive;
 
-    // Detect LOCKED / pinned / sleeper / static flags
+    // Detect LOCKED / pinned / sleeper / static flags (distinguish LAMBS garrisons from mission-pinned sentries)
+    private _isGarrison =
+        (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
+        || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
     private _locked =
         (_grp getVariable ["mco_curator_locked", false])
         || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
-        || { !(_ldr checkAIFeature "PATH") }
+        || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
         || { _cap == count _alive };
 
     private _v = vehicle _ldr;
@@ -89,7 +92,7 @@ private _arr = [];
                 private _tk = _ldr targetKnowledge _x;
                 private _tp = _tk select 6;
                 private _tSeen = _tk select 2;
-                private _seenAge = if (_tSeen >= 0) then { round ((time - _tSeen) * 10) / 10 } else { -1 };
+                private _seenAge = if (_tSeen > 0) then { round ((time - _tSeen) * 10) / 10 } else { -1 };
                 _percep pushBack [
                     name _x,
                     round (_ka * 100) / 100,

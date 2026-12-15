@@ -409,6 +409,74 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(s1["decision_digest"], s2["decision_digest"])
         self.assertGreater(s1["raw_packets"], 0)
 
+    def test_09_sim_lab_empirical_fixes(self) -> None:
+        """Verify empirical live-sim fixes: lambs_danger_contact +600s, audio pos_error, sole-SR C2, side clustering, modpack vehicles."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=99, mode="AUTO")
+        pipe.reset_for_epoch("ep_sim9", world="Altis", seed=99)
+
+        # 1. Sole SR radio operator (G102) + nearby NONE (G101) + co-located IND_C_F MT-LB (G103) at Poliakko
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_sim9", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "Sim9",
+            "run_id": 9, "has_mco_op": True, "base_pos": [20777, 7239],
+            "meta": {"epoch": "ep_sim9", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [["t1", "ASSIGNED", "Clear Poliakko", "", [10980, 13430]]],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_sim9",
+            "g": [
+                {"gid": 101, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [10960, 13430, 20], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 102, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [11005, 13445, 20], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+                {"gid": 103, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 2, "p": [11025, 13410, 20], "lk": False, "vc": "CUP_I_MTLB_pk_SYNDIKAT", "lrp": False, "srr": False, "vr": True, "ldr": "I_C_Soldier_Para_1_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_sim9", "resync": False}, llm)
+
+        # Co-located IND_G_F + IND_C_F on same side cluster into ONE Poliakko site
+        self.assertEqual(len(pipe.wm.sites), 1)
+        self.assertEqual(sorted(next(iter(pipe.wm.sites.values())).gids), [101, 102, 103])
+        # Even without an LR unit, sole SR operator G102 MUST be orderable!
+        pipe.wm.groups[103].count = 0
+        self.assertTrue(pipe.c2.can_receive_order(pipe.wm.groups[102]))
+
+        # 2. Blind gunfire behind wall (pos_error=85.4m, seen_age=2.4s) MUST NOT count as fresh visual!
+        pipe.step({
+            "k": "slice_b", "t": 200.0, "ep": "ep_sim9", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 102, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [11005, 13445, 20], "b": "AWARE", "srr": True, "lc": 0.0,
+                 "k": [["Ozan", 2.1, True, 197.6, 85.4, [10920, 13445, 20], 2.4]]},
+            ],
+        }, llm)
+        self.assertEqual(len(pipe.c2.pending_relays), 0)
+        self.assertFalse(pipe.wm.groups[102].in_combat_episode)
+
+        # 3. lambs_danger_contact = now + 600s MUST NOT extend combat or block stand_down_group!
+        pipe.step({
+            "k": "slice_b", "t": 300.0, "ep": "ep_sim9", "sw": 2, "fin": True,
+            "g": [
+                {"gid": 102, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [11005, 13445, 20], "b": "COMBAT", "srr": True, "lc": 900.0,
+                 "k": [["Ozan", 4.0, True, 299.0, 0.2, [10850, 13445, 20], 1.0]]},
+            ],
+        }, llm)
+        self.assertTrue(pipe.wm.groups[102].in_combat_episode)
+        # 6 minutes later (t=660s): lambs_danger_contact is STILL 900.0 (> now!), stale ka=4.0 with seen_age=361s -> MUST stand down!
+        res = pipe.step({
+            "k": "slice_b", "t": 660.0, "ep": "ep_sim9", "sw": 3, "fin": True,
+            "g": [
+                {"gid": 102, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [11005, 13445, 20], "b": "COMBAT", "srr": True, "lc": 900.0,
+                 "k": [["Ozan", 4.0, True, 299.0, 0.2, [10850, 13445, 20], 361.0]]},
+            ],
+        }, llm)
+        self.assertEqual(len(res["stand_downs"]), 1)
+        self.assertEqual(res["stand_downs"][0]["group_id"], 102)
+
+        # 4. Unarmed vehicles MUST NOT be classified as ARMED_TECH in modpack.json!
+        self.assertNotEqual(self.catalog.vehicle_category("I_G_Offroad_01_F"), "ARMED_TECH")
+        self.assertNotEqual(self.catalog.vehicle_category("CUP_C_Pickup_unarmed_CIV"), "ARMED_TECH")
+        self.assertEqual(self.catalog.vehicle_category("I_G_Offroad_01_armed_F"), "ARMED_TECH")
+        self.assertEqual(self.catalog.vehicle_category("CUP_I_MTLB_pk_SYNDIKAT"), "ARMORED_LR")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

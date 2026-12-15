@@ -382,7 +382,7 @@ def extract_modpack(bridge: BridgeClient) -> dict[str, Any]:
                 else { if (_cn isKindOf "Tank" || { _cn isKindOf "Wheeled_APC_F" }) then { _cat = "ARMORED_LR"; }
                 else { if (_cn isKindOf "Car") then {
                     private _sd = getNumber (_x >> "side");
-                    private _hasTurret = count ("true" configClasses (_x >> "Turrets")) > 0;
+                    private _hasTurret = count ("getNumber (_x >> 'isPersonTurret') == 0 && { count ((getArray (_x >> 'weapons')) select { !(toLowerANSI _x in ['carhorn', 'truckhorn', 'truckhorn2', 'truckhorn3', 'sportcarhorn', 'minigunhorn', 'fakehorn']) }) > 0 }" configClasses (_x >> "Turrets")) > 0;
                     if (_sd == 3 && {!_hasTurret}) then { _cat = "UNARMED_CIV"; }
                     else { if (_hasTurret) then { _cat = "ARMED_TECH"; }
                     else { _cat = "TRANSPORT"; }; };

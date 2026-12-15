@@ -109,7 +109,12 @@ if !(str _gid in _roster) then {
             _lastMap set [_key, CBA_missionTime];
 
             private _inVeh = !isNull _veh;
-            private _sup = (!_inVeh) && { _muzzle == _weapon } && { ((_unit weaponAccessories _weapon) param [0, ""]) != "" };
+            private _m0 = if (!_inVeh && { _muzzle == _weapon }) then { (_unit weaponAccessories _weapon) param [0, ""] } else { "" };
+            private _sup = false;
+            if (_m0 != "") then {
+                private _ii = configFile >> "CfgWeapons" >> _m0 >> "ItemInfo";
+                _sup = (getNumber (_ii >> "soundTypeIndex") == 1) || { isNumber (_ii >> "AmmoCoef" >> "audibleFire") && { getNumber (_ii >> "AmmoCoef" >> "audibleFire") < 0.7 } };
+            };
             private _pos = getPosASL _unit;
             private _isHeavy = _inVeh || { _weapon == secondaryWeapon _unit } || { _ammo isKindOf "RocketCore" } || { _ammo isKindOf "MissileCore" } || { _ammo isKindOf "ShellCore" };
             ["shot", createHashMapFromArray [
