@@ -168,6 +168,7 @@ class WorldModel:
         self.fog: float = 0.0
         self.rain: float = 0.0
         self.date: list[int] = [2035, 7, 1, 12, 0]
+        self.shout_range_m: float = 60.0
         self.supplies: dict[str, Any] = {"mags": "full", "at": "full", "med": "full"}
 
         self.ambient_spawns_used: int = 0
@@ -220,6 +221,7 @@ class WorldModel:
         self.isolation_seconds = 0.0
         self._last_iso_check = 0.0
         self.scripted_qrf_waves_seen = 0
+        self.shout_range_m = 60.0
         self.scan_completed = False
 
     def _classify_radio(self, g: GroupState) -> str:
@@ -398,6 +400,20 @@ class WorldModel:
             self.base_pos = [float(bp[0]), float(bp[1])]
             self.date = pkt.get("date", self.date)
             self.sun = float(pkt.get("sun", 1.0))
+            if "lambs_radio_disabled" in pkt or "lambs_share_range" in pkt or "lambs_radio_shout" in pkt:
+                if bool(pkt.get("lambs_radio_disabled", False)):
+                    self.shout_range_m = 0.0
+                else:
+                    shout_vals: list[float] = []
+                    for key in ("lambs_share_range", "lambs_radio_shout"):
+                        val = pkt.get(key)
+                        if val is not None:
+                            try:
+                                shout_vals.append(max(0.0, float(val)))
+                            except (TypeError, ValueError):
+                                pass
+                    if shout_vals:
+                        self.shout_range_m = min(shout_vals)
             self.markers = pkt.get("markers", [])
             self.tasks = [
                 {"id": tk[0], "state": tk[1], "title": tk[2], "desc": tk[3] if len(tk) > 3 else "", "pos": tk[4] if len(tk) > 4 else []}

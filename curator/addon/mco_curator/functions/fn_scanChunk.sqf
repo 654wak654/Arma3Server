@@ -56,6 +56,9 @@ switch (_step) do {
             ["base_pos", [round (_basePos select 0), round (_basePos select 1)]],
             ["date", date],
             ["sun", round (sunOrMoon * 100) / 100],
+            ["lambs_radio_disabled", missionNamespace getVariable ["lambs_main_radioDisabled", false]],
+            ["lambs_share_range", missionNamespace getVariable ["lambs_main_combatShareRange", 60]],
+            ["lambs_radio_shout", missionNamespace getVariable ["lambs_main_radioShout", 60]],
             ["meta", _meta],
             ["markers", _mkrs],
             ["tasks", _tasks]

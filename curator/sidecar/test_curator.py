@@ -477,6 +477,78 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(self.catalog.vehicle_category("I_G_Offroad_01_armed_F"), "ARMED_TECH")
         self.assertEqual(self.catalog.vehicle_category("CUP_I_MTLB_pk_SYNDIKAT"), "ARMORED_LR")
 
+    def test_10_lambs_shout_range_from_scan_meta(self) -> None:
+        """C2 shout links and reachability follow live LAMBS combatShareRange / radioShout / radioDisabled."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=101, mode="AUTO")
+        pipe.reset_for_epoch("ep_shout10", world="Altis", seed=101)
+
+        # 1. MCo 60m LAMBS config: G201 (NONE) at 50m from G202 (SR), G203 (NONE) at 120m from G202,
+        #    G204 (IND_C_F MT-LB LR) at 120m from G201 and 50m from G205 (NONE IND_G_F).
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_shout10", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "Shout10",
+            "run_id": 10, "has_mco_op": True, "base_pos": [20777, 7239],
+            "lambs_radio_disabled": False, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_shout10", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_shout10",
+            "g": [
+                {"gid": 201, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [10000, 10000, 20], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 202, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [10050, 10000, 20], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+                {"gid": 203, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [10170, 10000, 20], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 204, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 2, "p": [10000, 10120, 20], "lk": False, "vc": "CUP_I_MTLB_pk_SYNDIKAT", "lrp": False, "srr": False, "vr": True, "ldr": "I_C_Soldier_Para_1_F", "lt": "", "wp": 1},
+                {"gid": 205, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [10000, 10170, 20], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 206, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [10500, 10000, 20], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_shout10", "resync": False}, llm)
+
+        self.assertEqual(pipe.wm.shout_range_m, 60.0)
+        g201, g202, g203 = pipe.wm.groups[201], pipe.wm.groups[202], pipe.wm.groups[203]
+        g204, g205, g206 = pipe.wm.groups[204], pipe.wm.groups[205], pipe.wm.groups[206]
+
+        # Within 60m -> shout_60m works (both same-faction and allied same-side faction)
+        self.assertEqual(pipe.c2.can_communicate(g201, g202), (True, "shout_60m"))
+        self.assertEqual(pipe.c2.can_communicate(g205, g204), (True, "shout_60m"))
+        self.assertTrue(pipe.c2.group_can_reach_command(g201))
+        self.assertTrue(pipe.c2.group_can_reach_command(g205))
+
+        # 120m (old 60-200m gap) -> blocked!
+        self.assertEqual(pipe.c2.can_communicate(g203, g202), (False, "no_radio"))
+        self.assertEqual(pipe.c2.can_communicate(g201, g204), (False, "diff_faction"))
+        self.assertFalse(pipe.c2.group_can_reach_command(g203))
+
+        # 2. Custom asymmetric LAMBS ranges use min(combatShareRange, radioShout)
+        pipe.step({
+            "k": "scan_meta", "t": 110.0, "ep": "ep_shout10", "resync": True,
+            "world": "Altis", "worldSize": 30720, "base_pos": [20777, 7239],
+            "lambs_radio_disabled": False, "lambs_share_range": 150, "lambs_radio_shout": 130,
+            "meta": {"epoch": "ep_shout10", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        self.assertEqual(pipe.wm.shout_range_m, 130.0)
+        self.assertEqual(pipe.c2.can_communicate(g203, g202), (True, "shout_130m"))
+        self.assertTrue(pipe.c2.group_can_reach_command(g203))
+
+        # 3. lambs_main_radioDisabled = true disables shout completely, leaving real radio links intact
+        pipe.step({
+            "k": "scan_meta", "t": 120.0, "ep": "ep_shout10", "resync": True,
+            "world": "Altis", "worldSize": 30720, "base_pos": [20777, 7239],
+            "lambs_radio_disabled": True, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_shout10", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        self.assertEqual(pipe.wm.shout_range_m, 0.0)
+        self.assertEqual(pipe.c2.can_communicate(g201, g202), (False, "no_radio"))
+        self.assertEqual(pipe.c2.can_communicate(g205, g204), (False, "diff_faction"))
+        self.assertFalse(pipe.c2.group_can_reach_command(g201))
+        ok_sr, mode_sr = pipe.c2.can_communicate(g202, g206)
+        self.assertTrue(ok_sr)
+        self.assertTrue(mode_sr.startswith("SR"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -161,8 +161,10 @@ switch (_kind) do {
                     ["ok", false], ["reason", "relay_sender_killed_during_delay"]
                 ]] call mco_curator_fnc_sendPacket;
             };
-            // Verify sender still has radio hardware or is within 200m shout range at expiry
-            private _closeShout = ((leader _fg) distance2D (leader _tg)) <= 200;
+            // Verify sender still has radio hardware or is within live LAMBS shout range at expiry
+            private _lambsShare = (missionNamespace getVariable ["lambs_main_combatShareRange", 60]) min (missionNamespace getVariable ["lambs_main_radioShout", 60]);
+            private _shoutMax = if (missionNamespace getVariable ["lambs_main_radioDisabled", false]) then { 0 } else { _lambsShare max 0 };
+            private _closeShout = _shoutMax > 0 && { ((leader _fg) distance2D (leader _tg)) <= _shoutMax };
             private _senderHasRadio = _closeShout || {
                 ({
                     (_x getVariable ["lambs_danger_dangerRadio", false])

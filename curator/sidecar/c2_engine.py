@@ -132,19 +132,23 @@ class C2Engine:
         """Check whether src can pass intel to dst respecting radio hardware, faction isolation & terrain."""
         if src.gid == dst.gid or src.combat_effective <= 0 or dst.combat_effective <= 0:
             return False, "dead"
+        shout_r = self.wm.shout_range_m
+        shout_tag = f"shout_{int(round(shout_r))}m"
         # Multi-faction isolation: Looters never share a net; distinct factions don't share radio net
         if src.faction != dst.faction:
             if src.side != dst.side:
                 return False, "diff_side"
             if "IND_L_F" in src.faction.upper() or "IND_L_F" in dst.faction.upper():
                 return False, "isolated_looters"
-            # Allied irregulars on same side can only shout/word-of-mouth within 200m
+            # Allied irregulars on same side can only shout/word-of-mouth within live LAMBS shout range
             d = math.hypot(src.pos[0] - dst.pos[0], src.pos[1] - dst.pos[1])
-            return (d <= 200.0, "shout_200m" if d <= 200.0 else "diff_faction")
+            if shout_r > 0.0 and d <= shout_r:
+                return True, shout_tag
+            return False, "diff_faction"
 
         d = math.hypot(src.pos[0] - dst.pos[0], src.pos[1] - dst.pos[1])
-        if d <= 200.0:
-            return True, "shout_200m"
+        if shout_r > 0.0 and d <= shout_r:
+            return True, shout_tag
         if src.radio_tier == "NONE" or dst.radio_tier == "NONE":
             return False, "no_radio"
         if src.radio_tier == "LR" and dst.radio_tier == "LR":
