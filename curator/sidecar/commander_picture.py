@@ -102,7 +102,7 @@ class CommanderPicture:
                     bg.tactic = g.lambs_tactic or g.lambs_task or g.behaviour
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
-                    bg.believed_orderable = True
+                    bg.believed_orderable = g.radio_tier in ("SR", "LR")
                 continue
 
             # Initial scan baseline (or resync discovery): silent groups start at baseline start OOB
@@ -133,7 +133,7 @@ class CommanderPicture:
                 last_report_t=now,
                 last_order_time=g.last_order_time,
                 status=status,
-                believed_orderable=has_comms,
+                believed_orderable=has_comms and (g.radio_tier in ("SR", "LR")),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
             )
 
@@ -190,7 +190,7 @@ class CommanderPicture:
                 last_report_t=now,
                 last_order_time=g.last_order_time,
                 status="ACTIVE",
-                believed_orderable=True,
+                believed_orderable=g.radio_tier in ("SR", "LR"),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
             )
             if g.site_id in self.sites:
@@ -234,7 +234,7 @@ class CommanderPicture:
                     bg.is_locked_or_qrf = item.sender_role in ("LOCKED", "SCRIPTED_QRF")
                 bg.last_report_t = now
                 bg.status = "ACTIVE"
-                bg.believed_orderable = True
+                bg.believed_orderable = bg.radio in ("SR", "LR")
                 if bg.site_id in self.sites:
                     self._recompute_site(self.sites[bg.site_id])
 
@@ -276,7 +276,7 @@ class CommanderPicture:
                         bg.is_locked_or_qrf = bg.role in ("LOCKED", "SCRIPTED_QRF")
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
-                    bg.believed_orderable = True
+                    bg.believed_orderable = bg.radio in ("SR", "LR")
                 elif bg.believed_orderable:
                     # Previously radio-equipped group failed to answer site check-in
                     bg.believed_eff = 0
@@ -397,8 +397,20 @@ class CommanderPicture:
         ]
 
         maneuverable = []
+        fire_support = []
         for bg in sorted(self.groups.values(), key=lambda x: x.gid):
             if bg.believed_eff <= 0 or bg.status == "NO_RESPONSE" or bg.is_locked_or_qrf:
+                continue
+            if bg.role == "FIRE_SUPPORT":
+                fire_support.append({
+                    "gid": bg.gid,
+                    "site": bg.site_id,
+                    "faction": bg.faction,
+                    "veh": bg.veh,
+                    "radio": bg.radio,
+                    "orderable": bg.believed_orderable,
+                    "believed_pos": list(bg.believed_pos),
+                })
                 continue
             cd_left = max(0, int(180.0 - (now - bg.last_order_time)))
             maneuverable.append({
@@ -433,6 +445,7 @@ class CommanderPicture:
         return {
             "sites": sites_view,
             "available_groups": maneuverable[:25],
+            "fire_support": fire_support[:12],
             "fog_of_war_intel": recent_intel,
             "qrf_waves_reported": self.qrf_waves_reported,
         }

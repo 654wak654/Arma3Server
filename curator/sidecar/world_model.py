@@ -368,6 +368,28 @@ class WorldModel:
 
         self.sites = new_sites
 
+    def _is_tactical_zeus_edit(self, ed: dict[str, Any]) -> bool:
+        """True if a Zeus edit touches combat/civ groups or AO units (not base/admin logistics)."""
+        zgid = int(ed.get("gid", -1))
+        if zgid >= 0:
+            return True
+        if str(ed.get("act", "")) == "waypoint_placed":
+            return True
+        cls_l = str(ed.get("cls") or "").lower()
+        if not cls_l:
+            return False
+        # Ignore utility ZEN/ACE admin modules (teleport, heal, arsenal, respawn, custom helpers)
+        if any(k in cls_l for k in ("teleport", "moduleheal", "modulearsenal", "modulerespawn", "zen_custom_modules_", "modulecurator")):
+            return False
+        # Ignore base/FOB logistics props & friendly WEST support vehicles/crates
+        if cls_l.startswith(("mco_", "b_", "land_", "flagpole", "box_", "cargo", "sign_")):
+            return False
+        pos = ed.get("pos") or []
+        if (self.base_pos[0] != 0 or self.base_pos[1] != 0) and len(pos) >= 2:
+            if math.hypot(float(pos[0]) - self.base_pos[0], float(pos[1]) - self.base_pos[1]) <= 500.0:
+                return False
+        return True
+
     def ingest_packet(self, pkt: dict[str, Any]) -> list[dict[str, Any]]:
         """Apply one SQF packet and return list of high-level derived signals."""
         kind = pkt.get("k", "")
@@ -537,7 +559,8 @@ class WorldModel:
                 ed = ev.get("d", {})
                 et = float(ev.get("t", t))
                 if ek == "zeus_edit":
-                    self.last_zeus_edit_time = et
+                    if self._is_tactical_zeus_edit(ed):
+                        self.last_zeus_edit_time = et
                     self.zeus_actions.append({"t": et, **ed})
                     if len(self.zeus_actions) > 100:
                         self.zeus_actions.pop(0)

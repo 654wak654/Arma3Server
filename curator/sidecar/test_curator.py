@@ -549,6 +549,109 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertTrue(ok_sr)
         self.assertTrue(mode_sr.startswith("SR"))
 
+    def test_11_briarwood1_postop_tuning(self) -> None:
+        """Verify Hat B per-area cooldown + civ_killed bypass, NONE-radio believed_orderable, FIRE_SUPPORT split, Zeus filter."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=111, mode="AUTO")
+        pipe.reset_for_epoch("ep_bw1", world="Altis", seed=111)
+
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_bw1", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "BW1",
+            "run_id": 11, "has_mco_op": True, "base_pos": [20793, 7249],
+            "lambs_radio_disabled": False, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_bw1", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_bw1",
+            "g": [
+                # G301: SR squad; G302: NONE walking patrol 40m away; G303: FIRE_SUPPORT static HMG; G304: CIV
+                {"gid": 301, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [8620, 18260, 180], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+                {"gid": 302, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [8655, 18275, 180], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "taskPatrol", "wp": 4},
+                {"gid": 303, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 1, "p": [8630, 18265, 180], "lk": False, "vc": "I_G_HMG_02_high_F", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 304, "sd": "CIV", "fac": "CIV_F", "fcoef": 1.0, "n": 1, "p": [8640, 18250, 180], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "C_man_1", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_bw1", "resync": False}, llm)
+        pipe.step({
+            "k": "slice_a", "t": 120.0, "ep": "ep_bw1",
+            "p": [{"uid": "p1", "n": "Ozan", "p": [9200, 18250, 180], "a": True}],
+            "spec": [], "fobs": [], "rps": [],
+        }, llm)
+
+        # 1. Hat A sections: G301 orderable, G302 (NONE) NOT orderable despite 40m proximity, G303 in fire_support not available_groups
+        sec = pipe.picture.to_hat_a_sections(120.0)
+        avail = {g["gid"]: g for g in sec["available_groups"]}
+        fs = {g["gid"]: g for g in sec["fire_support"]}
+        self.assertTrue(avail[301]["orderable"])
+        self.assertFalse(avail[302]["orderable"])
+        self.assertNotIn(303, avail)
+        self.assertIn(303, fs)
+
+        # 2. Hat B per-area cooldown: shot wakes once -> civ_react_area recorded -> repeat shot at +40s suppressed -> civ_killed bypasses!
+        r1 = pipe.step({
+            "k": "events", "t": 200.0, "ep": "ep_bw1",
+            "ev": [{"t": 200.0, "e": "shot", "d": {"player": True, "sup": False, "heavy": False, "pos": [8650, 18240, 180]}}],
+        }, llm)
+        self.assertTrue(r1["wake_b"])
+        pipe.fsm.last_hat_b_call = 200.0
+        pipe.materialize_proposals(
+            "B",
+            {"rationale": "shelter", "actions": [{"kind": "civ_react_area", "center_pos": [8640, 18250], "radius": 300, "mood": "shelter_indoors"}]},
+            10, llm, snap_id=1, t_snap=200.0, fsm_st="LIVING_WORLD", dist_intel=[], gt="",
+        )
+        r2 = pipe.step({
+            "k": "events", "t": 240.0, "ep": "ep_bw1",
+            "ev": [{"t": 240.0, "e": "shot", "d": {"player": True, "sup": False, "heavy": False, "pos": [8660, 18260, 180]}}],
+        }, llm)
+        self.assertFalse(r2["wake_b"])
+        # civ_killed immediately bypasses shelter_indoors cooldown!
+        r3 = pipe.step({
+            "k": "events", "t": 270.0, "ep": "ep_bw1",
+            "ev": [{"t": 270.0, "e": "civ_killed", "d": {"pos": [8645, 18255, 180], "k_player": True}}],
+        }, llm)
+        self.assertTrue(r3["wake_b"])
+        pipe.fsm.last_hat_b_call = 270.0
+        pipe.materialize_proposals(
+            "B",
+            {"rationale": "flee", "actions": [{"kind": "civ_react_area", "center_pos": [8645, 18255], "radius": 400, "mood": "flee_away"}]},
+            10, llm, snap_id=2, t_snap=270.0, fsm_st="LIVING_WORLD", dist_intel=[], gt="",
+        )
+        # Second civ_killed 30s later in same zone does NOT double-fire flee_away
+        r4 = pipe.step({
+            "k": "events", "t": 300.0, "ep": "ep_bw1",
+            "ev": [{"t": 300.0, "e": "civ_killed", "d": {"pos": [8645, 18255, 180], "k_player": True}}],
+        }, llm)
+        self.assertFalse(r4["wake_b"])
+        # After 240s cooldown expires (t=520), shots wake Hat B again
+        pipe.fsm.last_hat_a_call = 515.0
+        r5 = pipe.step({
+            "k": "events", "t": 520.0, "ep": "ep_bw1",
+            "ev": [{"t": 520.0, "e": "shot", "d": {"player": True, "sup": False, "heavy": False, "pos": [8650, 18240, 180]}}],
+        }, llm)
+        self.assertTrue(r5["wake_b"])
+
+        # 3. ZEUS_YIELD filter: base/logistics edits do NOT yield; combat/civ edits DO yield
+        pipe.wm.last_zeus_edit_time = -999.0
+        pipe.step({
+            "k": "events", "t": 600.0, "ep": "ep_bw1",
+            "ev": [
+                {"t": 600.0, "e": "zeus_edit", "d": {"act": "object_placed", "cls": "zen_modules_moduleTeleportPlayers", "pos": [11618, 11918, 23], "gid": -1}},
+                {"t": 601.0, "e": "zeus_edit", "d": {"act": "object_placed", "cls": "zen_modules_moduleHeal", "pos": [20796, 7264, 30], "gid": -1}},
+                {"t": 602.0, "e": "zeus_edit", "d": {"act": "object_placed", "cls": "MCo_Heli_Transport_01_DAP_F", "pos": [11579, 11908, 23], "gid": -1}},
+                {"t": 603.0, "e": "zeus_edit", "d": {"act": "object_edited", "cls": "B_Truck_01_ammo_F", "pos": [11600, 11920, 23], "gid": -1}},
+            ],
+        }, llm)
+        self.assertEqual(len(pipe.wm.zeus_actions), 4)
+        self.assertFalse(pipe.fsm.is_zeus_yielding())
+
+        pipe.step({
+            "k": "events", "t": 610.0, "ep": "ep_bw1",
+            "ev": [{"t": 610.0, "e": "zeus_edit", "d": {"act": "waypoint_placed", "cls": "", "pos": [8600, 18200, 0], "gid": 304}}],
+        }, llm)
+        self.assertTrue(pipe.fsm.is_zeus_yielding())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

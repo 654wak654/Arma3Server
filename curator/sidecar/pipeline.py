@@ -242,6 +242,11 @@ class CuratorPipeline:
                 if isinstance(ogid, int) and ogid >= 0:
                     self.picture.record_order_unreachable(ogid, self.wm.mission_time)
 
+            if hat == "B" and ok and isinstance(act, dict) and act.get("kind") in ("civ_react_area", "civ_divert_traffic"):
+                zpos = act.get("center_pos") or act.get("avoid_pos")
+                zmood = str(act.get("mood") or "divert")
+                self.fsm.record_civ_zone(zpos, zmood, self.wm.mission_time)
+
             pr = ProposalRecord(
                 proposal_id=self.fsm.next_proposal_id(),
                 hat=hat,

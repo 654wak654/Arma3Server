@@ -92,6 +92,7 @@ class CuratorFSM:
         self.maneuver_times: list[float] = []
         self.last_hat_a_call: float = -999.0
         self.last_hat_b_call: float = -999.0
+        self._civ_react_zones: list[tuple[float, float, float, str]] = []
         self.proposals: list[ProposalRecord] = []
         self.executed_history: list[dict[str, Any]] = []
         self.bookmarks: list[dict[str, Any]] = []
@@ -108,6 +109,7 @@ class CuratorFSM:
         self.maneuver_times.clear()
         self.last_hat_a_call = -999.0
         self.last_hat_b_call = -999.0
+        self._civ_react_zones.clear()
         self.proposals.clear()
         self.executed_history.clear()
         self.bookmarks.clear()
@@ -325,21 +327,48 @@ class CuratorFSM:
             return True
 
         # Check civilian proximity to active combat/shots/blasts or civilian kills
+        self._civ_react_zones = [z for z in self._civ_react_zones if 0.0 <= (now - z[2]) <= 240.0]
         has_civs = any(g.side == "CIV" and g.count > 0 for g in self.wm.groups.values())
         if has_civs:
             for sig in signals:
-                if sig.get("type") in ("civ_killed", "blast", "shot"):
+                st = sig.get("type")
+                if st in ("civ_killed", "blast", "shot"):
                     pos = sig.get("data", {}).get("pos")
-                    if pos and any(
-                        g.side == "CIV" and g.count > 0 and math.hypot(g.pos[0] - pos[0], g.pos[1] - pos[1]) <= 450.0
+                    if not (pos and len(pos) >= 2):
+                        continue
+                    px, py = float(pos[0]), float(pos[1])
+                    if not any(
+                        g.side == "CIV" and g.count > 0 and math.hypot(g.pos[0] - px, g.pos[1] - py) <= 450.0
                         for g in self.wm.groups.values()
                     ):
-                        return True
+                        continue
+                    if st == "civ_killed":
+                        # Always allow escalation to flee_away unless already fled in this zone within 60s
+                        recently_fled = any(
+                            zm == "flee_away" and (now - zt) < 60.0 and math.hypot(zx - px, zy - py) <= 500.0
+                            for zx, zy, zt, zm in self._civ_react_zones
+                        )
+                        if not recently_fled:
+                            return True
+                    else:
+                        in_cooldown = any(
+                            math.hypot(zx - px, zy - py) <= 500.0
+                            for zx, zy, _, _ in self._civ_react_zones
+                        )
+                        if not in_cooldown:
+                            return True
 
         # Rare isolated detour check (>1.2 km from all mission AI for >= 10 min)
         if self.wm.isolation_seconds >= 600.0 and (now - self.last_hat_b_call) >= 180.0:
             return True
         return False
+
+    def record_civ_zone(self, pos: list[float] | None, mood: str, now: float) -> None:
+        if not pos or len(pos) < 2:
+            return
+        self._civ_react_zones.append((float(pos[0]), float(pos[1]), now, mood))
+        if len(self._civ_react_zones) > 32:
+            self._civ_react_zones = self._civ_react_zones[-32:]
 
     def validate_action(self, hat: str, action: dict[str, Any], snapshot_id: int) -> tuple[bool, str]:
         """Enforce all §6 server invariants and return (ok, reason) — run even in Shadow Mode!"""
