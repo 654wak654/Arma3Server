@@ -50,7 +50,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    ```bash
    Arma3Server/curator/ext/build_linux.sh
    ```
-   Compiles `mco_curator_x64.so` (verified Debian Bookworm `GLIBC <= 2.36` / `GLIBCXX <= 3.4.30`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`.
+   Compiles `mco_curator_x64.so` (statically linked `libstdc++`/`libgcc`, verified Debian Bookworm `GLIBC <= 2.36`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`.
 
 ## Remote SQF Script Fetcher (`mco_fnc_fetchScript`)
 

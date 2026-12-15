@@ -733,26 +733,73 @@ static void mcoCuratorOnUnload() {
 
 extern "C" {
 
+static int handleExtensionArgs(
+    char *output,
+    int outputSize,
+    const char *function,
+    const char **args,
+    int argsCnt
+);
+
 MCO_EXT_EXPORT void MCO_EXT_CALL RVExtensionVersion(char *output, int outputSize) {
-    mco_curator::writeOut(output, outputSize, mco_curator::kVersion);
+    try {
+        mco_curator::writeOut(output, outputSize, mco_curator::kVersion);
+    } catch (...) {
+        if (output && outputSize > 0) {
+            output[0] = '\0';
+        }
+    }
 }
 
 MCO_EXT_EXPORT void MCO_EXT_CALL RVExtensionRegisterCallback(
     int (*callbackProc)(char const *name, char const *function, char const *data)
 ) {
-    mco_curator::S().callback.store(callbackProc);
-    mco_curator::ensureStarted();
+    try {
+        mco_curator::S().callback.store(callbackProc);
+        mco_curator::ensureStarted();
+    } catch (...) {
+    }
 }
 
 MCO_EXT_EXPORT void MCO_EXT_CALL RVExtension(char *output, int outputSize, const char *function) {
-    if (function && std::strcmp(function, "version") == 0) {
-        mco_curator::writeOut(output, outputSize, mco_curator::kVersion);
-        return;
+    try {
+        if (function && std::strcmp(function, "version") == 0) {
+            mco_curator::writeOut(output, outputSize, mco_curator::kVersion);
+            return;
+        }
+        mco_curator::writeOut(output, outputSize, "");
+    } catch (...) {
+        if (output && outputSize > 0) {
+            output[0] = '\0';
+        }
     }
-    mco_curator::writeOut(output, outputSize, "");
 }
 
 MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
+    char *output,
+    int outputSize,
+    const char *function,
+    const char **args,
+    int argsCnt
+) {
+    try {
+        return handleExtensionArgs(output, outputSize, function, args, argsCnt);
+    } catch (...) {
+        if (output && outputSize > 0) {
+            const char *msg = "internal error";
+            size_t maxCopy = static_cast<size_t>(outputSize - 1);
+            size_t n = std::strlen(msg);
+            if (n > maxCopy) {
+                n = maxCopy;
+            }
+            std::memcpy(output, msg, n);
+            output[n] = '\0';
+        }
+        return 1;
+    }
+}
+
+static int handleExtensionArgs(
     char *output,
     int outputSize,
     const char *function,
