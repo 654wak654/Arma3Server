@@ -1,0 +1,81 @@
+if (!isServer) exitWith {};
+
+private _players = (call BIS_fnc_listPlayers) select { !isNull _x };
+private _arr = [];
+{
+    private _u = _x;
+    private _ow = _u getVariable ["ace_medical_openWounds", createHashMap];
+    private _owCnt = 0;
+    if (_ow isEqualType createHashMap) then {
+        { _owCnt = _owCnt + count _y; } forEach _ow;
+    };
+    private _frac = _u getVariable ["ace_medical_fractures", [0, 0, 0, 0, 0, 0]];
+    private _hasFrac = (_frac isEqualType []) && { (_frac findIf { _x > 0 }) >= 0 };
+    private _v = vehicle _u;
+    private _pos = getPosASL _u;
+    private _inVeh = _v isNotEqualTo _u;
+    private _vDmg = if (_inVeh) then { round ((damage _v) * 100) / 100 } else { 0 };
+    private _vFuel = if (_inVeh) then { round ((fuel _v) * 100) / 100 } else { 0 };
+
+    // Ensure player also has throttled FiredMan EH attached
+    [group _u, false] call mco_curator_fnc_assignGid;
+
+    _arr pushBack (createHashMapFromArray [
+        ["uid", getPlayerUID _u],
+        ["n", name _u],
+        ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
+        ["a", alive _u],
+        ["u", _u getVariable ["ACE_isUnconscious", false]],
+        ["ca", _u getVariable ["ace_medical_inCardiacArrest", false]],
+        ["bv", round ((_u getVariable ["ace_medical_bloodVolume", 6.0]) * 100) / 100],
+        ["bl", round ((_u getVariable ["ace_medical_woundBleeding", 0]) * 1000) / 1000],
+        ["ow", _owCnt],
+        ["fr", _hasFrac],
+        ["lm", _u getVariable ["ace_medical_isLimping", false]],
+        ["pn", round ((_u getVariable ["ace_medical_pain", 0]) * 100) / 100],
+        ["md", _u getVariable ["ace_medical_medicClass", 0]],
+        ["sp", round ((getSuppression _u) * 100) / 100],
+        ["vh", if (_inVeh) then { typeOf _v } else { "" }],
+        ["vd", _vDmg],
+        ["vf", _vFuel]
+    ]);
+} forEach _players;
+
+private _specs = if (!isNil "ace_spectator_fnc_players") then {
+    (call ace_spectator_fnc_players) apply { name _x }
+} else {
+    []
+};
+
+private _fobs = [];
+{
+    private _obj = _x param [0, objNull];
+    private _lbl = _x param [1, ""];
+    if (!isNull _obj && {alive _obj}) then {
+        private _fp = getPosASL _obj;
+        _fobs pushBack [round (_fp select 0), round (_fp select 1), _lbl];
+    };
+} forEach (missionNamespace getVariable ["mco_fobs", []]);
+
+private _rps = [];
+private _rpMap = missionNamespace getVariable ["mco_rallyPoints", createHashMap];
+if (_rpMap isEqualType createHashMap) then {
+    {
+        private _dish = _y param [0, objNull];
+        if (!isNull _dish && {alive _dish}) then {
+            private _rp = getPosASL _dish;
+            _rps pushBack [_x, round (_rp select 0), round (_rp select 1)];
+        };
+    } forEach _rpMap;
+};
+
+private _pkt = createHashMapFromArray [
+    ["k", "slice_a"],
+    ["t", CBA_missionTime],
+    ["p", _arr],
+    ["spec", _specs],
+    ["spec_t", missionNamespace getVariable ["mco_spectatorTime", 240]],
+    ["fobs", _fobs],
+    ["rps", _rps]
+];
+[_pkt] call mco_curator_fnc_sendPacket;

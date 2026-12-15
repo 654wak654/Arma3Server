@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>MCo AI Curator — Tactical Command</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="healthDot"></span>
+      <strong>MCo CURATOR</strong>
+      <span class="pill" id="worldPill">ALTIS</span>
+      <span class="pill mono" id="clockPill">T+00:00</span>
+      <span class="pill state-pill" id="fsmPill">STAGING</span>
+      <span class="pill warn hidden" id="yieldPill">ZEUS YIELD</span>
+    </div>
+
+    <div class="controls">
+      <div class="seg" role="group" aria-label="Curator Mode">
+        <button data-mode="SHADOW" class="active">SHADOW</button>
+        <button data-mode="ASSISTANT">ASSISTANT</button>
+        <button data-mode="AUTO">AUTO</button>
+        <button data-mode="PAUSED">PAUSE</button>
+      </div>
+
+      <select id="modelSel" aria-label="Gemini Model">
+        <option value="gemini-4-hydrogen|high">hydrogen / high</option>
+        <option value="gemini-4-hydrogen|medium">hydrogen / med</option>
+        <option value="gemini-4-neon|high">neon / high</option>
+      </select>
+
+      <button id="btnBookmark" class="btn">Bookmark</button>
+      <button id="btnResync" class="btn">Resync</button>
+      <button id="btnReplayToggle" class="btn">Replay</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="map-pane">
+      <div class="map-toolbar">
+        <div class="seg" role="group" aria-label="Map Layer">
+          <button data-layer="BOTH" class="active">BOTH</button>
+          <button data-layer="TRUTH">GROUND TRUTH</button>
+          <button data-layer="FOW">FOG OF WAR</button>
+        </div>
+        <button id="btnFitAo" class="btn sm">Fit AO</button>
+        <button id="btnFitAll" class="btn sm">Full Map</button>
+        <span class="mono muted" id="cursorReadout">Grid --- / ---</span>
+      </div>
+      <canvas id="mapCanvas"></canvas>
+      <div class="map-legend">
+        <span><i class="sw blu"></i>WEST</span>
+        <span><i class="sw mob"></i>MOBILE</span>
+        <span><i class="sw pat"></i>PATROL</span>
+        <span><i class="sw lck"></i>LOCKED</span>
+        <span><i class="sw qrf"></i>QRF</span>
+        <span><i class="sw civ"></i>CIV</span>
+        <span><i class="sw fow"></i>FOW INTEL</span>
+      </div>
+    </section>
+
+    <aside class="sidebar">
+      <div class="panel-hdr">
+        <h2>Commander Feed</h2>
+        <span class="mono muted" id="evalSummary">0 props</span>
+      </div>
+
+      <form id="noteForm" class="note-form">
+        <input id="noteInput" type="text" placeholder="Zeus Director Note (e.g. Hold N patrol 10m)..." autocomplete="off">
+        <button type="submit" class="btn primary">Send</button>
+      </form>
+
+      <div id="feedList" class="feed-list scroller"></div>
+    </aside>
+  </main>
+
+  <section id="replayBar" class="replay-bar hidden">
+    <select id="recSelect" aria-label="Recording"></select>
+    <button id="btnLoadRec" class="btn sm">Load</button>
+    <input id="replaySlider" type="range" min="0" max="0" value="0">
+    <span id="replayLabel" class="mono muted">0 / 0</span>
+    <button id="btnExitReplay" class="btn sm">Live</button>
+  </section>
+
+  <footer class="bottombar">
+    <div id="aceStrip" class="ace-strip scroller"></div>
+    <div class="telemetry mono muted" id="telemetryBar">
+      FPS -- | AI -- | p50/p95 --/-- ms | $0.0000
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

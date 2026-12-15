@@ -1,0 +1,75 @@
+# MCo AI Curator (`@mco_curator`)
+
+The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloads), combining two server-side capabilities in a single `.so`/`.dll` + `.pbo`:
+1. **AI Curator** — Server-side, Fog-of-War operational commander and living-world steward for Arma 3 MCo ops (Shadow / Assistant / Auto modes + Dark Tactical Web Dashboard on `zeus.mcore.xyz`). See [DESIGN.md](DESIGN.md) for the full architecture, state machine, C2 model, and roadmap.
+2. **Remote SQF Script Fetcher (`mco_fnc_fetchScript`)** — Off-thread HTTPS/HTTP script loader from `mts2.mcore.xyz` (up to 2 MB, comment stripping, UTF-8 8 KB chunking, FIFO execution) bypassing Arma's 32 KB Debug Console limit.
+
+## Layout
+- `DESIGN.md` — Architecture & design blueprint (including Milestone 0 benchmarks).
+- `maps/altis.json.gz` — Pre-baked Altis Island Atlas (50 m heightmap, 5,145 road polylines, 35 bridges, 172 locations, 300 m forest/urban land-cover).
+- `data/modpack.json` — Static MCo faction tiers (`mco_factionCoefNamespace`), LR radio backpacks, and vehicle categories.
+- `ext/` — Dual-target C++17 native extension (`mco_curator_x64.so` on Linux via `dlopen(libcurl.so.4)`, `mco_curator_x64.dll` on Windows via WinHTTP) serving both Curator sidecar IPC and `mts2.mcore.xyz` script fetching.
+- `addon/mco_curator/` — Server-only SQF addon (`-serverMod=@mco_curator`) providing both the Curator single-slot frame budgeter (`MCO_CURATOR_Meta`, monotonic `mco_curator_gid`, Slices A/B/C, throttled event ring-buffer, batched `terrainIntersectASL`, 10 closed actions) and `mco_fnc_fetchScript`.
+- `sidecar/` — Python sidecar daemon (`server.py`, `atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py`, `replay.py`, and `static/` Dark Tactical Dashboard).
+- `tools/` — `extract_atlas.py` (pre-bakes new islands via `mco_dev_bridge`) and `pack_pbo.py` (pure-Python Arma 3 PBO packer).
+
+## Quick Start (Local Windows Experimentation on `ozan-pc`)
+
+1. **Build `@mco_curator` (Windows `.dll` + PBO):**
+   ```bat
+   cd Arma3Server\curator\ext
+   build_windows.bat
+   ```
+   Stages `Arma3Server\curator\out\@mco_curator\` (`mco_curator_x64.dll` + `addons\mco_curator.pbo` + `mod.cpp`). Load as a local mod in Arma 3 Launcher (with `-noBE` during local testing).
+
+2. **Start the Python Sidecar & Dark Tactical Dashboard:**
+   ```bash
+   cd Arma3Server/curator/sidecar
+   # Optional: pip install -r requirements.txt  (also supports stdlib REST fallback)
+   export GEMINI_API_KEY="your-key"
+   python3 server.py --mode SHADOW --host 127.0.0.1 --port 18770
+   ```
+   *(Add `--dry-mock` to test the full pipeline & dashboard without spending API credits.)*
+   Open `http://127.0.0.1:18770` in your browser.
+   *(If running the sidecar on Linux `debian` over Tailscale while Arma runs on `ozan-pc`, set `MCO_CURATOR_HOST=100.99.223.25` or place `host=100.99.223.25` in `mco_curator.ini` beside the DLL.)*
+
+3. **Offline Replay & A/B Testing (No Arma Required):**
+   ```bash
+   cd Arma3Server/curator/sidecar
+   python3 replay.py ../recordings/<op>.jsonl --model gemini-4-hydrogen --thinking high --seed 42
+   python3 replay.py ../recordings/<op>.jsonl --model gemini-4-neon --thinking high --seed 42 --out ../recordings/ab_neon.jsonl
+   ```
+
+## Linux Dedicated Server Build & `zeus.mcore.xyz` Deployment (`Arma3Server`)
+1. **Automatic on fresh Hetzner spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:bookworm-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
+2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3`, `curator` (`127.0.0.1:18770`, recordings in `curator/recordings/`), and `cloudflared` together under `arma.service`.
+3. **Cloudflare Zero Trust setup (`zeus.mcore.xyz`):**
+   - Keep `arma.mcore.xyz` as raw unproxied DNS for Arma 3 UDP traffic.
+   - Create a Cloudflare Tunnel pointing `zeus.mcore.xyz` → `http://127.0.0.1:18770`, protect `zeus.mcore.xyz/*` with a **Cloudflare Access** policy (allowlisted Zeus emails), and set `CLOUDFLARE_TUNNEL_TOKEN` + `GEMINI_API_KEY` + `CURATOR_MODE=SHADOW` (or `ASSISTANT`) in `Arma3Server/.env`.
+4. **Manual Linux build (dev host):**
+   ```bash
+   Arma3Server/curator/ext/build_linux.sh
+   ```
+   Compiles `mco_curator_x64.so` (verified Debian Bookworm `GLIBC <= 2.36` / `GLIBCXX <= 3.4.30`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`.
+
+## Remote SQF Script Fetcher (`mco_fnc_fetchScript`)
+
+Run from Debug Console (**`SERVER EXEC`**) or ZEN Execute Code (`Target: Server`) — works identically with or without the Curator Python sidecar running:
+
+```sqf
+// Single script (default mode "call", args [])
+"https://mts2.mcore.xyz/mission-scripts/altis_skybreaker.sqf" call mco_fnc_fetchScript;
+
+// Single script with custom arguments and mode ("call" or "spawn")
+["https://mts2.mcore.xyz/mission-scripts/altis_skybreaker.sqf", [10, "CUP_O_SLA", true], "call"] call mco_fnc_fetchScript;
+
+// Ordered batch — downloads concurrently off-thread, executes strictly in FIFO order
+[
+    "https://mts2.mcore.xyz/mission-scripts/lib_core.sqf",
+    "https://mts2.mcore.xyz/mission-scripts/lib_combat.sqf",
+    "https://mts2.mcore.xyz/mission-scripts/altis_skybreaker.sqf"
+] call mco_fnc_fetchScript;
+```
+
+- **Security & limits:** Host allowlisted strictly to `mts2.mcore.xyz` (HTTP/HTTPS standard ports only, per-hop redirect allowlist validation, 5 redirects max, 2 MB response cap, binary NUL rejection).
+- **SQF sanitizer:** Strips UTF-8 BOM, normalizes `\r\n` → `\n`, strips `//` and `/* */` comments outside string literals while preserving line numbers (no `#define` / `#include`), and delivers UTF-8-safe 8 KB chunks via `ExtensionCallback` (`fetch_done` / `fetch_error`) with a `0.5s` watchdog fallback.

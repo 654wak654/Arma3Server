@@ -1,0 +1,7 @@
+ext/build-linux/
+ext/build-win/
+out/
+recordings/
+**/__pycache__/
+*.pyc
+.venv/

@@ -299,6 +299,46 @@ def download_and_extract_modfile(base_url: str, rel_path: str, is_raw: bool):
         copy2(target_path, ROOT_PATH / "keys")
 
 
+def build_and_stage_curator():
+    if getenv("CURATOR_ENABLED", "true").lower() in ("0", "false", "no"):
+        logger.info("CURATOR_ENABLED is disabled; skipping @mco_curator staging.")
+        return
+
+    curator_dir = ROOT_PATH / "curator"
+    if not (curator_dir / "Dockerfile").is_file():
+        return
+
+    servermods = ROOT_PATH / "servermods"
+    servermods.mkdir(parents=True, exist_ok=True)
+    logger.info("Building & staging servermods/@mco_curator in parallel...")
+
+    compose_file = ROOT_PATH / "docker-compose.yml"
+    try:
+        docker_ok = run(["docker", "compose", "version"], stdout=DEVNULL, stderr=DEVNULL).returncode == 0
+    except OSError:
+        docker_ok = False
+    if docker_ok and compose_file.is_file():
+        run(
+            ["docker", "compose", "--file", str(compose_file), "build", "curator"],
+            check=True,
+        )
+        run(
+            ["docker", "compose", "--file", str(compose_file), "run", "--rm", "--no-deps", "curator", "--stage-only"],
+            check=True,
+        )
+        logger.info("Staged servermods/@mco_curator via Docker builder.")
+        return
+
+    build_sh = curator_dir / "ext" / "build_linux.sh"
+    if build_sh.is_file():
+        run(["bash", str(build_sh)], check=True)
+        staged = curator_dir / "out" / "@mco_curator"
+        dest = servermods / "@mco_curator"
+        rmtree(dest, ignore_errors=True)
+        run(["cp", "-r", str(staged), str(dest)], check=True)
+        logger.info("Staged servermods/@mco_curator via local build_linux.sh.")
+
+
 if __name__ == "__main__":
     load_env(ROOT_PATH / ".env")
 
@@ -332,7 +372,8 @@ if __name__ == "__main__":
 
         workers = min(8, (os.cpu_count() or 4) * 2)
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [
+            futures = [executor.submit(build_and_stage_curator)]
+            futures.extend(
                 executor.submit(
                     download_and_extract_modfile,
                     base_url,
@@ -340,7 +381,7 @@ if __name__ == "__main__":
                     is_raw,
                 )
                 for rel_path, _, is_raw in mod_entries
-            ]
+            )
             for future in as_completed(futures):
                 future.result()
     finally:

@@ -1,0 +1,119 @@
+params [["_grps", []], ["_sweepId", 0], ["_isFinal", false]];
+if (!isServer) exitWith {};
+
+private _west = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
+private _arr = [];
+
+{
+    private _grp = _x;
+    if (isNull _grp) then { continue };
+    private _sd = side _grp;
+    if !(_sd in [east, independent, civilian]) then { continue };
+
+    private _us = units _grp;
+    private _alive = _us select { alive _x };
+    private _gid = [_grp, false] call mco_curator_fnc_assignGid;
+    if (_alive isEqualTo []) then {
+        _arr pushBack (createHashMapFromArray [
+            ["gid", _gid],
+            ["sd", str _sd],
+            ["n", 0]
+        ]);
+        continue;
+    };
+
+    private _ldr = leader _grp;
+    private _pos = getPosASL _ldr;
+    private _uncon = { _x getVariable ["ACE_isUnconscious", false] } count _alive;
+    private _cap = { _x getVariable ["ace_captives_isHandcuffed", false] } count _alive;
+
+    // Detect LOCKED / pinned / sleeper / static flags
+    private _locked =
+        (_grp getVariable ["mco_curator_locked", false])
+        || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
+        || { !(_ldr checkAIFeature "PATH") }
+        || { _cap == count _alive };
+
+    private _v = vehicle _ldr;
+    private _inVeh = _v isNotEqualTo _ldr;
+    private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
+    private _vehAlt = if (_inVeh) then { round ((getPosATL _v) select 2) } else { 0 };
+    private _vehSpd = if (_inVeh) then { round (abs (speed _v)) } else { 0 };
+    if ((_grp getVariable ["mco_curator_qrf_transit", false]) && { !_inVeh || { !(_v isKindOf "Air") && { _vehAlt <= 2 } && { _vehSpd <= 3 } } }) then {
+        _grp setVariable ["mco_curator_qrf_transit", false];
+    };
+
+    // Explicit LR radio hardware check (backpack / LAMBS flag / vehicle radio)
+    private _hasLrPack = false;
+    private _rtoAlive = false;
+    {
+        if (
+            (_x getVariable ["lambs_danger_dangerRadio", false])
+            || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
+            || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
+        ) exitWith {
+            _hasLrPack = true;
+            _rtoAlive = true;
+        };
+    } forEach _alive;
+
+    private _hasVehRadio = _inVeh && { !isNil "TFAR_fnc_hasVehicleRadio" } && { _v call TFAR_fnc_hasVehicleRadio };
+
+    // Engine perception of living WEST players (server-local authoritative!)
+    private _percep = [];
+    if (_sd in [east, independent]) then {
+        {
+            private _ka = _grp knowsAbout _x;
+            if (_ka >= 0.5) then {
+                private _tk = _ldr targetKnowledge _x;
+                private _tp = _tk select 6;
+                _percep pushBack [
+                    name _x,
+                    round (_ka * 100) / 100,
+                    _tk select 0,
+                    round ((_tk select 2) * 10) / 10,
+                    round ((_tk select 5) * 10) / 10,
+                    [round (_tp select 0), round (_tp select 1), round (_tp select 2)]
+                ];
+            };
+        } forEach _west;
+    };
+
+    private _ldrCls = typeOf _ldr;
+    private _ldrRank = rank _ldr;
+
+    _arr pushBack (createHashMapFromArray [
+        ["gid", _gid],
+        ["sd", str _sd],
+        ["fac", faction _ldr],
+        ["n", count _alive],
+        ["uc", _uncon],
+        ["cap", _cap],
+        ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
+        ["b", behaviour _ldr],
+        ["cm", combatMode _grp],
+        ["lk", _locked],
+        ["lt", _grp getVariable ["lambs_main_currentTactic", ""]],
+        ["ut", _ldr getVariable ["lambs_main_currentTask", ""]],
+        ["lc", round ((_grp getVariable ["lambs_danger_contact", 0]) * 10) / 10],
+        ["vc", _vehCls],
+        ["va", _vehAlt],
+        ["vs", _vehSpd],
+        ["lrp", _hasLrPack],
+        ["vr", _hasVehRadio],
+        ["ldr", _ldrCls],
+        ["rnk", _ldrRank],
+        ["wp", count (waypoints _grp)],
+        ["orig", _grp getVariable ["mco_curator_origin", "mission"]],
+        ["k", _percep]
+    ]);
+} forEach _grps;
+
+private _pkt = createHashMapFromArray [
+    ["k", "slice_b"],
+    ["t", CBA_missionTime],
+    ["sw", _sweepId],
+    ["fin", _isFinal],
+    ["g", _arr]
+];
+[_pkt] call mco_curator_fnc_sendPacket;

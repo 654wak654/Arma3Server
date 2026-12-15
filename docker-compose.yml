@@ -14,5 +14,22 @@ services:
       - 'steamcmd:/steamcmd'
     env_file: .env
     restart: unless-stopped
+  curator:
+    build: ./curator
+    container_name: curator
+    network_mode: host
+    volumes:
+      - './curator/recordings:/app/recordings'
+      - './servermods:/servermods'
+    env_file: .env
+    restart: unless-stopped
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: cloudflared
+    network_mode: host
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    restart: unless-stopped
 volumes:
   steamcmd:
