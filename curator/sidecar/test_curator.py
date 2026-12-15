@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+"""Automated regression & metamorphic verification suite for MCo AI Curator.
+
+Covers:
+  1. Metamorphic Fog-of-War leak test (Idea 1 & #5)
+  2. Two-Way C2 & RTO-kill test + intel_id-locked relay_radio_intel (Idea 2 & #6)
+  3. Op epoch lifecycle reset & CONCLUDED -> STAGING (#2, #4, Idea 3)
+  4. Resync ghost elimination, seen_age == -1 guard, visual-upgrading-acoustic (P1s)
+  5. Unconfigured API key, null Gemini JSON safety, digest idle-skip, error non-recording (#7, #24)
+  6. Assistant approvals, mid-flight mode switch, Option B stand-down + ZEUS_YIELD (#8)
+  7. Split-port HTTP security, Cf-* rejection, token auth, CSRF, bidirectional seq/ack (#13, #20)
+  8. Golden --no-llm replay digest reproducibility (Idea 6)
+"""
+
+from __future__ import annotations
+
+import copy
+import http.client
+import json
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+SIDECAR_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SIDECAR_DIR))
+
+from atlas import ModpackCatalog  # noqa: E402
+from gemini_client import GeminiCuratorClient  # noqa: E402
+from pipeline import CuratorPipeline  # noqa: E402
+from replay import run_replay  # noqa: E402
+from server import CuratorApp, make_handler  # noqa: E402
+
+
+def _make_base_packets(epoch: str = "CO33_MCo_Base:123:1") -> list[dict]:
+    return [
+        {
+            "k": "scan_meta",
+            "t": 100.0,
+            "ep": epoch,
+            "resync": False,
+            "world": "Altis",
+            "worldSize": 30720,
+            "mission": "CO33_MCo_Base",
+            "opName": "TestOp",
+            "run_id": 1,
+            "has_mco_op": True,
+            "base_pos": [20777, 7239],
+            "meta": {"epoch": epoch, "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [],
+            "tasks": [["t1", "ASSIGNED", "Clear Kore", "", [7141, 16428]]],
+        },
+        {
+            "k": "scan_groups",
+            "t": 101.0,
+            "ep": epoch,
+            "g": [
+                # G1: radio NONE patrol at Kore
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [7141, 16428, 80], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_AR_F", "lt": "taskPatrol", "wp": 4},
+                # G2: radio SR at Amoni (~540m away)
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [7600, 16700, 80], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+                # G3: radio SR at Amfissa (~580m from G2)
+                {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [8100, 17000, 80], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_TL_F", "lt": "", "wp": 1},
+            ],
+        },
+        {"k": "scan_done", "t": 102.0, "ep": epoch, "resync": False},
+        {
+            "k": "slice_a",
+            "t": 150.0,
+            "ep": epoch,
+            "p": [{"uid": "p1", "n": "Ozan", "p": [12000, 14000, 40], "a": True}],
+            "spec": [],
+            "fobs": [],
+            "rps": [],
+        },
+    ]
+
+
+class TestCuratorRemediation(unittest.TestCase):
+    def setUp(self) -> None:
+        self.catalog = ModpackCatalog.load()
+
+    def test_01_metamorphic_fow_leak(self) -> None:
+        """Perturbing unperceived ground truth MUST produce byte-identical Hat A prompts."""
+        llm = GeminiCuratorClient(dry_mock=True)
+
+        def run_scenario(perturb: bool) -> tuple[str, str]:
+            pipe = CuratorPipeline(self.catalog, seed=777, mode="SHADOW")
+            pipe.reset_for_epoch("ep_fow_1", world="Altis", seed=777)
+            for pkt in _make_base_packets("ep_fow_1"):
+                pipe.step(pkt, llm)
+
+            if perturb:
+                # 1. Teleport unseen players far across Altis
+                pipe.step({
+                    "k": "slice_a", "t": 180.0, "ep": "ep_fow_1",
+                    "p": [{"uid": "p1", "n": "Ozan", "p": [4200, 21000, 50], "a": True}],
+                    "spec": [], "fobs": [], "rps": [],
+                }, llm)
+                # 2. Silently wipe NONE-radio G1 (4 -> 0) and kill 3 of 4 in G2 BEFORE G2's check-in fires!
+                pipe.step({
+                    "k": "events", "t": 185.0, "ep": "ep_fow_1",
+                    "ev": [{"t": 185.0, "e": "unit_killed", "d": {"gid": 1, "side": "GUER", "k_player": True, "pos": [7141, 16428, 80]}}],
+                }, llm)
+                pipe.step({
+                    "k": "slice_b", "t": 190.0, "ep": "ep_fow_1", "sw": 1, "fin": True,
+                    "g": [
+                        {"gid": 1, "sd": "GUER", "n": 0},
+                        {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 1, "p": [7650, 16720, 80], "b": "AWARE", "srr": True, "k": []},
+                        {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [8150, 17050, 80], "b": "AWARE", "srr": True, "k": []},
+                    ],
+                }, llm)
+            else:
+                pipe.step({
+                    "k": "slice_a", "t": 180.0, "ep": "ep_fow_1",
+                    "p": [{"uid": "p1", "n": "Ozan", "p": [12000, 14000, 40], "a": True}],
+                    "spec": [], "fobs": [], "rps": [],
+                }, llm)
+                pipe.step({
+                    "k": "slice_b", "t": 190.0, "ep": "ep_fow_1", "sw": 1, "fin": True,
+                    "g": [
+                        {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7141, 16428, 80], "b": "AWARE", "srr": False, "k": []},
+                        {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7600, 16700, 80], "b": "AWARE", "srr": True, "k": []},
+                        {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [8100, 17000, 80], "b": "AWARE", "srr": True, "k": []},
+                    ],
+                }, llm)
+
+            payload = pipe.build_hat_a_payload(llm)
+            # Strip snapshot_id (which increments per slice_a/b packet); check ALL tactical content bytes!
+            payload.pop("snapshot_id", None)
+            return json.dumps(payload, sort_keys=True, separators=(",", ":")), pipe.fsm.state
+
+        base_bytes, base_state = run_scenario(perturb=False)
+        pert_bytes, pert_state = run_scenario(perturb=True)
+        self.assertEqual(base_state, pert_state)
+        self.assertEqual(base_bytes, pert_bytes, "Fog-of-War leaked unperceived ground truth into Hat A prompt!")
+
+    def test_02_two_way_c2_and_relay_intel_id(self) -> None:
+        """Killing RTO blocks both relays and incoming orders; relay_radio_intel requires real intel_id."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=42, mode="AUTO")
+        pipe.reset_for_epoch("ep_c2", world="Altis", seed=42)
+        for pkt in _make_base_packets("ep_c2"):
+            pipe.step(pkt, llm)
+
+        # G2 (SR) can receive orders; G1 (NONE) cannot!
+        ok1, rsn1 = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 1, "pos": [7200, 16500]}, 1)
+        self.assertFalse(ok1)
+        self.assertEqual(rsn1, "order_no_comms")
+        ok2, _ = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 2, "pos": [7200, 16500]}, 1)
+        self.assertTrue(ok2)
+
+        # G2 spots player -> starts relay
+        pipe.step({
+            "k": "slice_b", "t": 200.0, "ep": "ep_c2", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7600, 16700, 80], "b": "COMBAT", "srr": True, "k": [["Ozan", 3.8, True, 198.0, 4.0, [7450, 16600, 80], 2.0]]},
+                {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [8100, 17000, 80], "b": "AWARE", "srr": True, "k": []},
+            ],
+        }, llm)
+        # Advance clock past max LOW relay delay (90s) -> intel delivered
+        res = pipe.step({
+            "k": "slice_b", "t": 310.0, "ep": "ep_c2", "sw": 2, "fin": True,
+            "g": [
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7600, 16700, 80], "b": "COMBAT", "srr": True, "k": []},
+                {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [8100, 17000, 80], "b": "AWARE", "srr": True, "k": []},
+            ],
+        }, llm)
+        self.assertTrue(len(res["new_intel"]) >= 1)
+        intel = res["new_intel"][0]
+
+        # Fabricated intel_id rejected
+        ok_bad, rsn_bad = pipe.fsm.validate_action("A", {"kind": "relay_radio_intel", "from_group": 2, "to_group": 3, "intel_id": "fake_999", "pos": [1, 1]}, 2)
+        self.assertFalse(ok_bad)
+        self.assertEqual(rsn_bad, "relay_invalid_intel_id")
+
+        # Valid intel_id snaps hallucinated pos [1, 1] to intel.reported_pos!
+        act_good = {"kind": "relay_radio_intel", "from_group": 2, "to_group": 3, "intel_id": intel.intel_id, "pos": [1, 1]}
+        ok_good, _ = pipe.fsm.validate_action("A", act_good, 2)
+        self.assertTrue(ok_good)
+        self.assertEqual(act_good["pos"], [float(intel.reported_pos[0]), float(intel.reported_pos[1])])
+
+        # Now kill G2's RTO (srr=False) -> G2 can no longer receive orders!
+        pipe.step({
+            "k": "slice_b", "t": 340.0, "ep": "ep_c2", "sw": 3, "fin": True,
+            "g": [{"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [7600, 16700, 80], "b": "COMBAT", "srr": False, "k": []}],
+        }, llm)
+        ok_after, rsn_after = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 2, "pos": [7200, 16500]}, 3)
+        self.assertFalse(ok_after)
+        self.assertEqual(rsn_after, "order_no_comms")
+
+    def test_03_epoch_reset_and_concluded_exit(self) -> None:
+        """New op epoch resets FSM (including CONCLUDED -> STAGING), C2, and budgets after restart."""
+        app = CuratorApp(mode="SHADOW", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        for pkt in _make_base_packets("ep_1"):
+            app.handle_ingest(pkt)
+        # Complete task -> CONCLUDED, exhaust budgets and set future last_hat_a_call
+        app.handle_ingest({"k": "slice_c", "t": 3500.0, "ep": "ep_1", "fps": 50, "ai": 12, "tasks": [["t1", "SUCCEEDED", "Clear Kore", [7141, 16428]]]})
+        self.assertEqual(app.fsm.state, "CONCLUDED")
+        app.fsm.last_hat_a_call = 3600.0
+        app.fsm.maneuver_times = [3550.0, 3580.0]
+
+        # Mission restart: CBA_missionTime returns to 5.0 with new epoch!
+        for pkt in _make_base_packets("ep_2"):
+            p = copy.deepcopy(pkt)
+            p["t"] = 5.0 if p["k"] == "scan_meta" else 6.0
+            app.handle_ingest(p)
+        self.assertEqual(app.wm.epoch, "ep_2")
+        self.assertEqual(app.fsm.state, "LIVING_WORLD")  # reset STAGING -> slice_a outside base -> LIVING_WORLD
+        self.assertEqual(app.fsm.maneuver_times, [])
+        self.assertLess(app.fsm.last_hat_a_call, 0.0)
+
+    def test_04_resync_ghosts_seen_age_neg1_and_visual_upgrade(self) -> None:
+        """Roster-only dead groups start at count=0; seen_age=-1 isn't fresh; visual upgrades acoustic."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=99, mode="ASSISTANT")
+        # Resync with dead G9 in roster (not in scan_groups)
+        pipe.step({
+            "k": "scan_meta", "t": 500.0, "ep": "ep_resync", "resync": True,
+            "world": "Altis", "worldSize": 30720, "base_pos": [20777, 7239],
+            "meta": {"epoch": "ep_resync", "opStartTime": 100.0, "roster": {"9": [4, [7000, 16000, 50], 100.0, "IND_G_F", "GUER", False]}},
+            "markers": [], "tasks": [],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 501.0, "ep": "ep_resync", "resync": True}, llm)
+        self.assertEqual(pipe.wm.groups[9].count, 0)
+        self.assertFalse(pipe.wm.groups[9].confirmed)
+
+        # Fresh op with G2 + G3; test seen_age == -1 doesn't trigger combat episode or block stand-down
+        pipe.reset_for_epoch("ep_vis", world="Altis", seed=99)
+        for pkt in _make_base_packets("ep_vis"):
+            pipe.step(pkt, llm)
+        pipe.step({
+            "k": "slice_b", "t": 200.0, "ep": "ep_vis", "sw": 1, "fin": True,
+            "g": [{"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7600, 16700, 80], "b": "AWARE", "srr": True, "k": [["Ozan", 2.0, False, -1.0, 50.0, [7500, 16600, 80], -1.0]]}],
+        }, llm)
+        self.assertFalse(pipe.wm.groups[2].in_combat_episode)
+
+        # Acoustic shot at t=210, then visual contact at t=214 -> visual MUST NOT be throttled by acoustic!
+        pipe.step({
+            "k": "events", "t": 210.0, "ep": "ep_vis",
+            "ev": [{"t": 210.0, "e": "shot", "d": {"player": True, "sup": False, "heavy": False, "pos": [7500, 16650, 80]}}],
+        }, llm)
+        acou_relays = [r for r in pipe.c2.pending_relays.values() if r.kind == "acoustic_fire" and not r.cancelled]
+        self.assertEqual(len(acou_relays), 1)
+
+        pipe.step({
+            "k": "slice_b", "t": 214.0, "ep": "ep_vis", "sw": 2, "fin": True,
+            "g": [{"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7600, 16700, 80], "b": "COMBAT", "srr": True, "k": [["Ozan", 3.6, True, 212.0, 2.0, [7500, 16650, 80], 2.0]]}],
+        }, llm)
+        vis_relays = [r for r in pipe.c2.pending_relays.values() if r.kind == "visual_contact" and not r.cancelled]
+        self.assertEqual(len(vis_relays), 1)
+        self.assertTrue(acou_relays[0].cancelled)
+
+    def test_05_unconfigured_key_and_null_action_validation(self) -> None:
+        """Missing API key never runs mock, forces SHADOW + UNCONFIGURED; null JSON fields never crash."""
+        app = CuratorApp(mode="AUTO", dry_mock=False, allow_unauthenticated=True)
+        app.llm.api_key = ""
+        app.llm.sdk_client = None
+        if not app.llm.is_ready:
+            app.fsm.mode = "SHADOW"
+        self.assertEqual(app.health_summary()["status_badge"], "UNCONFIGURED")
+        parsed, _, usage = app.llm.decide("A", {})
+        self.assertIn("error", usage)
+        self.assertEqual(parsed["actions"][0]["kind"], "noop")
+
+        # Null fields must validate cleanly to False instead of raising TypeError
+        ok, rsn = app.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": None, "pos": None}, 1)
+        self.assertFalse(ok)
+        self.assertEqual(rsn, "missing_group_id")
+        ok2, rsn2 = app.fsm.validate_action("A", {"kind": "fire_signal_flare", "pos": [None, 500]}, 1)
+        self.assertFalse(ok2)
+        self.assertEqual(rsn2, "bad_pos")
+
+    def test_06_assistant_approvals_and_option_b_stand_down(self) -> None:
+        """Stale/over-budget approvals rejected; Option B stand-down runs in ASSISTANT & pauses on ZEUS_YIELD."""
+        app = CuratorApp(mode="ASSISTANT", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        for pkt in _make_base_packets("ep_asst"):
+            app.handle_ingest(pkt)
+
+        # Create 3 pending proposals on G2/G3
+        for idx, gid in enumerate((2, 3, 2), start=1):
+            app.pipeline.materialize_proposals(
+                "A",
+                {"rationale": f"test {idx}", "actions": [{"kind": "dispatch_investigate", "group_id": gid, "pos": [7500, 16600]}]},
+                10,
+                app.llm,
+                snap_id=1,
+                t_snap=150.0,
+                fsm_st="ALERT_INVESTIGATING",
+                dist_intel=[],
+                gt="",
+            )
+
+        # Approve prop_1 (ok) -> dispatches with pr.t = 150.0
+        ok1, rsn1 = app.decide_proposal("prop_1", True, "zeus@mcore.xyz")
+        self.assertTrue(ok1, rsn1)
+        # Approve prop_3 on same G2 -> rejected on 180s per-group cooldown!
+        ok3, rsn3 = app.decide_proposal("prop_3", True, "zeus@mcore.xyz")
+        self.assertFalse(ok3)
+        self.assertTrue(rsn3.startswith("group_cooldown"))
+
+        # Advance time +200s -> prop_2 is now stale (>90s) -> rejected!
+        app.wm.mission_time = 350.0
+        ok2, rsn2 = app.decide_proposal("prop_2", True, "zeus@mcore.xyz")
+        self.assertFalse(ok2)
+        self.assertTrue(rsn2.startswith("expired_card"))
+
+        # Option B stand-down: G1 enters combat at t=400, quiet until t=900 -> auto-dispatches in ASSISTANT
+        app.handle_ingest({
+            "k": "slice_b", "t": 400.0, "ep": "ep_asst", "sw": 2, "fin": True,
+            "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7141, 16428, 80], "b": "COMBAT", "srr": False, "k": [["Ozan", 3.0, True, 398.0, 5.0, [7500, 16600, 80], 2.0]]}],
+        })
+        # While ZEUS_YIELD active (t=900, last_zeus_edit=850), stand-down pauses!
+        app.wm.last_zeus_edit_time = 850.0
+        nd_yield = app.handle_ingest({
+            "k": "slice_b", "t": 900.0, "ep": "ep_asst", "sw": 3, "fin": True,
+            "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7141, 16428, 80], "b": "COMBAT", "srr": False, "k": []}],
+        })
+        self.assertNotIn("stand_down_group", nd_yield)
+        # Once ZEUS_YIELD clears (t=1000 > 850+120), Option B stand-down executes automatically in ASSISTANT!
+        nd_ok = app.handle_ingest({
+            "k": "slice_b", "t": 1000.0, "ep": "ep_asst", "sw": 4, "fin": True,
+            "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7141, 16428, 80], "b": "COMBAT", "srr": False, "k": []}],
+        })
+        self.assertIn("stand_down_group", nd_ok)
+
+    def test_07_http_security_split_port_csrf_and_seq_ack(self) -> None:
+        """UI blocks /api/ingest, Ingest blocks Cf-* and bad token, CSRF blocks text/plain, seq/ack deduplicates."""
+        app = CuratorApp(mode="SHADOW", token="secret_tok_123", dry_mock=True)
+        app.recorder.enabled = False
+        ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, role="ui"))
+        ing_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, role="ingest"))
+        ui_port = ui_srv.server_address[1]
+        ing_port = ing_srv.server_address[1]
+        threading.Thread(target=ui_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=ing_srv.serve_forever, daemon=True).start()
+        def _post(port: int, path: str, body: str, headers: dict[str, str]) -> tuple[int, str]:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                conn.request("POST", path, body=body, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read().decode("utf-8")
+            finally:
+                conn.close()
+
+        try:
+            # 1. UI port must return 404 on /api/ingest
+            st, _ = _post(ui_port, "/api/ingest", "{}", {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123"})
+            self.assertEqual(st, 404)
+
+            # 2. UI port CSRF: text/plain rejected (415), cross-origin rejected (403)
+            st, _ = _post(ui_port, "/api/mode", '{"mode":"AUTO"}', {"Content-Type": "text/plain"})
+            self.assertEqual(st, 415)
+            st, _ = _post(ui_port, "/api/mode", '{"mode":"AUTO"}', {"Content-Type": "application/json", "Origin": "https://evil.example"})
+            self.assertEqual(st, 403)
+
+            # 3. Ingest port: Cf-* header rejected (403), missing/wrong token rejected (401)
+            st, _ = _post(ing_port, "/api/heartbeat", "{}", {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "CF-Connecting-IP": "1.2.3.4"})
+            self.assertEqual(st, 403)
+            st, _ = _post(ing_port, "/api/heartbeat", "{}", {"Content-Type": "application/json"})
+            self.assertEqual(st, 401)
+
+            # 4. Bidirectional seq + ack: resync command retained until X-Curator-Ack arrives
+            st1, b1 = _post(ing_port, "/api/heartbeat", '{"ext":"0.3.0"}', {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "X-Curator-Ack": "0"})
+            self.assertEqual(st1, 200)
+            cmd1 = json.loads(b1.strip())
+            self.assertEqual(cmd1["op"], "resync")
+            cseq = cmd1["_cseq"]
+
+            # Next heartbeat still with Ack=0 -> command re-delivered!
+            st2, b2 = _post(ing_port, "/api/heartbeat", '{"ext":"0.3.0"}', {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "X-Curator-Ack": "0"})
+            self.assertEqual(st2, 200)
+            self.assertIn(f'"_cseq":{cseq}', b2)
+
+            # Heartbeat with Ack=cseq -> command cleared!
+            st3, b3 = _post(ing_port, "/api/heartbeat", '{"ext":"0.3.0"}', {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "X-Curator-Ack": str(cseq)})
+            self.assertEqual(st3, 200)
+            self.assertEqual(b3, "")
+
+            # Duplicate seq retry does not re-ingest; skipped seq logs GAP
+            pkt = json.dumps({"k": "slice_c", "t": 10.0, "fps": 48, "ai": 10})
+            st4, _ = _post(ing_port, "/api/ingest", pkt, {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "X-Curator-Seq": "1", "X-Curator-Ack": str(cseq)})
+            self.assertEqual(st4, 200)
+            snap_after_1 = app.wm.snapshot_id
+            st5, _ = _post(ing_port, "/api/ingest", pkt, {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "X-Curator-Seq": "1", "X-Curator-Ack": str(cseq)})
+            self.assertEqual(st5, 200)
+            self.assertEqual(app.wm.snapshot_id, snap_after_1)  # deduplicated!
+            st6, _ = _post(ing_port, "/api/ingest", pkt, {"Content-Type": "application/json", "X-Curator-Token": "secret_tok_123", "X-Curator-Seq": "5", "X-Curator-Ack": str(cseq)})
+            self.assertEqual(st6, 200)
+            self.assertTrue(any(e["cat"] == "GAP" for e in app.event_log))
+        finally:
+            ui_srv.shutdown()
+            ui_srv.server_close()
+            ing_srv.shutdown()
+            ing_srv.server_close()
+
+    def test_08_golden_replay_digest_reproducible(self) -> None:
+        """Replaying the same recording twice with --no-llm produces byte-identical decision digests."""
+        rec = SIDECAR_DIR.parent / "recordings" / "20261215_023834_altis_Briarwood_II.jsonl"
+        if not rec.is_file():
+            self.skipTest("Sample recording not present")
+        s1 = run_replay(rec, no_llm=True, seed=1337)
+        s2 = run_replay(rec, no_llm=True, seed=1337)
+        self.assertEqual(s1["decision_digest"], s2["decision_digest"])
+        self.assertGreater(s1["raw_packets"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

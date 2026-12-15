@@ -73,6 +73,7 @@ switch (_step) do {
             private _alive = (units _x) select { alive _x };
             if (_alive isEqualTo []) then { continue };
             private _gid = [_x, true] call mco_curator_fnc_assignGid;
+            if (_gid < 0) then { continue };
             private _ldr = leader _x;
             private _pos = getPosASL _ldr;
             private _v = vehicle _ldr;

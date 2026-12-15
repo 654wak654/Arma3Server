@@ -13,6 +13,7 @@ private _arr = [];
     private _us = units _grp;
     private _alive = _us select { alive _x };
     private _gid = [_grp, false] call mco_curator_fnc_assignGid;
+    if (_gid < 0) then { continue };
     if (_alive isEqualTo []) then {
         _arr pushBack (createHashMapFromArray [
             ["gid", _gid],
@@ -39,8 +40,15 @@ private _arr = [];
     private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
     private _vehAlt = if (_inVeh) then { round ((getPosATL _v) select 2) } else { 0 };
     private _vehSpd = if (_inVeh) then { round (abs (speed _v)) } else { 0 };
-    if ((_grp getVariable ["mco_curator_qrf_transit", false]) && { !_inVeh || { !(_v isKindOf "Air") && { _vehAlt <= 2 } && { _vehSpd <= 3 } } }) then {
-        _grp setVariable ["mco_curator_qrf_transit", false];
+    private _qrfTransit = _grp getVariable ["mco_curator_qrf_transit", false];
+    if (_qrfTransit) then {
+        private _qrfAge = CBA_missionTime - (_grp getVariable ["mco_curator_qrf_since", CBA_missionTime]);
+        private _dismounted = !_inVeh;
+        private _groundArrived = (!(_v isKindOf "Air")) && { (behaviour _ldr == "COMBAT") || { (_qrfAge > 45) && { count (waypoints _grp) <= 1 } && { _vehSpd <= 3 } } };
+        if (_dismounted || { _groundArrived }) then {
+            _grp setVariable ["mco_curator_qrf_transit", false];
+            _qrfTransit = false;
+        };
     };
 
     // Physical radio hardware check on conscious, uncuffed units (LR backpack / SR inventory / vehicle radio)
@@ -97,11 +105,15 @@ private _arr = [];
 
     private _ldrCls = typeOf _ldr;
     private _ldrRank = rank _ldr;
+    private _fac = faction _ldr;
+    private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
+    private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
 
     _arr pushBack (createHashMapFromArray [
         ["gid", _gid],
         ["sd", str _sd],
-        ["fac", faction _ldr],
+        ["fac", _fac],
+        ["fcoef", _fCoef],
         ["n", count _alive],
         ["uc", _uncon],
         ["cap", _cap],
@@ -121,6 +133,7 @@ private _arr = [];
         ["ldr", _ldrCls],
         ["rnk", _ldrRank],
         ["wp", count (waypoints _grp)],
+        ["qt", _qrfTransit],
         ["orig", _grp getVariable ["mco_curator_origin", "mission"]],
         ["k", _percep]
     ]);

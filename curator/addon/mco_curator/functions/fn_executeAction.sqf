@@ -24,9 +24,11 @@ if (_kind == "noop") exitWith {
 };
 
 // 1. Snapshot staleness & server FPS gate
-private _maxAge = missionNamespace getVariable ["MCO_CURATOR_MaxActionAge", 45];
-if ((CBA_missionTime - _cmdTime) > _maxAge) exitWith {
-    [false, format ["stale_snapshot:%1s", round (CBA_missionTime - _cmdTime)]] call _audit;
+private _defaultMaxAge = missionNamespace getVariable ["MCO_CURATOR_MaxActionAge", 45];
+private _maxAge = ((_cmd getOrDefault ["max_age", _defaultMaxAge]) max 10) min 120;
+private _cmdAge = CBA_missionTime - _cmdTime;
+if (_cmdAge < -5 || { _cmdAge > _maxAge }) exitWith {
+    [false, format ["stale_snapshot:%1s", round _cmdAge]] call _audit;
 };
 if (diag_fps < 25) exitWith {
     [false, format ["low_fps:%1", round diag_fps]] call _audit;
@@ -35,6 +37,8 @@ if (diag_fps < 25) exitWith {
 // Shared helpers
 private _findGrp = {
     params ["_gid"];
+    if !(_gid isEqualType 0) exitWith { grpNull };
+    if (_gid < 0) exitWith { grpNull };
     private _found = grpNull;
     {
         if ((_x getVariable ["mco_curator_gid", -1]) == _gid) exitWith { _found = _x; };
@@ -45,25 +49,39 @@ private _findGrp = {
 private _isProtected = {
     params ["_grp"];
     if (isNull _grp) exitWith { "group_null" };
+    if !(side _grp in [east, independent]) exitWith { "invalid_side" };
+    if (!local _grp) exitWith { "group_not_local" };
+    if (({ isPlayer _x } count units _grp) > 0) exitWith { "contains_players" };
     private _alive = (units _grp) select { alive _x };
     if (_alive isEqualTo []) exitWith { "group_dead" };
+    if (({ !isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) } count _alive) > 0) exitWith { "zeus_remote_controlled" };
     if (_grp getVariable ["mco_curator_locked", false]) exitWith { "group_locked" };
     if (_grp getVariable ["lambs_danger_disableGroupAI", false]) exitWith { "lambs_disabled_locked" };
     private _ldr = leader _grp;
     if !(_ldr checkAIFeature "PATH") exitWith { "pinned_no_path" };
-    if (({ _x getVariable ["ace_captives_isHandcuffed", false] } count _alive) == count _alive) exitWith { "captives" };
+    if (({ (captive _x) || { _x getVariable ["ace_captives_isHandcuffed", false] } } count _alive) == count _alive) exitWith { "captives" };
     private _v = vehicle _ldr;
     if (_v isKindOf "StaticWeapon") exitWith { "static_crew" };
-    // Respect in-transit SCRIPTED_QRF (airborne heli or fast convoy) until dismount/arrival
+    // Respect in-transit SCRIPTED_QRF (airborne heli or mounted convoy) until dismount/arrival
     if (_v isKindOf "Air") exitWith { "in_transit_air" };
-    if (_v isNotEqualTo _ldr && { (abs (speed _v)) > 6 } && { (_grp getVariable ["mco_curator_qrf_transit", false]) }) exitWith { "in_transit_qrf" };
+    if (_v isNotEqualTo _ldr && { _grp getVariable ["mco_curator_qrf_transit", false] }) exitWith { "in_transit_qrf" };
     ""
 };
 
 private _unstickGrp = {
     params ["_grp", ["_stance", "AUTO"]];
     {
-        if (alive _x && { vehicle _x isEqualTo _x }) then {
+        if (
+            alive _x
+            && { !isPlayer _x }
+            && { vehicle _x isEqualTo _x }
+            && { !(_x getVariable ["ACE_isUnconscious", false]) }
+            && { lifeState _x isNotEqualTo "INCAPACITATED" }
+            && { !(captive _x) }
+            && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+            && { !(_x getVariable ["ace_captives_isSurrendering", false]) }
+            && { isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) }
+        ) then {
             if (!isNil "MCO_OP_UnstickUnit") then {
                 [_x, _stance] call MCO_OP_UnstickUnit;
             } else {
@@ -91,13 +109,17 @@ private _toPos3 = {
 // === Dispatch closed 10-action palette ===
 switch (_kind) do {
 
-    // 1. relay_radio_intel (direct reveal, respecting lambs_main_radioDisabled = true)
+    // 1. relay_radio_intel (earned-knowledge reveal only for targets sender genuinely knows)
     case "relay_radio_intel": {
         private _fg = [_cmd getOrDefault ["from_group", -1]] call _findGrp;
         private _tg = [_cmd getOrDefault ["to_group", -1]] call _findGrp;
         private _pos = [_cmd getOrDefault ["pos", []]] call _toPos3;
+        private _intelKind = toLowerANSI (_cmd getOrDefault ["intel_kind", "contact"]);
         if (isNull _fg || { isNull _tg }) exitWith { [false, "relay_group_missing"] call _audit; };
         if (({ alive _x } count units _fg) == 0 || { ({ alive _x } count units _tg) == 0 }) exitWith { [false, "relay_group_dead"] call _audit; };
+        if !(side _fg in [east, independent]) exitWith { [false, "relay_sender_bad_side"] call _audit; };
+        private _tgProt = [_tg] call _isProtected;
+        if (_tgProt != "") exitWith { [false, format ["relay_target_%1", _tgProt]] call _audit; };
 
         private _delay = ((_cmd getOrDefault ["delay_s", 20]) max 5) min 90;
         private _tier = _cmd getOrDefault ["tier", "NORM"];
@@ -109,10 +131,10 @@ switch (_kind) do {
         };
 
         [{
-            params ["_fg", "_tg", "_pos", "_revealVal", "_aid", "_snapId"];
+            params ["_fg", "_tg", "_pos", "_revealVal", "_intelKind", "_aid", "_snapId"];
             if (isNull _fg || { isNull _tg }) exitWith {};
-            private _fAlive = (units _fg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } };
-            private _tAlive = (units _tg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } };
+            private _fAlive = (units _fg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } && { !(_x getVariable ["ace_captives_isHandcuffed", false]) } };
+            private _tAlive = (units _tg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } && { !(_x getVariable ["ace_captives_isHandcuffed", false]) } };
             if (_fAlive isEqualTo [] || { _tAlive isEqualTo [] }) exitWith {
                 [createHashMapFromArray [
                     ["k", "action_audit"], ["t", CBA_missionTime], ["action_id", _aid],
@@ -120,23 +142,44 @@ switch (_kind) do {
                     ["ok", false], ["reason", "relay_sender_killed_during_delay"]
                 ]] call mco_curator_fnc_sendPacket;
             };
-
-            private _players = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
-            private _near = if (_pos isNotEqualTo []) then {
-                _players select { (_x distance2D _pos) <= 450 }
-            } else {
-                []
+            // Verify sender still has radio hardware or is within 200m shout range at expiry
+            private _closeShout = ((leader _fg) distance2D (leader _tg)) <= 200;
+            private _senderHasRadio = _closeShout || {
+                ({
+                    (_x getVariable ["lambs_danger_dangerRadio", false])
+                    || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
+                    || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
+                    || { (((assignedItems _x) + (items _x)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0 }
+                    || { (vehicle _x isNotEqualTo _x) && { !isNil "TFAR_fnc_hasVehicleRadio" } && { (vehicle _x) call TFAR_fnc_hasVehicleRadio } }
+                } count _fAlive) > 0
             };
+            if (!_senderHasRadio) exitWith {
+                [createHashMapFromArray [
+                    ["k", "action_audit"], ["t", CBA_missionTime], ["action_id", _aid],
+                    ["snapshot_id", _snapId], ["kind", "relay_radio_intel"],
+                    ["ok", false], ["reason", "relay_rto_killed_during_delay"]
+                ]] call mco_curator_fnc_sendPacket;
+            };
+
             if (behaviour (leader _tg) isNotEqualTo "CARELESS") then {
                 _tg setBehaviour "COMBAT";
             };
-            if !(_near isEqualTo []) then {
-                { _tg reveal [_x, _revealVal]; } forEach (_near select [0, 3]);
+            // Only reveal real players that _fg actually knows about (earned knowledge; never reveal on non-visual cues)
+            if (_intelKind == "contact" && { _pos isNotEqualTo [] }) then {
+                private _players = (call BIS_fnc_listPlayers) select {
+                    alive _x
+                    && { side group _x == west }
+                    && { (_fg knowsAbout _x) >= 1.5 }
+                    && { (_x distance2D _pos) <= 450 }
+                };
+                if !(_players isEqualTo []) then {
+                    { _tg reveal [_x, _revealVal]; } forEach (_players select [0, 3]);
+                };
             };
             if (_pos isNotEqualTo []) then {
                 (leader _tg) doWatch [_pos select 0, _pos select 1, (getTerrainHeightASL _pos) + 1.5];
             };
-        }, [_fg, _tg, _pos, _revealVal, _aid, _snapId], _delay] call CBA_fnc_waitAndExecute;
+        }, [_fg, _tg, _pos, _revealVal, _intelKind, _aid, _snapId], _delay] call CBA_fnc_waitAndExecute;
 
         [true, format ["relay_scheduled:%1s", round _delay]] call _audit;
     };
@@ -192,10 +235,33 @@ switch (_kind) do {
                 { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
             };
             case "creep_flank": {
-                [_grp, _rad, 30, [], _pos, true] spawn lambs_wp_fnc_taskCreep;
+                // Non-homing flank onto the reported noisy position (no player-homing taskCreep!)
+                private _ldrPos = getPosATL (leader _grp);
+                private _dir = _ldrPos getDir _pos;
+                private _sideDir = _dir + (selectRandom [-90, 90]);
+                private _flankPt = _pos getPos [((_rad * 0.45) max 50) min 120, _sideDir];
+                if (surfaceIsWater _flankPt) then { _flankPt = _pos; };
+                private _wpF = _grp addWaypoint [_flankPt, 20];
+                _wpF setWaypointType "MOVE";
+                _wpF setWaypointBehaviour "STEALTH";
+                _wpF setWaypointSpeed "LIMITED";
+                _wpF setWaypointCompletionRadius 35;
+                private _wpS = _grp addWaypoint [_pos, 30];
+                _wpS setWaypointType "SAD";
+                _wpS setWaypointBehaviour "AWARE";
+                _wpS setWaypointSpeed "NORMAL";
             };
             case "hunt_area": {
-                [_grp, _rad, 45, [], _pos, true] spawn lambs_wp_fnc_taskHunt;
+                // Non-homing move + local area search around reported noisy position (no player-homing taskHunt!)
+                private _wpM = _grp addWaypoint [_pos, 30];
+                _wpM setWaypointType "MOVE";
+                _wpM setWaypointBehaviour "AWARE";
+                _wpM setWaypointSpeed "NORMAL";
+                _wpM setWaypointCompletionRadius 45;
+                private _wpS = _grp addWaypoint [_pos, (_rad min 180) max 60];
+                _wpS setWaypointType "SAD";
+                _wpS setWaypointBehaviour "AWARE";
+                _wpS setWaypointSpeed "LIMITED";
             };
             case "cqb_clear": {
                 [_grp, _pos, _rad min 150, 21] spawn lambs_wp_fnc_taskCQB;
@@ -290,25 +356,30 @@ switch (_kind) do {
 
         if (_mAct == "pause") exitWith {
             MCO_CURATOR_MortarPauseUntil = CBA_missionTime + 120;
-            { doStop (gunner _x); } forEach _mortars;
+            {
+                private _gnr = gunner _x;
+                doStop _gnr;
+                _gnr doWatch objNull;
+            } forEach _mortars;
             [true, "mortar_paused_120s"] call _audit;
         };
 
         if (_pos isEqualTo []) exitWith { [false, "bad_pos"] call _audit; };
         private _fired = false;
-        private _needle = switch (_mAct) do {
-            case "illum": { "illum" };
-            case "smoke": { "smoke" };
-            default { "he" };
+        private _needles = switch (_mAct) do {
+            case "illum": { ["illum", "flare"] };
+            case "smoke": { ["smoke"] };
+            default { ["he"] };
         };
         {
             private _m = _x;
             private _mags = getArtilleryAmmo [_m];
             private _pick = "";
             {
-                if ((toLowerANSI _x) find _needle >= 0) exitWith { _pick = _x; };
+                private _ml = toLowerANSI _x;
+                if ((_needles findIf { _ml find _x >= 0 }) >= 0) exitWith { _pick = _x; };
             } forEach _mags;
-            if (_pick == "" && { _needle == "he" } && { !(_mags isEqualTo []) }) then { _pick = _mags select 0; };
+            if (_pick == "" && { _mAct == "suppress" || { _mAct == "he" } } && { !(_mags isEqualTo []) }) then { _pick = _mags select 0; };
             if (_pick != "" && { _pos inRangeOfArtillery [[_m], _pick] }) exitWith {
                 _m doArtilleryFire [_pos, _pick, _rounds];
                 _fired = true;
@@ -334,6 +405,17 @@ switch (_kind) do {
             && { side group _x == civilian }
             && { vehicle _x isEqualTo _x }
             && { !isPlayer _x }
+            && { local _x }
+            && { !(captive _x) }
+            && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+            && { !(_x getVariable ["ace_captives_isSurrendering", false]) }
+            && { !(_x getVariable ["ACE_isUnconscious", false]) }
+            && { lifeState _x isNotEqualTo "INCAPACITATED" }
+            && { !(_x getVariable ["mco_curator_locked", false]) }
+            && { !((group _x) getVariable ["mco_curator_locked", false]) }
+            && { _x checkAIFeature "PATH" }
+            && { _x checkAIFeature "MOVE" }
+            && { isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) }
             && { (_x distance2D _pos) <= _rad }
         };
         if (_civs isEqualTo []) exitWith { [false, "no_civs_in_radius"] call _audit; };
@@ -396,7 +478,12 @@ switch (_kind) do {
             && { _x isKindOf "Car" }
             && { !isNull (driver _x) }
             && { alive (driver _x) }
+            && { !isPlayer (driver _x) }
             && { side (group (driver _x)) == civilian }
+            && { !(captive (driver _x)) }
+            && { !((driver _x) getVariable ["ace_captives_isHandcuffed", false]) }
+            && { !((driver _x) getVariable ["ACE_isUnconscious", false]) }
+            && { !((group (driver _x)) getVariable ["mco_curator_locked", false]) }
             && { (_x distance2D _pos) <= _rad }
         };
         if (_cars isEqualTo []) exitWith { [false, "no_civ_traffic_in_radius"] call _audit; };
@@ -429,55 +516,13 @@ switch (_kind) do {
         [true, format ["civ_diverted:%1", count _cars]] call _audit;
     };
 
-    // 9. spawn_ambient_world (strictly non-homing A->B, isolated, out of LOS, staggered, far-despawned)
+    // 9. spawn_ambient_world (strictly non-homing A->B, scheduled search + final buffer/LOS re-validation)
     case "spawn_ambient_world": {
         private _sKind = toLowerANSI (_cmd getOrDefault ["spawn_kind", "civ_vehicle"]);
         private _fromPos = [_cmd getOrDefault ["from_pos", []]] call _toPos3;
         private _toPos = [_cmd getOrDefault ["to_pos", []]] call _toPos3;
         if (_fromPos isEqualTo [] || { _toPos isEqualTo [] }) exitWith { [false, "bad_pos"] call _audit; };
         if (count allUnits >= 140) exitWith { [false, "ai_cap_reached"] call _audit; };
-
-        // Hard safety buffer from all players, FOBs, and Rally Points
-        private _players = (call BIS_fnc_listPlayers) select { alive _x };
-        if ((_players findIf { (_x distance2D _fromPos) < 650 }) >= 0) exitWith {
-            [false, "spawn_too_close_player"] call _audit;
-        };
-        private _fobs = missionNamespace getVariable ["mco_fobs", []];
-        if ((_fobs findIf { private _o = _x param [0, objNull]; !isNull _o && { (_o distance2D _fromPos) < 400 } }) >= 0) exitWith {
-            [false, "spawn_too_close_fob"] call _audit;
-        };
-        private _rpTooClose = false;
-        private _rpMap = missionNamespace getVariable ["mco_rallyPoints", createHashMap];
-        if (_rpMap isEqualType createHashMap) then {
-            {
-                private _d = _y param [0, objNull];
-                if (!isNull _d && { (_d distance2D _fromPos) < 400 }) exitWith { _rpTooClose = true; };
-            } forEach _rpMap;
-        };
-        if (_rpTooClose) exitWith { [false, "spawn_too_close_rp"] call _audit; };
-
-        // Zero player LOS check (capped <= 10 rays)
-        private _candASL = [_fromPos select 0, _fromPos select 1, (getTerrainHeightASL _fromPos) + 2.0];
-        private _seenByPlayer = false;
-        {
-            if ((lineIntersectsSurfaces [eyePos _x, _candASL, _x, objNull, true, 1, "VIEW", "GEOM"]) isEqualTo []) exitWith {
-                _seenByPlayer = true;
-            };
-        } forEach (_players select [0, 10]);
-        if (_seenByPlayer) exitWith { [false, "spawn_in_player_los"] call _audit; };
-
-        // Find clear road/ground spot
-        private _spawnPos = _fromPos;
-        if (_sKind == "civ_vehicle") then {
-            private _rds = _fromPos nearRoads 120;
-            if !(_rds isEqualTo []) then { _spawnPos = getPosATL (_rds select 0); };
-        } else {
-            _spawnPos = if (!isNil "MCO_OP_FindSafePos") then {
-                [_fromPos, 0, 80, 6, 0.35] call MCO_OP_FindSafePos
-            } else {
-                [_fromPos, 0, 80, 6, 0, 0.35, 0] call BIS_fnc_findSafePos
-            };
-        };
 
         // Pick faction-authentic enemy classes from live mission units (never mismatched)
         private _eSide = east;
@@ -490,8 +535,68 @@ switch (_kind) do {
             _ePool = (_sameFac apply { typeOf _x }) arrayIntersect (_sameFac apply { typeOf _x });
         };
 
-        [_sKind, _spawnPos, _toPos, _eSide, _ePool, _regEntities] spawn {
-            params ["_sKind", "_spawnPos", "_toPos", "_eSide", "_ePool", "_regEntities"];
+        [_sKind, _fromPos, _toPos, _eSide, _ePool, _regEntities, _aid, _snapId] spawn {
+            params ["_sKind", "_fromPos", "_toPos", "_eSide", "_ePool", "_regEntities", "_aid", "_snapId"];
+            private _sendAudit = {
+                params ["_ok", "_rsn"];
+                [createHashMapFromArray [
+                    ["k", "action_audit"],
+                    ["t", CBA_missionTime],
+                    ["action_id", _aid],
+                    ["snapshot_id", _snapId],
+                    ["kind", "spawn_ambient_world"],
+                    ["ok", _ok],
+                    ["reason", _rsn]
+                ]] call mco_curator_fnc_sendPacket;
+            };
+
+            // Scheduled search for clear road/ground spot (avoids unscheduled server frame spikes)
+            private _spawnPos = _fromPos;
+            if (_sKind == "civ_vehicle") then {
+                private _rds = _fromPos nearRoads 120;
+                if !(_rds isEqualTo []) then { _spawnPos = getPosATL (_rds select 0); };
+            } else {
+                _spawnPos = if (!isNil "MCO_OP_FindSafePos") then {
+                    [_fromPos, 0, 80, 6, 0.35] call MCO_OP_FindSafePos
+                } else {
+                    [_fromPos, 0, 80, 6, 0, 0.35, 0] call BIS_fnc_findSafePos
+                };
+            };
+            sleep 0.05;
+
+            if (surfaceIsWater _spawnPos || { (_spawnPos distance2D _fromPos) > 250 }) exitWith {
+                [false, "spawn_bad_safe_pos"] call _sendAudit;
+            };
+
+            // Re-validate FINAL _spawnPos against ALL living players, FOBs, RPs, and full player LOS
+            private _players = (call BIS_fnc_listPlayers) select { alive _x };
+            if ((_players findIf { (_x distance2D _spawnPos) < 650 }) >= 0) exitWith {
+                [false, "spawn_too_close_player"] call _sendAudit;
+            };
+            private _fobs = missionNamespace getVariable ["mco_fobs", []];
+            if ((_fobs findIf { private _o = _x param [0, objNull]; !isNull _o && { (_o distance2D _spawnPos) < 400 } }) >= 0) exitWith {
+                [false, "spawn_too_close_fob"] call _sendAudit;
+            };
+            private _rpTooClose = false;
+            private _rpMap = missionNamespace getVariable ["mco_rallyPoints", createHashMap];
+            if (_rpMap isEqualType createHashMap) then {
+                {
+                    private _d = _y param [0, objNull];
+                    if (!isNull _d && { (_d distance2D _spawnPos) < 400 }) exitWith { _rpTooClose = true; };
+                } forEach _rpMap;
+            };
+            if (_rpTooClose) exitWith { [false, "spawn_too_close_rp"] call _sendAudit; };
+
+            private _candASL = [_spawnPos select 0, _spawnPos select 1, (getTerrainHeightASL _spawnPos) + 2.0];
+            private _seenByPlayer = false;
+            {
+                if (alive _x && { (lineIntersectsSurfaces [eyePos _x, _candASL, _x, objNull, true, 1, "VIEW", "GEOM"]) isEqualTo [] }) exitWith {
+                    _seenByPlayer = true;
+                };
+                if ((_forEachIndex mod 5) == 4) then { sleep 0.02; };
+            } forEach _players;
+            if (_seenByPlayer) exitWith { [false, "spawn_in_player_los"] call _sendAudit; };
+
             private _objs = [];
             private _grp = grpNull;
 
@@ -534,6 +639,8 @@ switch (_kind) do {
             _wp setWaypointBehaviour "AWARE";
             _wp setWaypointSpeed "LIMITED";
 
+            [true, format ["ambient_spawned:%1", _sKind]] call _sendAudit;
+
             // Auto-despawn if left >2.5 km behind all players untouched & out of LOS
             while { !isNull _grp && { ({ alive _x } count units _grp) > 0 } } do {
                 sleep 30;
@@ -550,8 +657,6 @@ switch (_kind) do {
                 };
             };
         };
-
-        [true, format ["ambient_spawned:%1", _sKind]] call _audit;
     };
 
     // 11. stand_down_group (deterministic combat-intensity cooldown -> AWARE + resume patrol/garrison)

@@ -13,11 +13,13 @@ import statistics
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from c2_engine import C2Engine
-from fsm import CuratorFSM
-from world_model import WorldModel
+from commander_picture import CommanderPicture
+
+if TYPE_CHECKING:
+    from fsm import CuratorFSM
+    from world_model import WorldModel
 
 
 # Approximate indicative pricing USD per 1M tokens (updated easily via env/config)
@@ -28,10 +30,12 @@ MODEL_PRICING_PER_M = {
 }
 
 HAT_A_SYSTEM = """You are the Enemy Operational Commander inside an Arma 3 semi-realism milsim operation (MCo unit, 5-12 players).
-You ONLY know what is inside `fog_of_war_intel` — NEVER assume omniscient player positions.
+You ONLY know what is inside `fog_of_war_intel` and your last-reported force status (`sites`, `available_groups`) — NEVER assume omniscient player positions or live strength of silent squads.
 Your job is subtle, human-like military coordination that preserves the mission's natural slope:
 - Prefer `noop` when existing squads + LAMBS Danger are already contesting well or no credible new intel arrived.
 - Respect faction tier psychology: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops follow road/compound doctrine; HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays.
+- Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
+- For `relay_radio_intel`, ALWAYS pass `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report).
 - Never touch LOCKED, FIRE_SUPPORT, or in-transit SCRIPTED_QRF groups.
 - When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile; let already-engaged squads finish their fight naturally.
 - Return at most 2 actions (usually 0 or 1, or a single `noop`) matching the strict JSON schema."""
@@ -70,6 +74,7 @@ HAT_A_SCHEMA = {
                     "group_id": {"type": "integer"},
                     "from_group": {"type": "integer"},
                     "to_group": {"type": "integer"},
+                    "intel_id": {"type": "string"},
                     "order": {
                         "type": "string",
                         "enum": ["patrol_shift", "creep_flank", "hunt_area", "cqb_clear", "assault_pos", "defend_garrison"],
@@ -152,6 +157,15 @@ class GeminiCuratorClient:
         self.total_output_tokens: int = 0
         self.total_thought_tokens: int = 0
         self.est_cost_usd: float = 0.0
+        self._consecutive_errors: int = 0
+        self.backoff_until_wall: float = 0.0
+
+    @property
+    def is_ready(self) -> bool:
+        return self.dry_mock or bool(self.api_key)
+
+    def in_backoff(self) -> bool:
+        return time.monotonic() < self.backoff_until_wall
 
     def reset_metrics(self) -> None:
         self.calls = 0
@@ -163,6 +177,8 @@ class GeminiCuratorClient:
         self.total_output_tokens = 0
         self.total_thought_tokens = 0
         self.est_cost_usd = 0.0
+        self._consecutive_errors = 0
+        self.backoff_until_wall = 0.0
 
     def metrics(self) -> dict[str, Any]:
         p50 = int(statistics.median(self.latencies_ms)) if self.latencies_ms else 0
@@ -184,88 +200,42 @@ class GeminiCuratorClient:
             "output_tokens": self.total_output_tokens,
             "thought_tokens": self.total_thought_tokens,
             "est_cost_usd": round(self.est_cost_usd, 4),
-            "configured": bool(self.api_key) and not self.dry_mock,
+            "configured": bool(self.api_key) or self.dry_mock,
+            "mock_mode": self.dry_mock,
+            "backoff_s": max(0, int(round(self.backoff_until_wall - time.monotonic()))),
         }
 
-    def build_hat_a_payload(self, wm: WorldModel, c2: C2Engine, fsm: CuratorFSM) -> dict[str, Any]:
-        """Strictly Fog-of-War filtered Enemy Commander view (ZERO raw player GPS)."""
-        now = wm.mission_time
-        sites_view = []
-        for sid, sc in wm.sites.items():
-            lc = wm.atlas.landcover_summary(sc.pos[0], sc.pos[1]) if wm.atlas else ""
-            sites_view.append({
-                "site_id": sid,
-                "name": sc.name,
-                "pos": [int(sc.pos[0]), int(sc.pos[1])],
-                "terrain": lc,
-                "faction": sc.faction,
-                "tier": sc.tier,
-                "strength": f"{sc.current_strength}/{sc.start_strength}",
-                "jumpiness": sc.jumpiness,
-                "cohesion": sc.cohesion,
-            })
-
-        maneuverable = []
-        for g in wm.groups.values():
-            if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
-                continue
-            if g.role in ("LOCKED", "SCRIPTED_QRF"):
-                continue
-            cd_left = max(0, int(180.0 - (now - g.last_order_time)))
-            maneuverable.append({
-                "gid": g.gid,
-                "site": g.site_id,
-                "role": g.role,
-                "faction": g.faction,
-                "tier": g.tier,
-                "radio": g.radio_tier,
-                "eff": g.combat_effective,
-                "pos": [int(g.pos[0]), int(g.pos[1])],
-                "veh": g.veh_cat or g.veh_cls,
-                "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
-                "cd_s": cd_left,
-            })
-
-        recent_intel = [
-            {
-                "id": it.intel_id,
-                "age_s": int(max(0.0, now - it.t)),
-                "kind": it.kind,
-                "src_gid": it.source_gid,
-                "pos": it.reported_pos,
-                "err_m": it.uncertainty_m,
-                "report": it.distorted_text,
-            }
-            for it in c2.commander_inbox[-10:]
-        ]
-
-        # Counterfactual history hygiene: never feed unexecuted shadow proposals as executed facts!
-        if fsm.mode == "SHADOW":
-            history = [
-                {"t": int(pr.t), "status": "PROPOSED_NOT_EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")}
-                for pr in fsm.proposals[-6:]
-                if pr.hat == "A"
-            ]
-        else:
-            history = fsm.executed_history[-8:]
-
-        active_notes = [n for n in fsm.director_notes[-3:] if (now - n["t"]) <= 600.0]
-
+    def build_hat_a_payload(
+        self,
+        picture: CommanderPicture,
+        *,
+        fsm_state: str,
+        pacing_ceiling: str,
+        maneuver_budget_used: int,
+        recent_history: list[dict[str, Any]],
+        director_notes: list[dict[str, Any]],
+        snapshot_id: int,
+        mission_time: float,
+        light_sun: float,
+        fog: float,
+    ) -> dict[str, Any]:
+        """Strictly Fog-of-War filtered Enemy Commander view (accepts ONLY CommanderPicture, NEVER WorldModel)."""
+        sections = picture.to_hat_a_sections(mission_time)
         return {
-            "snapshot_id": wm.snapshot_id,
-            "mission_time_s": round(now, 1),
-            "world": wm.world,
-            "light_sun": wm.sun,
-            "fog": wm.fog,
-            "fsm_state": fsm.state,
-            "pacing_ceiling": wm.ace_medical_summary()["band"],
-            "maneuver_budget_5m_used": len(fsm.maneuver_times),
-            "scripted_qrf_waves_seen": wm.scripted_qrf_waves_seen,
-            "sites": sites_view,
-            "available_groups": maneuverable[:25],
-            "fog_of_war_intel": recent_intel,
-            "recent_history": history,
-            "zeus_director_notes": active_notes,
+            "snapshot_id": snapshot_id,
+            "mission_time_s": round(mission_time, 1),
+            "world": picture.world,
+            "light_sun": light_sun,
+            "fog": fog,
+            "fsm_state": fsm_state,
+            "pacing_ceiling": pacing_ceiling,
+            "maneuver_budget_5m_used": maneuver_budget_used,
+            "scripted_qrf_waves_seen": sections["qrf_waves_reported"],
+            "sites": sections["sites"],
+            "available_groups": sections["available_groups"],
+            "fog_of_war_intel": sections["fog_of_war_intel"],
+            "recent_history": recent_history,
+            "zeus_director_notes": director_notes,
         }
 
     def build_hat_b_payload(self, wm: WorldModel, fsm: CuratorFSM) -> dict[str, Any]:
@@ -305,15 +275,24 @@ class GeminiCuratorClient:
         }
 
     def decide(self, hat: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int, dict[str, Any]]:
-        """Call Gemini (or offline mock) and return (parsed_response, latency_ms, usage_dict)."""
+        """Call Gemini (or explicit --dry-mock) and return (parsed_response, latency_ms, usage_dict)."""
         t0 = time.monotonic()
-        if self.dry_mock or not self.api_key:
-            # Deterministic lightweight rule fallback when running offline/no-key smoke tests
+        if self.dry_mock:
             parsed = self._mock_decide(hat, payload)
             ms = int((time.monotonic() - t0) * 1000)
             self.calls += 1
             self.latencies_ms.append(ms)
+            if len(self.latencies_ms) > 200:
+                self.latencies_ms = self.latencies_ms[-200:]
             return parsed, ms, {"mock": True}
+
+        if not self.api_key:
+            self.last_error = "GEMINI_API_KEY not configured"
+            return (
+                {"rationale": "Gemini API key not configured.", "actions": [{"kind": "noop", "reason": "unconfigured"}]},
+                0,
+                {"error": "unconfigured"},
+            )
 
         sys_inst = HAT_A_SYSTEM if hat == "A" else HAT_B_SYSTEM
         schema = HAT_A_SCHEMA if hat == "A" else HAT_B_SCHEMA
@@ -350,21 +329,48 @@ class GeminiCuratorClient:
             ms = int((time.monotonic() - t0) * 1000)
             self.calls += 1
             self.latencies_ms.append(ms)
+            if len(self.latencies_ms) > 200:
+                self.latencies_ms = self.latencies_ms[-200:]
             self.last_error = ""
+            self._consecutive_errors = 0
+            self.backoff_until_wall = 0.0
             self._record_usage(usage)
             parsed = json.loads(out_text)
+            if not isinstance(parsed, dict):
+                parsed = {"rationale": "Invalid JSON root", "actions": [{"kind": "noop", "reason": "bad_json"}]}
             if "actions" not in parsed or not isinstance(parsed["actions"], list):
                 parsed["actions"] = [{"kind": "noop", "reason": "empty_actions"}]
             return parsed, ms, usage
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
             self.errors += 1
+            self._consecutive_errors += 1
             self.last_error = str(exc)[:240]
+            retry_after = self._extract_retry_after(exc)
+            if retry_after is not None:
+                wait_s = min(300.0, max(5.0, retry_after))
+            else:
+                wait_s = min(300.0, 10.0 * (2 ** min(5, self._consecutive_errors - 1)))
+            self.backoff_until_wall = time.monotonic() + wait_s
             return (
                 {"rationale": f"Gemini error fallback: {self.last_error}", "actions": [{"kind": "noop", "reason": "gemini_error"}]},
                 ms,
-                {"error": self.last_error},
+                {"error": self.last_error, "backoff_s": int(wait_s)},
             )
+
+    def _extract_retry_after(self, exc: Exception) -> float | None:
+        hdrs = getattr(exc, "headers", None)
+        if hdrs is None:
+            resp = getattr(exc, "response", None)
+            hdrs = getattr(resp, "headers", None) if resp is not None else None
+        if hdrs is not None:
+            ra = hdrs.get("Retry-After") or hdrs.get("retry-after")
+            if ra:
+                try:
+                    return float(ra)
+                except ValueError:
+                    pass
+        return None
 
     def _rest_interactions(
         self,
@@ -373,7 +379,7 @@ class GeminiCuratorClient:
         gen_cfg: dict[str, Any],
         response_format: dict[str, Any],
     ) -> tuple[str, dict[str, int]]:
-        url = f"https://generativelanguage.googleapis.com/v1/interactions?key={self.api_key}"
+        url = "https://generativelanguage.googleapis.com/v1/interactions"
         body = {
             "model": self.model,
             "system_instruction": sys_inst,
@@ -385,7 +391,7 @@ class GeminiCuratorClient:
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=self.request_timeout_s) as resp:
@@ -430,7 +436,10 @@ class GeminiCuratorClient:
     def _mock_decide(self, hat: str, payload: dict[str, Any]) -> dict[str, Any]:
         if hat == "A":
             intel = payload.get("fog_of_war_intel", [])
-            groups = [g for g in payload.get("available_groups", []) if g.get("cd_s", 0) == 0]
+            groups = [
+                g for g in payload.get("available_groups", [])
+                if g.get("cd_s", 0) == 0 and g.get("orderable", True)
+            ]
             if not intel or not groups:
                 return {"rationale": "[Mock] No actionable Fog-of-War intel or ready maneuver group.", "actions": [{"kind": "noop", "reason": "holding"}]}
             latest = intel[-1]

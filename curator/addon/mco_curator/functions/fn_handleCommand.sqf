@@ -5,6 +5,22 @@ private _cmd = fromJSON _rawJson;
 if !(_cmd isEqualType createHashMap) exitWith {};
 
 private _op = _cmd getOrDefault ["op", ""];
+private _cmdEp = _cmd getOrDefault ["ep", ""];
+private _curEp = missionNamespace getVariable ["MCO_CURATOR_OpEpoch", ""];
+if (_op != "resync" && { _cmdEp != "" } && { _curEp != "" } && { _cmdEp isNotEqualTo _curEp }) exitWith {
+    if (_op == "action") then {
+        [createHashMapFromArray [
+            ["k", "action_audit"],
+            ["t", CBA_missionTime],
+            ["action_id", _cmd getOrDefault ["action_id", ""]],
+            ["snapshot_id", _cmd getOrDefault ["snapshot_id", -1]],
+            ["kind", _cmd getOrDefault ["kind", ""]],
+            ["ok", false],
+            ["reason", "stale_epoch"]
+        ]] call mco_curator_fnc_sendPacket;
+    };
+};
+
 switch (_op) do {
     case "resync": {
         [true] call MCO_CURATOR_QueueFullScan;

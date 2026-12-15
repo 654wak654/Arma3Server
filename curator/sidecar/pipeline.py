@@ -1,0 +1,270 @@
+"""Unified Curator Pipeline shared identically by live server.py and offline replay.py."""
+
+from __future__ import annotations
+
+import collections
+import hashlib
+import json
+from typing import Any
+
+from atlas import IslandAtlas, ModpackCatalog
+from c2_engine import C2Engine
+from commander_picture import CommanderPicture
+from fsm import CuratorFSM, ProposalRecord
+from gemini_client import GeminiCuratorClient
+from world_model import WorldModel, derive_epoch_seed
+
+
+class CuratorPipeline:
+    def __init__(self, catalog: ModpackCatalog, seed: int = 1337, mode: str = "SHADOW") -> None:
+        self.catalog = catalog
+        self.seed = seed
+        self.wm = WorldModel(catalog, seed=seed)
+        self.wm.atlas = IslandAtlas.load("Altis")
+        self.c2 = C2Engine(self.wm, seed=seed + 100)
+        self.picture = CommanderPicture()
+        self.fsm = CuratorFSM(self.wm, self.c2)
+        self.fsm.mode = mode
+        self.event_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
+        self.last_hat_a_digest: str = ""
+        self.last_hat_a_digest_t: float = -999.0
+
+    def reset_for_epoch(self, epoch: str, world: str = "Altis", seed: int | None = None) -> int:
+        s = seed if seed is not None else derive_epoch_seed(epoch, default=1337)
+        self.seed = s
+        self.wm.reset_for_op(seed=s, epoch=epoch)
+        self.c2.reset(seed=s + 100)
+        self.picture.reset(world=world)
+        self.fsm.reset()
+        self.event_log.clear()
+        self.last_hat_a_digest = ""
+        self.last_hat_a_digest_t = -999.0
+        return s
+
+    def log_event(self, cat: str, text: str, pos: list[Any] | None = None, t: float | None = None) -> None:
+        p2 = [round(float(pos[0])), round(float(pos[1]))] if (pos and len(pos) >= 2) else None
+        self.event_log.append({
+            "t": round(float(self.wm.mission_time if t is None else t), 1),
+            "cat": cat,
+            "text": text,
+            "pos": p2,
+        })
+
+    def _place_suffix(self, pos: list[Any] | None) -> str:
+        if not pos or len(pos) < 2 or self.wm.atlas is None:
+            return ""
+        desc = self.wm.atlas.describe_pos(float(pos[0]), float(pos[1]))
+        return f" near {desc}" if desc else ""
+
+    def build_hat_a_payload(self, llm: GeminiCuratorClient) -> dict[str, Any]:
+        now = self.wm.mission_time
+        history = []
+        for pr in self.fsm.proposals[-8:]:
+            if pr.hat != "A":
+                continue
+            if pr.status == "executed":
+                history.append({"t": int(pr.t), "status": "EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")})
+            elif pr.status in ("shadow", "pending"):
+                history.append({"t": int(pr.t), "status": "PROPOSED_NOT_EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")})
+        active_notes = [n for n in self.fsm.director_notes[-3:] if (now - n["t"]) <= 600.0]
+        return llm.build_hat_a_payload(
+            self.picture,
+            fsm_state=self.fsm.state,
+            pacing_ceiling=self.wm.ace_medical_summary()["band"],
+            maneuver_budget_used=len(self.fsm.maneuver_times),
+            recent_history=history,
+            director_notes=active_notes,
+            snapshot_id=self.wm.snapshot_id,
+            mission_time=now,
+            light_sun=self.wm.sun,
+            fog=self.wm.fog,
+        )
+
+    def hat_a_digest(self, payload: dict[str, Any]) -> str:
+        core = {
+            "fsm_state": payload.get("fsm_state"),
+            "pacing_ceiling": payload.get("pacing_ceiling"),
+            "sites": [
+                {k: v for k, v in s.items() if k != "report_age_s"}
+                for s in payload.get("sites", [])
+            ],
+            "available_groups": [
+                {k: v for k, v in g.items() if k not in ("cd_s", "report_age_s")}
+                for g in payload.get("available_groups", [])
+            ],
+            "intel_ids": [it.get("id") for it in payload.get("fog_of_war_intel", [])],
+            "notes": payload.get("zeus_director_notes"),
+        }
+        return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+    def step(
+        self,
+        pkt: dict[str, Any],
+        llm: GeminiCuratorClient,
+        *,
+        llm_busy: bool = False,
+        allow_stand_downs: bool = True,
+    ) -> dict[str, Any]:
+        """Advance WorldModel -> C2Engine -> CommanderPicture -> CuratorFSM for one telemetry packet."""
+        signals = self.wm.ingest_packet(pkt)
+        new_intel = self.c2.step(signals)
+
+        for sig in signals:
+            if sig.get("type") == "scan_done":
+                self.picture.sync_from_scan(self.wm, self.c2, is_resync=bool(sig.get("resync", False)))
+            elif sig.get("type") == "oob_sweep_done":
+                self.picture.check_qrf_checkins(self.wm, self.c2)
+        for it in new_intel:
+            self.picture.apply_delivered_intel(it)
+        for upd in self.c2.last_checkin_updates:
+            self.picture.apply_checkin_update(upd)
+        self.picture.decay_jumpiness(self.wm.mission_time)
+
+        transitions = self.fsm.update(new_intel, signals, self.picture)
+
+        for sig in signals:
+            st = sig.get("type", "")
+            sd = sig.get("data") or {}
+            spos = sd.get("pos")
+            if st == "scan_done":
+                en = sum(1 for g in self.wm.groups.values() if g.side in ("EAST", "GUER", "INDEP") and g.combat_effective > 0)
+                cv = sum(1 for g in self.wm.groups.values() if g.side == "CIV" and g.count > 0)
+                self.log_event("SCAN", f"Scan complete: {en} enemy groups, {cv} civ groups, {len(self.wm.sites)} sites", t=sig.get("t"))
+            elif st == "unit_killed":
+                gid = sd.get("gid", -1)
+                who = sd.get("name") if sd.get("player") else f"G{gid} ({sd.get('side', '?')})"
+                by = " by player" if sd.get("k_player") else (f" by {sd.get('k_side')}" if sd.get("k_side") else "")
+                self.log_event("KILL", f"{who} killed{by}{self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "civ_killed":
+                by = " by player" if sd.get("k_player") else ""
+                self.log_event("CIV_KILL", f"Civilian killed{by}{self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "blast":
+                cls = sd.get("cls", "vehicle/object")
+                self.log_event("BLAST", f"Explosion ({cls}){self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "shot":
+                if sd.get("player"):
+                    tag = "heavy" if sd.get("heavy") else ("suppressed" if sd.get("sup") else "loud")
+                    self.log_event("SHOT", f"WEST {tag} gunfire{self._place_suffix(spos)}", spos, sig.get("t"))
+                else:
+                    gid = sd.get("gid", -1)
+                    grp = self.wm.groups.get(int(gid)) if gid is not None else None
+                    fac = grp.faction if grp else sd.get("side", "AI")
+                    self.log_event("SHOT", f"G{gid} ({fac}) fired{self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "ace_uncon":
+                self.log_event("ACE", f"{sd.get('name', 'Player')} {'unconscious' if sd.get('state') else 'conscious'}{self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "zeus_edit":
+                self.log_event("ZEUS", f"Zeus {sd.get('act', 'edit')} {sd.get('cls') or ('G' + str(sd.get('gid', '')))}{self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "task_resolved":
+                tk = sig.get("task") or {}
+                self.log_event("TASK", f"Task {tk.get('state', '')}: {tk.get('title') or tk.get('id', '')}", tk.get("pos"), sig.get("t"))
+
+        for clog in self.c2.last_step_logs:
+            self.log_event(clog["cat"], clog["text"], clog.get("pos"), clog.get("t"))
+        for tr in transitions:
+            self.log_event("FSM", f"Posture: {tr}")
+        for it in new_intel:
+            self.log_event("FOW", it.distorted_text, it.reported_pos, it.t)
+
+        stand_downs: list[dict[str, Any]] = []
+        if allow_stand_downs and any(sig.get("type") == "oob_sweep_done" for sig in signals):
+            if not self.fsm.is_zeus_yielding():
+                for sd in self.wm.collect_due_stand_downs():
+                    executed = self.fsm.mode in ("ASSISTANT", "AUTO")
+                    self.log_event(
+                        "STAND_DOWN",
+                        f"G{sd['group_id']} stand-down ({round(sd['quiet_s']/60, 1)}m quiet, intensity={sd['intensity']}) -> AWARE {sd['duty']}{'' if executed else ' [shadow]'}",
+                        sd.get("home_pos"),
+                    )
+                    stand_downs.append({**sd, "executed": executed})
+
+        wake_a = False
+        wake_b = False
+        if self.fsm.mode != "PAUSED" and not llm_busy and llm.is_ready and not llm.in_backoff():
+            wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
+            if wake_a and not new_intel:
+                cand_payload = self.build_hat_a_payload(llm)
+                cand_digest = self.hat_a_digest(cand_payload)
+                if cand_digest == self.last_hat_a_digest and (self.wm.mission_time - self.last_hat_a_digest_t) < 300.0:
+                    wake_a = False
+                    self.fsm.last_hat_a_call = self.wm.mission_time
+            wake_b = (not wake_a) and self.fsm.should_wake_hat_b(signals, has_urgent_note=False)
+
+        return {
+            "signals": signals,
+            "new_intel": new_intel,
+            "transitions": transitions,
+            "stand_downs": stand_downs,
+            "wake_a": wake_a,
+            "wake_b": wake_b,
+        }
+
+    def materialize_proposals(
+        self,
+        hat: str,
+        parsed: dict[str, Any],
+        latency_ms: int,
+        llm: GeminiCuratorClient,
+        *,
+        snap_id: int,
+        t_snap: float,
+        fsm_st: str,
+        dist_intel: list[str],
+        gt: str,
+        mode_override: str | None = None,
+    ) -> list[ProposalRecord]:
+        cur_mode = mode_override if mode_override is not None else self.fsm.mode
+        rationale = str(parsed.get("rationale", ""))
+        actions = parsed.get("actions") or [{"kind": "noop", "reason": "empty"}]
+        created: list[ProposalRecord] = []
+
+        for act in actions:
+            ok, reason = self.fsm.validate_action(hat, act, snap_id)
+            is_noop = isinstance(act, dict) and act.get("kind") == "noop"
+            if is_noop:
+                status = "noop"
+            elif cur_mode in ("SHADOW", "REPLAY"):
+                status = "shadow"
+            elif cur_mode == "ASSISTANT":
+                status = "pending" if ok else "rejected"
+            elif cur_mode == "AUTO":
+                if ok and not self.fsm.is_zeus_yielding():
+                    status = "executed"
+                else:
+                    status = "rejected"
+                    if ok and self.fsm.is_zeus_yielding():
+                        reason = "zeus_yield_active"
+                        ok = False
+            else:
+                status = "shadow"
+
+            if not ok and reason == "order_no_comms" and cur_mode in ("ASSISTANT", "AUTO") and isinstance(act, dict):
+                ogid = act.get("group_id")
+                if isinstance(ogid, int) and ogid >= 0:
+                    self.picture.record_order_unreachable(ogid, self.wm.mission_time)
+
+            pr = ProposalRecord(
+                proposal_id=self.fsm.next_proposal_id(),
+                hat=hat,
+                t=t_snap,
+                snapshot_id=snap_id,
+                fsm_state=fsm_st,
+                mode=cur_mode,
+                model=f"{llm.model} [mock]" if llm.dry_mock else llm.model,
+                thinking=llm.thinking_level,
+                latency_ms=latency_ms,
+                rationale=rationale,
+                distorted_intel=dist_intel,
+                ground_truth_summary=gt,
+                action=act if isinstance(act, dict) else {"kind": "invalid"},
+                guardrail_ok=ok,
+                guardrail_reason=reason,
+                status=status,
+                origin_tag="ambient_spawn" if (isinstance(act, dict) and act.get("kind") == "spawn_ambient_world") else "",
+            )
+            self.fsm.proposals.append(pr)
+            if len(self.fsm.proposals) > 120:
+                self.fsm.proposals.pop(0)
+            created.append(pr)
+
+        self.fsm.score_zeus_agreement()
+        return created

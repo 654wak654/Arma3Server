@@ -75,7 +75,9 @@ struct ScopedWinHttp {
 HttpResponse httpPostJson(
     const EndpointConfig &cfg,
     const std::string &path,
-    const std::string &jsonBody
+    const std::string &jsonBody,
+    uint64_t seq,
+    uint64_t ackCmdSeq
 ) {
     HttpResponse res;
 
@@ -126,6 +128,10 @@ HttpResponse httpPostJson(
     if (!cfg.token.empty()) {
         hdrs += L"X-Curator-Token: " + utf8ToWide(cfg.token) + L"\r\n";
     }
+    if (seq > 0) {
+        hdrs += L"X-Curator-Seq: " + utf8ToWide(std::to_string(seq)) + L"\r\n";
+    }
+    hdrs += L"X-Curator-Ack: " + utf8ToWide(std::to_string(ackCmdSeq)) + L"\r\n";
 
     BOOL sent = WinHttpSendRequest(
         req.h,

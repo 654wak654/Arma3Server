@@ -2,8 +2,16 @@ if (!isServer) exitWith {};
 if (!isNil "MCO_CURATOR_INIT_DONE") exitWith {};
 MCO_CURATOR_INIT_DONE = true;
 
+MCO_CURATOR_NextGid = 1;
+MCO_CURATOR_SessionSalt = format ["%1_%2", floor (random 999999), round (diag_tickTime * 100)];
+MCO_CURATOR_MakeEpoch = {
+    params ["_runId"];
+    format ["%1:%2:%3", missionName, MCO_CURATOR_SessionSalt, _runId]
+};
+MCO_CURATOR_OpEpoch = [missionNamespace getVariable ["MCO_OP_RunId", -1]] call MCO_CURATOR_MakeEpoch;
+
 MCO_CURATOR_Meta = createHashMapFromArray [
-    ["nextGid", 1],
+    ["epoch", MCO_CURATOR_OpEpoch],
     ["roster", createHashMap],
     ["ambientSpawns", 0],
     ["opStartTime", CBA_missionTime],
@@ -12,6 +20,7 @@ MCO_CURATOR_Meta = createHashMapFromArray [
 MCO_CURATOR_Events = [];
 MCO_CURATOR_WorkQueue = [];
 MCO_CURATOR_ShotThrottle = createHashMap;
+MCO_CURATOR_ZeusThrottle = createHashMap;
 MCO_CURATOR_LastBlast = [[0, 0, 0], -99];
 MCO_CURATOR_LastRunId = missionNamespace getVariable ["MCO_OP_RunId", -1];
 MCO_CURATOR_SweepId = 0;
@@ -94,7 +103,7 @@ MCO_CURATOR_QueueFullScan = {
         for "_j" from (_i + 1) to (_nPts - 1) do {
             (_ePts select _j) params ["_g2", "_p2"];
             if ((_p1 distance2D _p2) <= 3000) then {
-                _losPairs pushBack [format ["%1_%2", _g1, _g2], _p1, _p2];
+                _losPairs pushBack [format ["%1_%2", _g1 min _g2, _g1 max _g2], _p1, _p2];
             };
         };
     };
@@ -179,7 +188,7 @@ addMissionEventHandler ["EntityKilled", {
 
 // 2b. Throttled player gunfire acoustic event (1 / 5s per player group -> enemy hearing + Hat B civ reactions)
 ["CAManBase", "FiredMan", {
-    params ["_unit", "_weapon", "_muzzle", "", "", "", "", "_veh"];
+    params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "", "_veh"];
     if (!isServer || {!isPlayer _unit}) exitWith {};
     if (_weapon in ["Throw", "Put"]) exitWith {};
     private _gk = str (group _unit);
@@ -187,9 +196,9 @@ addMissionEventHandler ["EntityKilled", {
     if ((_now - (MCO_CURATOR_ShotThrottle getOrDefault [_gk, -99])) < 5) exitWith {};
     MCO_CURATOR_ShotThrottle set [_gk, _now];
     private _pos = getPosASL _unit;
-    private _inVeh = _veh isNotEqualTo _unit;
-    private _sup = (!_inVeh) && { ((_unit weaponAccessories _muzzle) param [0, ""]) != "" };
-    private _heavy = _inVeh || { _weapon == secondaryWeapon _unit };
+    private _inVeh = !isNull _veh;
+    private _sup = (!_inVeh) && { _muzzle == _weapon } && { ((_unit weaponAccessories _weapon) param [0, ""]) != "" };
+    private _heavy = _inVeh || { _weapon == secondaryWeapon _unit } || { _ammo isKindOf "RocketCore" } || { _ammo isKindOf "MissileCore" } || { _ammo isKindOf "ShellCore" };
     ["shot", createHashMapFromArray [
         ["player", true],
         ["sup", _sup],
@@ -198,43 +207,122 @@ addMissionEventHandler ["EntityKilled", {
     ]] call mco_curator_fnc_enqueueEvent;
 }] call CBA_fnc_addClassEventHandler;
 
-// 3. Human Zeus curator edit EHs (for ZEUS_YIELD & Shadow evaluation label source)
-{
-    private _cur = _x;
-    _cur addEventHandler ["CuratorObjectPlaced", {
-        params ["", "_entity"];
-        private _p = getPosASL _entity;
-        private _gid = (group _entity) getVariable ["mco_curator_gid", -1];
-        ["zeus_edit", createHashMapFromArray [
-            ["act", "object_placed"],
-            ["cls", typeOf _entity],
-            ["gid", _gid],
-            ["pos", [round (_p select 0), round (_p select 1), round (_p select 2)]]
-        ]] call mco_curator_fnc_enqueueEvent;
-    }];
-    _cur addEventHandler ["CuratorObjectEdited", {
-        params ["", "_entity"];
-        private _p = getPosASL _entity;
-        private _gid = (group _entity) getVariable ["mco_curator_gid", -1];
-        ["zeus_edit", createHashMapFromArray [
-            ["act", "object_edited"],
-            ["cls", typeOf _entity],
-            ["gid", _gid],
-            ["pos", [round (_p select 0), round (_p select 1), round (_p select 2)]]
-        ]] call mco_curator_fnc_enqueueEvent;
-    }];
-    _cur addEventHandler ["CuratorWaypointPlaced", {
-        params ["", "_grp", "_wpIdx"];
-        private _wpPos = waypointPosition [_grp, _wpIdx];
-        private _gid = [_grp, false] call mco_curator_fnc_assignGid;
-        ["zeus_edit", createHashMapFromArray [
-            ["act", "waypoint_placed"],
-            ["gid", _gid],
-            ["wp_type", waypointType [_grp, _wpIdx]],
-            ["pos", [round (_wpPos select 0), round (_wpPos select 1), 0]]
-        ]] call mco_curator_fnc_enqueueEvent;
-    }];
-} forEach allCurators;
+// 3. Human Zeus curator edit EHs (client-side JIP watcher -> CBA serverEvent -> ZEUS_YIELD & labels)
+["mco_curator_zeus_ev", {
+    params ["_sender", "_cur", "_act", "_target", ["_extra", []]];
+    if (!isServer || {isNull _cur} || {!(_cur in allCurators)}) exitWith {};
+    private _assigned = getAssignedCuratorUnit _cur;
+    if (!isNull _assigned && {!isNull _sender} && {_assigned isNotEqualTo _sender}) exitWith {};
+
+    private _now = CBA_missionTime;
+    private _thId = if (_target isEqualType objNull && {!isNull _target}) then {
+        if (_target isKindOf "CAManBase") then { str (group _target) } else { netId _target }
+    } else {
+        str _target
+    };
+    private _thKey = format ["%1_%2", _act, _thId];
+    if ((_now - (MCO_CURATOR_ZeusThrottle getOrDefault [_thKey, -99])) < 0.75) exitWith {};
+    MCO_CURATOR_ZeusThrottle set [_thKey, _now];
+
+    private _gid = -1;
+    private _cls = "";
+    private _wpType = "";
+    private _pos = [0, 0, 0];
+
+    if (_act in ["waypoint_placed", "waypoint_edited"]) then {
+        if (_target isEqualType grpNull && {!isNull _target}) then {
+            if (side _target in [east, independent, civilian]) then {
+                _gid = [_target, false] call mco_curator_fnc_assignGid;
+            };
+            private _wpIdx = _extra param [0, -1];
+            if (_wpIdx >= 0) then {
+                _wpType = waypointType [_target, _wpIdx];
+                private _wpP = waypointPosition [_target, _wpIdx];
+                _pos = [round (_wpP param [0, 0]), round (_wpP param [1, 0]), 0];
+            };
+        };
+    } else {
+        if (_target isEqualType objNull && {!isNull _target}) then {
+            _cls = typeOf _target;
+            private _p = getPosASL _target;
+            _pos = [round (_p select 0), round (_p select 1), round (_p select 2)];
+            private _g = group _target;
+            if (!isNull _g && {side _g in [east, independent, civilian]}) then {
+                _gid = _g getVariable ["mco_curator_gid", -1];
+                if (_gid < 0 && {_act in ["object_placed", "object_edited"]} && {({ alive _x } count units _g) > 0}) then {
+                    _gid = [_g, false] call mco_curator_fnc_assignGid;
+                };
+            };
+        } else {
+            if (_extra isEqualType [] && {count _extra >= 2}) then {
+                _cls = _extra param [0, ""];
+                private _p = _extra param [1, [0, 0, 0]];
+                _pos = [round (_p param [0, 0]), round (_p param [1, 0]), round (_p param [2, 0])];
+            };
+        };
+    };
+
+    private _evData = createHashMapFromArray [
+        ["act", _act],
+        ["cls", _cls],
+        ["gid", _gid],
+        ["pos", _pos]
+    ];
+    if (_wpType != "") then { _evData set ["wp_type", _wpType]; };
+    if (!isNull _sender) then { _evData set ["by", name _sender]; };
+    ["zeus_edit", _evData] call mco_curator_fnc_enqueueEvent;
+}] call CBA_fnc_addEventHandler;
+
+// Push lightweight JIP client hook catching module, #adminLogged, script/ZEN/ACE assignCurator & respawn
+[{
+    if (!hasInterface) exitWith {};
+    if (!isNil "MCO_CURATOR_CLIENT_ZEUS_HOOKED") exitWith {};
+    MCO_CURATOR_CLIENT_ZEUS_HOOKED = true;
+
+    private _bindCur = {
+        params ["_cur"];
+        if (isNull _cur || {_cur getVariable ["mco_curator_eh_bound", false]}) exitWith {};
+        _cur setVariable ["mco_curator_eh_bound", true];
+        _cur addEventHandler ["CuratorObjectPlaced", {
+            params ["_c", "_ent"];
+            if (isNull _ent) exitWith {};
+            ["mco_curator_zeus_ev", [missionNamespace getVariable ["ace_player", player], _c, "object_placed", _ent, []]] call CBA_fnc_serverEvent;
+        }];
+        _cur addEventHandler ["CuratorObjectEdited", {
+            params ["_c", "_ent"];
+            if (isNull _ent) exitWith {};
+            ["mco_curator_zeus_ev", [missionNamespace getVariable ["ace_player", player], _c, "object_edited", _ent, []]] call CBA_fnc_serverEvent;
+        }];
+        _cur addEventHandler ["CuratorObjectDeleted", {
+            params ["_c", "_ent"];
+            if (isNull _ent) exitWith {};
+            ["mco_curator_zeus_ev", [missionNamespace getVariable ["ace_player", player], _c, "object_deleted", objNull, [typeOf _ent, getPosASL _ent]]] call CBA_fnc_serverEvent;
+        }];
+        _cur addEventHandler ["CuratorWaypointPlaced", {
+            params ["_c", "_grp", "_wpIdx"];
+            if (isNull _grp) exitWith {};
+            ["mco_curator_zeus_ev", [missionNamespace getVariable ["ace_player", player], _c, "waypoint_placed", _grp, [_wpIdx]]] call CBA_fnc_serverEvent;
+        }];
+        _cur addEventHandler ["CuratorWaypointEdited", {
+            params ["_c", "_grp", "_wpIdx"];
+            if (isNull _grp) exitWith {};
+            ["mco_curator_zeus_ev", [missionNamespace getVariable ["ace_player", player], _c, "waypoint_edited", _grp, [_wpIdx]]] call CBA_fnc_serverEvent;
+        }];
+    };
+
+    [{
+        params ["_bindFn"];
+        private _p = missionNamespace getVariable ["ace_player", player];
+        if (isNull _p) exitWith {};
+        private _c0 = getAssignedCuratorLogic _p;
+        if (!isNull _c0) then { [_c0] call _bindFn; };
+        {
+            if (!isNull _x && { (getAssignedCuratorUnit _x) isEqualTo _p }) then {
+                [_x] call _bindFn;
+            };
+        } forEach allCurators;
+    }, 2, _bindCur] call CBA_fnc_addPerFrameHandler;
+}] remoteExec ["call", 0, "MCO_CURATOR_ZeusHook"];
 
 // 4. ExtensionCallback wakeup
 addMissionEventHandler ["ExtensionCallback", {
@@ -254,28 +342,36 @@ addMissionEventHandler ["ExtensionCallback", {
 [{
     private _now = CBA_missionTime;
 
-    // Detect MCO_OP_Begin / MCO_OP_Cleanup runId change
+    // Detect MCO_OP_Begin / MCO_OP_Cleanup runId change (keep MCO_CURATOR_NextGid strictly monotonic!)
     private _curRunId = missionNamespace getVariable ["MCO_OP_RunId", -1];
     if (_curRunId != MCO_CURATOR_LastRunId) then {
         MCO_CURATOR_LastRunId = _curRunId;
+        MCO_CURATOR_OpEpoch = [_curRunId] call MCO_CURATOR_MakeEpoch;
         MCO_CURATOR_Meta = createHashMapFromArray [
-            ["nextGid", 1],
+            ["epoch", MCO_CURATOR_OpEpoch],
             ["roster", createHashMap],
             ["ambientSpawns", 0],
             ["opStartTime", _now],
             ["runId", _curRunId]
         ];
         MCO_CURATOR_WorkQueue = [];
+        MCO_CURATOR_ActiveSliceB = [];
+        MCO_CURATOR_Events = [];
+        MCO_CURATOR_ShotThrottle = createHashMap;
+        MCO_CURATOR_ZeusThrottle = createHashMap;
         [{ [false] call MCO_CURATOR_QueueFullScan; }, [], 6] call CBA_fnc_waitAndExecute;
     };
 
-    // Slot priority 1: Poll 1 incoming sidecar command
+    // Slot priority 1: Poll 1 incoming sidecar command (strictly 1 job per PFH tick)
+    private _handledCmd = false;
     if !(missionNamespace getVariable ["MCO_CURATOR_MOCK_CAPTURE", false]) then {
         private _poll = "mco_curator" callExtension ["poll", []];
-        if ((_poll select 1) == 0 && { (_poll select 0) != "" }) exitWith {
+        if ((_poll select 1) == 0 && { (_poll select 0) != "" }) then {
             [_poll select 0] call mco_curator_fnc_handleCommand;
+            _handledCmd = true;
         };
     };
+    if (_handledCmd) exitWith {};
 
     // Slot priority 2: Execute 1 queued scan / LOS chunk
     if (count MCO_CURATOR_WorkQueue > 0) exitWith {

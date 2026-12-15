@@ -10,7 +10,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 - `data/modpack.json` — Static MCo faction tiers (`mco_factionCoefNamespace`), LR radio backpacks, and vehicle categories.
 - `ext/` — Dual-target C++17 native extension (`mco_curator_x64.so` on Linux via `dlopen(libcurl.so.4)`, `mco_curator_x64.dll` on Windows via WinHTTP) serving both Curator sidecar IPC and `mts2.mcore.xyz` script fetching.
 - `addon/mco_curator/` — Server-only SQF addon (`-serverMod=@mco_curator`) providing both the Curator single-slot frame budgeter (`MCO_CURATOR_Meta`, monotonic `mco_curator_gid`, Slices A/B/C, throttled event ring-buffer, batched `terrainIntersectASL`, 10 closed actions) and `mco_fnc_fetchScript`.
-- `sidecar/` — Python sidecar daemon (`server.py`, `atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py`, `replay.py`, and `static/` Dark Tactical Dashboard).
+- `sidecar/` — Python sidecar daemon (`server.py`, `pipeline.py`, `commander_picture.py`, `atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py`, `replay.py`, `test_curator.py`, and `static/` Dark Tactical Dashboard).
 - `tools/` — `extract_atlas.py` (pre-bakes new islands via `mco_dev_bridge`) and `pack_pbo.py` (pure-Python Arma 3 PBO packer).
 
 ## Quick Start (Local Windows Experimentation on `ozan-pc`)
@@ -27,9 +27,9 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    cd Arma3Server/curator/sidecar
    # Optional: pip install -r requirements.txt  (also supports stdlib REST fallback)
    export GEMINI_API_KEY="your-key"
-   python3 server.py --mode SHADOW --host 127.0.0.1 --port 18770
+   python3 server.py --mode SHADOW --host 127.0.0.1 --port 18770 --ingest-port 18771 --allow-unauthenticated
    ```
-   *(Add `--dry-mock` to test the full pipeline & dashboard without spending API credits.)*
+   *(Add `--dry-mock` to test the full pipeline & dashboard without spending API credits. Dashboard serves on `:18770`; Arma extension ingests on loopback-only `:18771`.)*
    Open `http://127.0.0.1:18770` in your browser.
    *(If running the sidecar on Linux `debian` over Tailscale while Arma runs on `ozan-pc`, set `MCO_CURATOR_HOST=100.99.223.25` or place `host=100.99.223.25` in `mco_curator.ini` beside the DLL.)*
 
@@ -42,7 +42,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 
 ## Linux Dedicated Server Build & `curator.mcore.xyz` Deployment (`Arma3Server`)
 1. **Automatic on fresh Hetzner spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:bookworm-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
-2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3`, `curator` (`127.0.0.1:18770`, recordings in `curator/recordings/`), and `cloudflared` together under `arma.service`.
+2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3` plus (under Compose profile `curator` when enabled & staged) `curator` (Dashboard on `127.0.0.1:18770`, loopback-only extension ingest on `127.0.0.1:18771`, recordings in `curator/recordings/`) and `cloudflared` together under `arma.service`.
 3. **Cloudflare Zero Trust setup (`curator.mcore.xyz`):**
    - Keep `arma.mcore.xyz` as raw unproxied DNS for Arma 3 UDP traffic.
    - Create a Cloudflare Tunnel pointing `curator.mcore.xyz` → `http://127.0.0.1:18770`, protect `curator.mcore.xyz/*` with a **Cloudflare Access** policy (allowlisted Zeus emails), and set `CLOUDFLARE_TUNNEL_TOKEN` + `GEMINI_API_KEY` + `CURATOR_MODE=SHADOW` (or `ASSISTANT`) in `Arma3Server/.env`.

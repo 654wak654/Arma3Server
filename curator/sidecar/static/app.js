@@ -248,6 +248,43 @@
         ctx.fillText(it.kind === "missed_checkin" ? "SILENT?" : `INTEL ±${Math.round(it.uncertainty_m)}m`, sx, sy - radPx - 3);
       }
 
+      // Enemy Commander's Fog-of-War mental map (when viewing FOW-only, show believed positions/strengths)
+      if (!showTruth && state.commander_picture) {
+        for (const bs of state.commander_picture.sites || []) {
+          if (bs.checkin === "MISSED") {
+            const [sx, sy] = worldToScreen(bs.pos[0], bs.pos[1]);
+            ctx.save();
+            ctx.setLineDash([3, 3]);
+            ctx.strokeStyle = "#ef4444";
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(sx, sy, 14, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+        for (const bg of state.commander_picture.groups || []) {
+          const [sx, sy] = worldToScreen(bg.pos[0], bg.pos[1]);
+          const isDark = bg.status === "NO_RESPONSE" || bg.eff <= 0;
+          ctx.save();
+          ctx.fillStyle = isDark ? "rgba(148, 163, 184, 0.35)" : "rgba(239, 68, 68, 0.78)";
+          ctx.strokeStyle = isDark ? "#ef4444" : (bg.orderable ? "#38bdf8" : "#94a3b8");
+          ctx.lineWidth = 1.4;
+          if (isDark) ctx.setLineDash([2, 2]);
+          ctx.beginPath();
+          ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          if (cam.scale > 0.04) {
+            ctx.fillStyle = isDark ? "#94a3b8" : "#e2e8f0";
+            ctx.font = "10px 'IBM Plex Mono', monospace";
+            const tag = isDark ? `G${bg.gid}(DARK?)` : `G${bg.gid}(~${bg.eff}) ${bg.radio}`;
+            ctx.fillText(tag, sx, sy - 8);
+          }
+          ctx.restore();
+        }
+      }
+
       // Recent proposal maneuver arrows
       const gMap = new Map((state.groups || []).map((g) => [g.gid, g]));
       for (const pr of (state.proposals || []).slice(-6)) {
@@ -463,34 +500,36 @@
         card.appendChild(det);
       }
 
-      const foot = document.createElement("div");
-      foot.className = "card-footer";
-      const rateWrap = document.createElement("div");
-      for (const [val, lbl] of [[1, "👍"], [-1, "👎"]]) {
-        const rb = document.createElement("button");
-        rb.className = `rate-btn ${pr.rating === val ? "on" : ""}`;
-        rb.textContent = lbl;
-        rb.onclick = () => postJson(`/api/proposal/${pr.proposal_id}/rate`, { rating: pr.rating === val ? 0 : val });
-        rateWrap.appendChild(rb);
-      }
-      foot.appendChild(rateWrap);
+      if (!replayMode) {
+        const foot = document.createElement("div");
+        foot.className = "card-footer";
+        const rateWrap = document.createElement("div");
+        for (const [val, lbl] of [[1, "👍"], [-1, "👎"]]) {
+          const rb = document.createElement("button");
+          rb.className = `rate-btn ${pr.rating === val ? "on" : ""}`;
+          rb.textContent = lbl;
+          rb.onclick = () => postJson(`/api/proposal/${pr.proposal_id}/rate`, { rating: pr.rating === val ? 0 : val });
+          rateWrap.appendChild(rb);
+        }
+        foot.appendChild(rateWrap);
 
-      if (pr.status === "pending" && pr.guardrail_ok) {
-        const decWrap = document.createElement("div");
-        const okBtn = document.createElement("button");
-        okBtn.className = "btn sm ok";
-        okBtn.textContent = "Approve";
-        okBtn.onclick = () => postJson(`/api/proposal/${pr.proposal_id}/decide`, { approve: true });
-        const noBtn = document.createElement("button");
-        noBtn.className = "btn sm bad";
-        noBtn.style.marginLeft = "4px";
-        noBtn.textContent = "Reject";
-        noBtn.onclick = () => postJson(`/api/proposal/${pr.proposal_id}/decide`, { approve: false });
-        decWrap.appendChild(okBtn);
-        decWrap.appendChild(noBtn);
-        foot.appendChild(decWrap);
+        if (pr.status === "pending" && pr.guardrail_ok) {
+          const decWrap = document.createElement("div");
+          const okBtn = document.createElement("button");
+          okBtn.className = "btn sm ok";
+          okBtn.textContent = "Approve";
+          okBtn.onclick = () => postJson(`/api/proposal/${pr.proposal_id}/decide`, { approve: true });
+          const noBtn = document.createElement("button");
+          noBtn.className = "btn sm bad";
+          noBtn.style.marginLeft = "4px";
+          noBtn.textContent = "Reject";
+          noBtn.onclick = () => postJson(`/api/proposal/${pr.proposal_id}/decide`, { approve: false });
+          decWrap.appendChild(okBtn);
+          decWrap.appendChild(noBtn);
+          foot.appendChild(decWrap);
+        }
+        card.appendChild(foot);
       }
-      card.appendChild(foot);
       feed.appendChild(card);
     }
 

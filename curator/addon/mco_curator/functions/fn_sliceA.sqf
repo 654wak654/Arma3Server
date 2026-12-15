@@ -17,9 +17,6 @@ private _arr = [];
     private _vDmg = if (_inVeh) then { round ((damage _v) * 100) / 100 } else { 0 };
     private _vFuel = if (_inVeh) then { round ((fuel _v) * 100) / 100 } else { 0 };
 
-    // Ensure player also has throttled FiredMan EH attached
-    [group _u, false] call mco_curator_fnc_assignGid;
-
     _arr pushBack (createHashMapFromArray [
         ["uid", getPlayerUID _u],
         ["n", name _u],

@@ -165,7 +165,9 @@ bool isRedirectStatus(long code) {
 HttpResponse httpPostJson(
     const EndpointConfig &cfg,
     const std::string &path,
-    const std::string &jsonBody
+    const std::string &jsonBody,
+    uint64_t seq,
+    uint64_t ackCmdSeq
 ) {
     HttpResponse res;
     const CurlApi &api = getCurlApi();
@@ -191,6 +193,12 @@ HttpResponse httpPostJson(
         std::string tokHdr = "X-Curator-Token: " + cfg.token;
         headers = api.slist_append(headers, tokHdr.c_str());
     }
+    if (seq > 0) {
+        std::string seqHdr = "X-Curator-Seq: " + std::to_string(seq);
+        headers = api.slist_append(headers, seqHdr.c_str());
+    }
+    std::string ackHdr = "X-Curator-Ack: " + std::to_string(ackCmdSeq);
+    headers = api.slist_append(headers, ackHdr.c_str());
 
     api.easy_setopt(curl, kOptUrl, url.c_str());
     api.easy_setopt(curl, kOptUserAgent, "MCo-Curator/1.0");

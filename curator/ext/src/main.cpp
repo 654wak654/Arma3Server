@@ -30,10 +30,11 @@ namespace mco_curator {
 
 namespace {
 
-constexpr const char *kVersion = "0.2.0";
+constexpr const char *kVersion = "0.3.0";
 constexpr const char *kExtName = "mco_curator";
 constexpr size_t kMaxOutbox = 128;
 constexpr size_t kMaxInbox = 64;
+constexpr int kMaxSendRetries = 4;
 
 // Remote SQF fetcher constants
 constexpr size_t kFetchChunkBytes = 8192;
@@ -43,19 +44,11 @@ constexpr const char *kAllowedFetchHosts[] = {"mts2.mcore.xyz"};
 
 using CallbackFn = int (*)(char const *name, char const *function, char const *data);
 
-// Sidecar bridge state
-std::atomic<CallbackFn> g_callback{nullptr};
-std::atomic<bool> g_running{false};
-std::atomic<bool> g_connected{false};
-std::atomic<uint64_t> g_sent{0};
-std::atomic<uint64_t> g_dropped{0};
-
-std::mutex g_mu;
-std::condition_variable g_cv;
-EndpointConfig g_cfg;
-std::deque<std::string> g_outbox;
-std::deque<std::string> g_inbox;
-bool g_initialized = false;
+struct OutPacket {
+    uint64_t seq = 0;
+    std::string json;
+    int retries = 0;
+};
 
 // Remote script fetcher state
 enum class FetchState {
@@ -77,10 +70,33 @@ struct FetchJob {
     std::mutex mu;
 };
 
-std::atomic<uint64_t> g_nextFetchId{1};
-std::atomic<int> g_activeFetches{0};
-std::mutex g_fetchJobsMu;
-std::unordered_map<uint64_t, std::shared_ptr<FetchJob>> g_fetchJobs;
+// Immortal heap-allocated state: prevents static destruction order crashes on .so/.dll unload
+struct BridgeState {
+    std::atomic<CallbackFn> callback{nullptr};
+    std::atomic<bool> running{false};
+    std::atomic<bool> connected{false};
+    std::atomic<uint64_t> sent{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> nextSeq{1};
+    std::atomic<uint64_t> lastAckCmdSeq{0};
+
+    std::mutex mu;
+    std::condition_variable cv;
+    EndpointConfig cfg;
+    std::deque<OutPacket> outbox;
+    std::deque<std::string> inbox;
+    bool initialized = false;
+
+    std::atomic<uint64_t> nextFetchId{1};
+    std::atomic<int> activeFetches{0};
+    std::mutex fetchJobsMu;
+    std::unordered_map<uint64_t, std::shared_ptr<FetchJob>> fetchJobs;
+};
+
+BridgeState &S() {
+    static BridgeState *state = new BridgeState();
+    return *state;
+}
 
 void writeOut(char *output, int outputSize, const std::string &s) {
     if (!output || outputSize <= 0) {
@@ -326,8 +342,9 @@ std::vector<std::string> splitUtf8Chunks(const std::string &text, size_t maxByte
 }
 
 void cleanupExpiredFetchJobsLocked() {
+    auto &st = S();
     auto now = std::chrono::steady_clock::now();
-    for (auto it = g_fetchJobs.begin(); it != g_fetchJobs.end();) {
+    for (auto it = st.fetchJobs.begin(); it != st.fetchJobs.end();) {
         bool expired = false;
         {
             std::lock_guard<std::mutex> jlk(it->second->mu);
@@ -339,7 +356,7 @@ void cleanupExpiredFetchJobsLocked() {
             }
         }
         if (expired) {
-            it = g_fetchJobs.erase(it);
+            it = st.fetchJobs.erase(it);
         } else {
             ++it;
         }
@@ -349,7 +366,7 @@ void cleanupExpiredFetchJobsLocked() {
 void runFetchWorker(std::shared_ptr<FetchJob> job) {
     struct ActiveGuard {
         ~ActiveGuard() {
-            g_activeFetches.fetch_sub(1);
+            S().activeFetches.fetch_sub(1);
         }
     } guard;
 
@@ -388,13 +405,14 @@ void runFetchWorker(std::shared_ptr<FetchJob> job) {
         job->finishedAt = t1;
     }
 
-    if (CallbackFn cb = g_callback.load()) {
+    if (CallbackFn cb = S().callback.load()) {
         std::string idStr = std::to_string(job->id);
         cb(kExtName, cbEvent, idStr.c_str());
     }
 }
 
 void loadConfigLocked() {
+    auto &st = S();
     std::ifstream f("mco_curator.ini");
     if (f.is_open()) {
         std::string line;
@@ -410,50 +428,82 @@ void loadConfigLocked() {
             std::string k = trimAscii(line.substr(0, eq));
             std::string v = trimAscii(line.substr(eq + 1));
             if (k == "host" && !v.empty()) {
-                g_cfg.host = v;
+                st.cfg.host = v;
             } else if (k == "port") {
                 uint16_t p = 0;
                 if (parsePort(v, p)) {
-                    g_cfg.port = p;
+                    st.cfg.port = p;
                 }
             } else if (k == "token") {
-                g_cfg.token = v;
+                st.cfg.token = v;
             }
         }
     }
 
     if (const char *h = std::getenv("MCO_CURATOR_HOST"); h && h[0] != '\0') {
-        g_cfg.host = h;
+        st.cfg.host = h;
     }
     if (const char *p = std::getenv("MCO_CURATOR_PORT"); p && p[0] != '\0') {
         uint16_t pv = 0;
         if (parsePort(p, pv)) {
-            g_cfg.port = pv;
+            st.cfg.port = pv;
         }
     }
     if (const char *t = std::getenv("MCO_CURATOR_TOKEN"); t && t[0] != '\0') {
-        g_cfg.token = t;
+        st.cfg.token = t;
     }
+}
+
+bool extractCmdSeq(const std::string &jsonLine, uint64_t &outSeq) {
+    const std::string key = "\"_cseq\":";
+    size_t pos = jsonLine.find(key);
+    if (pos == std::string::npos) {
+        return false;
+    }
+    pos += key.size();
+    while (pos < jsonLine.size() && (jsonLine[pos] == ' ' || jsonLine[pos] == '\t')) {
+        ++pos;
+    }
+    size_t start = pos;
+    while (pos < jsonLine.size() && jsonLine[pos] >= '0' && jsonLine[pos] <= '9') {
+        ++pos;
+    }
+    if (pos == start) {
+        return false;
+    }
+    return parseUint64(jsonLine.substr(start, pos - start), outSeq);
 }
 
 void pushInboxNdjson(const std::string &body) {
     if (body.empty()) {
         return;
     }
+    auto &st = S();
     bool added = false;
     size_t pos = 0;
     {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<std::mutex> lk(st.mu);
+        uint64_t acked = st.lastAckCmdSeq.load();
         while (pos < body.size()) {
             size_t nl = body.find('\n', pos);
             size_t end = (nl == std::string::npos) ? body.size() : nl;
             std::string line = trimAscii(body.substr(pos, end - pos));
             if (!line.empty() && line[0] == '{') {
-                if (g_inbox.size() >= kMaxInbox) {
-                    g_inbox.pop_front();
+                uint64_t cseq = 0;
+                bool hasCseq = extractCmdSeq(line, cseq);
+                if (hasCseq && cseq <= acked) {
+                    // Already accepted on an earlier response; deduplicate
+                } else if (st.inbox.size() >= kMaxInbox) {
+                    // Backpressure: leave remaining commands unacked so sidecar re-sends once drained
+                    break;
+                } else {
+                    st.inbox.push_back(std::move(line));
+                    if (hasCseq && cseq > acked) {
+                        acked = cseq;
+                        st.lastAckCmdSeq.store(acked);
+                    }
+                    added = true;
                 }
-                g_inbox.push_back(std::move(line));
-                added = true;
             }
             if (nl == std::string::npos) {
                 break;
@@ -462,69 +512,82 @@ void pushInboxNdjson(const std::string &body) {
         }
     }
     if (added) {
-        if (CallbackFn cb = g_callback.load()) {
+        if (CallbackFn cb = st.callback.load()) {
             cb(kExtName, "cmd", "1");
         }
     }
 }
 
 void workerLoop() {
+    auto &st = S();
     int backoffMs = 1000;
-    while (g_running.load()) {
-        std::string payload;
+    while (st.running.load()) {
+        OutPacket pkt;
         EndpointConfig cfgCopy;
         bool isHeartbeat = false;
 
         {
-            std::unique_lock<std::mutex> lk(g_mu);
-            if (g_outbox.empty()) {
-                g_cv.wait_for(lk, std::chrono::seconds(3), []() {
-                    return !g_running.load() || !g_outbox.empty();
+            std::unique_lock<std::mutex> lk(st.mu);
+            if (st.outbox.empty()) {
+                st.cv.wait_for(lk, std::chrono::seconds(3), [&st]() {
+                    return !st.running.load() || !st.outbox.empty();
                 });
             }
-            if (!g_running.load()) {
+            if (!st.running.load()) {
                 break;
             }
-            cfgCopy = g_cfg;
-            if (!g_outbox.empty()) {
-                payload = std::move(g_outbox.front());
-                g_outbox.pop_front();
+            cfgCopy = st.cfg;
+            if (!st.outbox.empty()) {
+                // Peek front without popping until HTTP 2xx confirms delivery
+                pkt = st.outbox.front();
             } else {
                 isHeartbeat = true;
             }
         }
 
+        uint64_t ackSeq = st.lastAckCmdSeq.load();
         HttpResponse resp;
         if (isHeartbeat) {
             std::string hb =
                 std::string("{\"ext\":\"") + kVersion +
-                "\",\"sent\":" + std::to_string(g_sent.load()) +
-                ",\"dropped\":" + std::to_string(g_dropped.load()) + "}";
-            resp = httpPostJson(cfgCopy, "/api/heartbeat", hb);
+                "\",\"sent\":" + std::to_string(st.sent.load()) +
+                ",\"dropped\":" + std::to_string(st.dropped.load()) + "}";
+            resp = httpPostJson(cfgCopy, "/api/heartbeat", hb, 0, ackSeq);
         } else {
-            resp = httpPostJson(cfgCopy, "/api/ingest", payload);
+            resp = httpPostJson(cfgCopy, "/api/ingest", pkt.json, pkt.seq, ackSeq);
         }
 
         if (resp.ok) {
             backoffMs = 1000;
-            bool prev = g_connected.exchange(true);
+            bool prev = st.connected.exchange(true);
             if (!isHeartbeat) {
-                g_sent.fetch_add(1);
+                std::lock_guard<std::mutex> lk(st.mu);
+                if (!st.outbox.empty() && st.outbox.front().seq == pkt.seq) {
+                    st.outbox.pop_front();
+                }
+                st.sent.fetch_add(1);
             }
             if (!prev) {
-                if (CallbackFn cb = g_callback.load()) {
+                if (CallbackFn cb = st.callback.load()) {
                     cb(kExtName, "connected", "1");
                 }
             }
             pushInboxNdjson(resp.body);
         } else {
-            g_connected.store(false);
+            st.connected.store(false);
             if (!isHeartbeat) {
-                g_dropped.fetch_add(1);
+                std::lock_guard<std::mutex> lk(st.mu);
+                if (!st.outbox.empty() && st.outbox.front().seq == pkt.seq) {
+                    st.outbox.front().retries += 1;
+                    if (st.outbox.front().retries >= kMaxSendRetries) {
+                        st.outbox.pop_front();
+                        st.dropped.fetch_add(1);
+                    }
+                }
             }
-            std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait_for(lk, std::chrono::milliseconds(backoffMs), []() {
-                return !g_running.load();
+            std::unique_lock<std::mutex> lk(st.mu);
+            st.cv.wait_for(lk, std::chrono::milliseconds(backoffMs), [&st]() {
+                return !st.running.load();
             });
             backoffMs = backoffMs < 4000 ? backoffMs * 2 : 4000;
         }
@@ -532,23 +595,23 @@ void workerLoop() {
 }
 
 void ensureStarted() {
-    std::lock_guard<std::mutex> lk(g_mu);
-    if (g_initialized) {
+    auto &st = S();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.initialized) {
         return;
     }
     loadConfigLocked();
-    g_running.store(true);
+    st.running.store(true);
     std::thread(workerLoop).detach();
-    g_initialized = true;
+    st.initialized = true;
 }
 
-#ifndef _WIN32
 void shutdownWorker() {
-    g_callback.store(nullptr);
-    g_running.store(false);
-    g_cv.notify_all();
+    auto &st = S();
+    st.callback.store(nullptr);
+    st.running.store(false);
+    st.cv.notify_all();
 }
-#endif
 
 }  // namespace
 
@@ -654,8 +717,7 @@ std::string resolveRedirectUrl(const ParsedUrl &base, const std::string &locatio
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_DETACH) {
-        mco_curator::g_callback.store(nullptr);
-        mco_curator::g_running.store(false);
+        mco_curator::shutdownWorker();
     }
     return TRUE;
 }
@@ -678,7 +740,7 @@ MCO_EXT_EXPORT void MCO_EXT_CALL RVExtensionVersion(char *output, int outputSize
 MCO_EXT_EXPORT void MCO_EXT_CALL RVExtensionRegisterCallback(
     int (*callbackProc)(char const *name, char const *function, char const *data)
 ) {
-    mco_curator::g_callback.store(callbackProc);
+    mco_curator::S().callback.store(callbackProc);
     mco_curator::ensureStarted();
 }
 
@@ -722,27 +784,28 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
             writeOut(output, outputSize, parsed.error);
             return 1;
         }
-        if (g_activeFetches.fetch_add(1) >= kMaxConcurrentFetches) {
-            g_activeFetches.fetch_sub(1);
+        auto &st = S();
+        if (st.activeFetches.fetch_add(1) >= kMaxConcurrentFetches) {
+            st.activeFetches.fetch_sub(1);
             writeOut(output, outputSize, "Too many concurrent downloads");
             return 1;
         }
 
         auto job = std::make_shared<FetchJob>();
-        job->id = g_nextFetchId.fetch_add(1);
+        job->id = st.nextFetchId.fetch_add(1);
         job->url = std::move(url);
         {
-            std::lock_guard<std::mutex> lk(g_fetchJobsMu);
+            std::lock_guard<std::mutex> lk(st.fetchJobsMu);
             cleanupExpiredFetchJobsLocked();
-            g_fetchJobs[job->id] = job;
+            st.fetchJobs[job->id] = job;
         }
 
         try {
             std::thread(runFetchWorker, job).detach();
         } catch (...) {
-            g_activeFetches.fetch_sub(1);
-            std::lock_guard<std::mutex> lk(g_fetchJobsMu);
-            g_fetchJobs.erase(job->id);
+            st.activeFetches.fetch_sub(1);
+            std::lock_guard<std::mutex> lk(st.fetchJobsMu);
+            st.fetchJobs.erase(job->id);
             writeOut(output, outputSize, "Failed to spawn download thread");
             return 1;
         }
@@ -761,11 +824,12 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
             writeOut(output, outputSize, "Invalid request id");
             return 1;
         }
+        auto &st = S();
         std::shared_ptr<FetchJob> job;
         {
-            std::lock_guard<std::mutex> lk(g_fetchJobsMu);
-            auto it = g_fetchJobs.find(id);
-            if (it != g_fetchJobs.end()) {
+            std::lock_guard<std::mutex> lk(st.fetchJobsMu);
+            auto it = st.fetchJobs.find(id);
+            if (it != st.fetchJobs.end()) {
                 job = it->second;
             }
         }
@@ -773,26 +837,26 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
             writeOut(output, outputSize, "Unknown or expired request id");
             return 1;
         }
-        FetchState st = FetchState::Pending;
+        FetchState fstate = FetchState::Pending;
         std::string err;
         std::string meta;
         {
             std::lock_guard<std::mutex> jlk(job->mu);
-            st = job->state;
-            if (st == FetchState::Error) {
+            fstate = job->state;
+            if (fstate == FetchState::Error) {
                 err = job->error;
-            } else if (st == FetchState::Done) {
+            } else if (fstate == FetchState::Done) {
                 meta = std::to_string(job->chunks.size()) + "|" +
                        std::to_string(job->origBytes) + "|" +
                        std::to_string(job->cleanBytes) + "|" +
                        std::to_string(job->elapsedMs);
             }
         }
-        if (st == FetchState::Pending) {
+        if (fstate == FetchState::Pending) {
             writeOut(output, outputSize, "pending");
             return 2;
         }
-        if (st == FetchState::Error) {
+        if (fstate == FetchState::Error) {
             writeOut(output, outputSize, err);
             return 1;
         }
@@ -811,11 +875,12 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
             writeOut(output, outputSize, "");
             return 1;
         }
+        auto &st = S();
         std::shared_ptr<FetchJob> job;
         {
-            std::lock_guard<std::mutex> lk(g_fetchJobsMu);
-            auto it = g_fetchJobs.find(id);
-            if (it != g_fetchJobs.end()) {
+            std::lock_guard<std::mutex> lk(st.fetchJobsMu);
+            auto it = st.fetchJobs.find(id);
+            if (it != st.fetchJobs.end()) {
                 job = it->second;
             }
         }
@@ -836,8 +901,9 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
         if (argsCnt >= 1 && args) {
             uint64_t id = 0;
             if (parseUint64(unquoteSqfArg(args[0]), id)) {
-                std::lock_guard<std::mutex> lk(g_fetchJobsMu);
-                g_fetchJobs.erase(id);
+                auto &st = S();
+                std::lock_guard<std::mutex> lk(st.fetchJobsMu);
+                st.fetchJobs.erase(id);
             }
         }
         writeOut(output, outputSize, "ok");
@@ -846,25 +912,26 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
 
     // === Curator sidecar bridge commands ===
     ensureStarted();
+    auto &st = S();
 
     if (cmd == "config") {
-        std::lock_guard<std::mutex> lk(g_mu);
+        std::lock_guard<std::mutex> lk(st.mu);
         if (argsCnt >= 1 && args) {
             std::string h = unquoteSqfArg(args[0]);
             if (!h.empty()) {
-                g_cfg.host = h;
+                st.cfg.host = h;
             }
         }
         if (argsCnt >= 2 && args) {
             uint16_t p = 0;
             if (parsePort(unquoteSqfArg(args[1]), p)) {
-                g_cfg.port = p;
+                st.cfg.port = p;
             }
         }
         if (argsCnt >= 3 && args) {
-            g_cfg.token = unquoteSqfArg(args[2]);
+            st.cfg.token = unquoteSqfArg(args[2]);
         }
-        writeOut(output, outputSize, g_cfg.host + ":" + std::to_string(g_cfg.port));
+        writeOut(output, outputSize, st.cfg.host + ":" + std::to_string(st.cfg.port));
         return 0;
     }
 
@@ -876,15 +943,19 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
         std::string payload = unquoteSqfArg(args[0]);
         bool droppedOldest = false;
         {
-            std::lock_guard<std::mutex> lk(g_mu);
-            if (g_outbox.size() >= kMaxOutbox) {
-                g_outbox.pop_front();
-                g_dropped.fetch_add(1);
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (st.outbox.size() >= kMaxOutbox) {
+                st.outbox.pop_front();
+                st.dropped.fetch_add(1);
                 droppedOldest = true;
             }
-            g_outbox.push_back(std::move(payload));
+            OutPacket pkt;
+            pkt.seq = st.nextSeq.fetch_add(1);
+            pkt.json = std::move(payload);
+            pkt.retries = 0;
+            st.outbox.push_back(std::move(pkt));
         }
-        g_cv.notify_one();
+        st.cv.notify_one();
         writeOut(output, outputSize, droppedOldest ? "dropped_oldest" : "ok");
         return 0;
     }
@@ -892,15 +963,19 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
     if (cmd == "poll") {
         std::string item;
         {
-            std::lock_guard<std::mutex> lk(g_mu);
-            if (!g_inbox.empty()) {
-                item = std::move(g_inbox.front());
-                g_inbox.pop_front();
+            std::lock_guard<std::mutex> lk(st.mu);
+            if (!st.inbox.empty()) {
+                item = std::move(st.inbox.front());
+                st.inbox.pop_front();
             }
         }
         if (item.empty()) {
             writeOut(output, outputSize, "");
             return 2;
+        }
+        if (outputSize <= 0 || item.size() >= static_cast<size_t>(outputSize)) {
+            writeOut(output, outputSize, "truncated:" + std::to_string(item.size()));
+            return 3;
         }
         writeOut(output, outputSize, item);
         return 0;
@@ -910,17 +985,17 @@ MCO_EXT_EXPORT int MCO_EXT_CALL RVExtensionArgs(
         size_t outSz = 0;
         size_t inSz = 0;
         {
-            std::lock_guard<std::mutex> lk(g_mu);
-            outSz = g_outbox.size();
-            inSz = g_inbox.size();
+            std::lock_guard<std::mutex> lk(st.mu);
+            outSz = st.outbox.size();
+            inSz = st.inbox.size();
         }
-        std::string st =
-            std::string(g_connected.load() ? "1" : "0") + "|" +
-            std::to_string(g_sent.load()) + "|" +
-            std::to_string(g_dropped.load()) + "|" +
+        std::string s =
+            std::string(st.connected.load() ? "1" : "0") + "|" +
+            std::to_string(st.sent.load()) + "|" +
+            std::to_string(st.dropped.load()) + "|" +
             std::to_string(outSz) + "|" +
             std::to_string(inSz);
-        writeOut(output, outputSize, st);
+        writeOut(output, outputSize, s);
         return 0;
     }
 

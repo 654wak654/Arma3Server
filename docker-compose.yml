@@ -12,24 +12,39 @@ services:
       - './servermods:/arma3/servermods'
       - './keys:/arma3/keys'
       - 'steamcmd:/steamcmd'
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.arma3
+        required: false
     restart: unless-stopped
   curator:
     build: ./curator
     container_name: curator
     network_mode: host
+    profiles:
+      - curator
     volumes:
       - './curator/recordings:/app/recordings'
       - './servermods:/servermods'
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.curator
+        required: false
     restart: unless-stopped
   cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: cloudflared
     network_mode: host
-    command: tunnel --no-autoupdate run
-    environment:
-      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    profiles:
+      - curator
+    command: tunnel --no-autoupdate --metrics 127.0.0.1:20241 run
+    env_file:
+      - path: .env
+        required: false
+      - path: .env.cloudflared
+        required: false
     restart: unless-stopped
 volumes:
   steamcmd:

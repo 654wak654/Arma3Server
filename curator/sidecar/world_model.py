@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import random
 from dataclasses import dataclass, field
@@ -12,6 +13,27 @@ from atlas import IslandAtlas, ModpackCatalog
 
 TIER_CHECKIN_CALM = {"LOW": 1050.0, "NORM": 480.0, "HIGH": 240.0, "SUPER": 180.0}
 TIER_CHECKIN_JUMPY = {"LOW": 240.0, "NORM": 150.0, "HIGH": 90.0, "SUPER": 90.0}
+
+
+def derive_epoch_seed(epoch: str, default: int = 1337) -> int:
+    if not epoch:
+        return default
+    return int(hashlib.sha256(epoch.encode("utf-8")).hexdigest()[:8], 16)
+
+
+def perception_seen_age(p: dict[str, Any], now: float) -> float:
+    age = p.get("seen_age")
+    if age is not None:
+        return float(age)
+    last_seen = float(p.get("last_seen", -1.0))
+    if last_seen < 0.0:
+        return -1.0
+    return now - last_seen
+
+
+def is_fresh_visual(p: dict[str, Any], now: float, max_age: float) -> bool:
+    age = perception_seen_age(p, now)
+    return 0.0 <= age <= max_age
 
 
 @dataclass
@@ -83,6 +105,7 @@ class GroupState:
     episode_start_count: int = 0
     episode_casualties: int = 0
     last_stand_down: float = -999.0
+    confirmed: bool = True
 
     @property
     def combat_effective(self) -> int:
@@ -105,6 +128,7 @@ class SiteCluster:
     missed_checkin_reported: bool = False
     last_checkin_ok: float = 0.0
     last_alert_time: float = -999.0
+    had_comms: bool = False
 
 
 class WorldModel:
@@ -117,6 +141,7 @@ class WorldModel:
         self.world_size: int = 30720
         self.mission: str = ""
         self.op_name: str = ""
+        self.epoch: str = ""
         self.run_id: int = -1
         self.has_mco_op: bool = False
         self.base_pos: list[float] = [0.0, 0.0]
@@ -149,23 +174,29 @@ class WorldModel:
         self._last_iso_check: float = 0.0
         self.scripted_qrf_waves_seen: int = 0
 
-        # Recorded LOS cache: key -> bool
+        # Recorded LOS cache: key -> bool / (t, bool)
         self.static_sr_los: dict[str, bool] = {}
         self.blast_los: dict[str, dict[int, bool]] = {}
-        self.relay_los: dict[str, dict[str, bool]] = {}
+        self._blast_los_time: dict[str, float] = {}
+        self.relay_los: dict[str, tuple[float, bool]] = {}
 
         # Rolling event & Zeus history
         self.recent_events: list[dict[str, Any]] = []
         self.zeus_actions: list[dict[str, Any]] = []
+        self.zeus_touched_gids: dict[int, float] = {}
         self.last_zeus_edit_time: float = -999.0
         self.first_stealth_hostile_event: bool = False
 
         self._scan_in_progress: bool = False
         self.scan_completed: bool = False
 
-    def reset_for_op(self, seed: int | None = None) -> None:
+    def reset_for_op(self, seed: int | None = None, epoch: str = "") -> None:
         if seed is not None:
             self.rng = random.Random(seed)
+        if epoch:
+            self.epoch = epoch
+        self.mission_time = 0.0
+        self.snapshot_id = 0
         self.players.clear()
         self.spectators.clear()
         self.fobs.clear()
@@ -177,13 +208,16 @@ class WorldModel:
         self.assets.clear()
         self.static_sr_los.clear()
         self.blast_los.clear()
+        self._blast_los_time.clear()
         self.relay_los.clear()
         self.recent_events.clear()
         self.zeus_actions.clear()
+        self.zeus_touched_gids.clear()
         self.last_zeus_edit_time = -999.0
         self.first_stealth_hostile_event = False
         self.ambient_spawns_used = 0
         self.isolation_seconds = 0.0
+        self._last_iso_check = 0.0
         self.scripted_qrf_waves_seen = 0
         self.scan_completed = False
 
@@ -235,10 +269,10 @@ class WorldModel:
         if g.veh_cat in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG"):
             return "FIRE_SUPPORT"
         if g.scripted_qrf_active:
-            # Graduate to MOBILE_RESERVE once dismounted or landed & slowed
+            # Respect SQF's authoritative QRF transit state (graduates only on dismount or arrival/combat)
             if g.veh_cat in ("AIR_SENSOR", "UAV_SENSOR"):
                 return "SCRIPTED_QRF"
-            if g.veh_cls == "" or (g.veh_alt <= 2 and g.veh_spd <= 3):
+            if g.veh_cls == "":
                 g.scripted_qrf_active = False
             else:
                 return "SCRIPTED_QRF"
@@ -283,6 +317,8 @@ class WorldModel:
                 sc.gids = [m.gid for m in cl]
                 sc.start_strength = max(sc.start_strength, start_str)
                 sc.current_strength = cur_str
+                if any(m.radio_tier in ("SR", "LR") for m in cl):
+                    sc.had_comms = True
             else:
                 calm_iv = TIER_CHECKIN_CALM.get(tier, 480.0)
                 if "IND_L_F" in cl[0].faction.upper():
@@ -300,6 +336,7 @@ class WorldModel:
                     current_strength=cur_str,
                     next_checkin=self.mission_time + phase,
                     last_checkin_ok=self.mission_time,
+                    had_comms=any(m.radio_tier in ("SR", "LR") for m in cl),
                 )
 
             # Update cohesion from casualty ratio
@@ -327,8 +364,15 @@ class WorldModel:
 
         if kind == "scan_meta":
             is_resync = bool(pkt.get("resync", False))
+            meta = pkt.get("meta") or {}
+            pkt_epoch = str(pkt.get("ep") or meta.get("epoch") or self.epoch)
             if not is_resync:
-                self.reset_for_op()
+                self.reset_for_op(seed=derive_epoch_seed(pkt_epoch), epoch=pkt_epoch)
+                self.mission_time = t if t >= 0 else 0.0
+            else:
+                if pkt_epoch:
+                    self.epoch = pkt_epoch
+                self.assets.clear()
             self._scan_in_progress = True
             self.world = str(pkt.get("world", self.world))
             self.world_size = int(pkt.get("worldSize", self.world_size))
@@ -347,14 +391,15 @@ class WorldModel:
                 {"id": tk[0], "state": tk[1], "title": tk[2], "desc": tk[3] if len(tk) > 3 else "", "pos": tk[4] if len(tk) > 4 else []}
                 for tk in pkt.get("tasks", [])
             ]
-            # Restore raw MCO_CURATOR_Meta baseline on resync
-            meta = pkt.get("meta") or {}
+            # Restore raw MCO_CURATOR_Meta baseline on resync (unconfirmed at count=0 until scan_groups confirms live)
             self.op_start_time = float(meta.get("opStartTime", t))
             self.ambient_spawns_used = int(meta.get("ambientSpawns", 0))
             roster = meta.get("roster") or {}
             for gid_str, row in roster.items():
                 gid = int(gid_str)
                 start_cnt, start_pos, first_seen, fac, sd = int(row[0]), [float(v) for v in row[1]], float(row[2]), str(row[3]), str(row[4])
+                if sd not in ("EAST", "GUER", "INDEP", "CIV"):
+                    continue
                 is_dyn = bool(row[5]) if len(row) > 5 else False
                 tier, fcoef = self.catalog.faction_tier(fac)
                 if gid not in self.groups:
@@ -367,9 +412,10 @@ class WorldModel:
                         start_count=start_cnt,
                         start_pos=start_pos,
                         first_seen=first_seen,
-                        count=start_cnt,
+                        count=0,
                         pos=list(start_pos),
                         is_dynamic_spawn=is_dyn,
+                        confirmed=False,
                     )
             signals.append({"type": "scan_started", "resync": is_resync, "t": t})
 
@@ -467,6 +513,9 @@ class WorldModel:
                     self.zeus_actions.append({"t": et, **ed})
                     if len(self.zeus_actions) > 100:
                         self.zeus_actions.pop(0)
+                    zgid = int(ed.get("gid", -1))
+                    if zgid >= 0:
+                        self.zeus_touched_gids[zgid] = et
                     signals.append({"type": "zeus_edit", "data": ed, "t": et})
                 elif ek == "unit_killed":
                     if ed.get("k_player") and ed.get("side") in ("EAST", "GUER", "INDEP"):
@@ -479,7 +528,13 @@ class WorldModel:
                 elif ek == "civ_killed":
                     signals.append({"type": "civ_killed", "data": ed, "t": et})
                 elif ek == "blast":
-                    if ed.get("k_player"):
+                    bpos = ed.get("pos") or [0, 0]
+                    at_base = (
+                        (self.base_pos[0] != 0 or self.base_pos[1] != 0)
+                        and len(bpos) >= 2
+                        and math.hypot(float(bpos[0]) - self.base_pos[0], float(bpos[1]) - self.base_pos[1]) <= 500.0
+                    )
+                    if ed.get("k_player") and not at_base:
                         self.first_stealth_hostile_event = True
                     signals.append({"type": "blast", "data": ed, "t": et})
                 elif ek == "shot":
@@ -502,11 +557,21 @@ class WorldModel:
                 bucket = self.blast_los.setdefault(req_id, {})
                 for gid, clear in rows:
                     bucket[int(gid)] = bool(clear)
+                self._blast_los_time[req_id] = t
+                if len(self.blast_los) > 64:
+                    for old_id in [k for k, bt in list(self._blast_los_time.items()) if (t - bt) > 300.0]:
+                        self.blast_los.pop(old_id, None)
+                        self._blast_los_time.pop(old_id, None)
                 signals.append({"type": "blast_los_ready", "blast_id": req_id, "t": t})
             else:
-                bucket = self.relay_los.setdefault(req_id, {})
                 for pid, clear in rows:
-                    bucket[str(pid)] = bool(clear)
+                    pk = str(pid)
+                    prev = self.relay_los.get(pk)
+                    if prev is None or t >= prev[0]:
+                        self.relay_los[pk] = (t, bool(clear))
+                if len(self.relay_los) > 512:
+                    newest = sorted(self.relay_los.items(), key=lambda kv: kv[1][0], reverse=True)[:256]
+                    self.relay_los = dict(newest)
                 signals.append({"type": "relay_los_ready", "req_id": req_id, "t": t})
 
         return signals
@@ -526,7 +591,11 @@ class WorldModel:
 
         sd = str(gd.get("sd", "EAST"))
         fac = str(gd.get("fac", ""))
-        tier, fcoef = self.catalog.faction_tier(fac, gd.get("fcoef"))
+        live_fcoef = gd.get("fcoef")
+        if live_fcoef is None and existing is not None and fac == existing.faction:
+            tier, fcoef = existing.tier, existing.fcoef
+        else:
+            tier, fcoef = self.catalog.faction_tier(fac, live_fcoef)
         pos = [float(v) for v in gd.get("p", [0, 0, 0])]
         veh_cls = str(gd.get("vc", ""))
         veh_cat = self.catalog.vehicle_category(veh_cls)
@@ -548,9 +617,11 @@ class WorldModel:
                 pos=pos,
                 is_dynamic_spawn=is_dyn,
                 scripted_qrf_active=is_dyn,
+                confirmed=True,
             )
             self.groups[gid] = existing
 
+        existing.confirmed = True
         existing.side = sd
         if fac:
             existing.faction = fac
@@ -579,6 +650,8 @@ class WorldModel:
             existing.leader_rank = str(gd["rnk"])
         if "wp" in gd:
             existing.waypoints = int(gd["wp"])
+        if "qt" in gd:
+            existing.scripted_qrf_active = bool(gd["qt"])
         if gd.get("orig"):
             existing.origin = str(gd["orig"])
 
@@ -614,7 +687,7 @@ class WorldModel:
             now = self.mission_time
             active_percep = [
                 p for p in existing.perceptions
-                if p["knows"] >= 1.5 and (p.get("seen_age", max(0.0, now - p["last_seen"])) <= 45.0)
+                if p["knows"] >= 1.5 and is_fresh_visual(p, now, 45.0)
             ]
             if active_percep or existing.lambs_contact_until > now:
                 min_d = 9999.0
@@ -682,6 +755,8 @@ class WorldModel:
                 continue
             if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
                 continue
+            if g.gid in self.zeus_touched_gids:
+                continue
             if not g.in_combat_episode:
                 continue
             if (now - g.last_stand_down) < 120.0:
@@ -690,7 +765,7 @@ class WorldModel:
             if g.lambs_contact_until > (now - 30.0):
                 continue
             if any(
-                p["knows"] >= 1.5 and (p.get("seen_age", max(0.0, now - p["last_seen"])) <= 60.0)
+                p["knows"] >= 1.5 and is_fresh_visual(p, now, 60.0)
                 for p in g.perceptions
             ):
                 continue
@@ -792,4 +867,4 @@ class WorldModel:
     def primary_tasks_complete(self) -> bool:
         if not self.tasks:
             return False
-        return all(tk["state"] in ("SUCCEEDED", "CANCELED") for tk in self.tasks)
+        return all(tk["state"] in ("SUCCEEDED", "FAILED", "CANCELED") for tk in self.tasks)

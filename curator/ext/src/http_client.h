@@ -19,7 +19,7 @@ constexpr int kFetchTotalTimeoutSec = 15;
 
 struct EndpointConfig {
     std::string host = "127.0.0.1";
-    uint16_t port = 18770;
+    uint16_t port = 18771;
     std::string token;
 };
 
@@ -46,7 +46,9 @@ std::string resolveRedirectUrl(const ParsedUrl &base, const std::string &locatio
 HttpResponse httpPostJson(
     const EndpointConfig &cfg,
     const std::string &path,
-    const std::string &jsonBody
+    const std::string &jsonBody,
+    uint64_t seq = 0,
+    uint64_t ackCmdSeq = 0
 );
 
 HttpResponse httpFetchGet(const std::string &initialUrl);

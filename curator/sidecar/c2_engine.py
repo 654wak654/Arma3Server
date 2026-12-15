@@ -7,6 +7,7 @@ observer survival, multi-faction isolation, missed check-in clocks, and tier-bas
 
 from __future__ import annotations
 
+import collections
 import math
 import random
 from dataclasses import dataclass, field
@@ -19,6 +20,8 @@ from world_model import (
     TIER_CHECKIN_CALM,
     TIER_CHECKIN_JUMPY,
     WorldModel,
+    is_fresh_visual,
+    perception_seen_age,
 )
 
 
@@ -69,6 +72,11 @@ class CommanderIntelItem:
     distorted_text: str
     ground_truth_text: str
     origin: str = "mission"
+    sender_eff: int | None = None
+    sender_pos: list[int] | None = None
+    sender_radio: str = ""
+    sender_tactic: str = ""
+    sender_role: str = ""
 
 
 class C2Engine:
@@ -80,10 +88,12 @@ class C2Engine:
         self.comms_links: list[dict[str, Any]] = []
         self.pending_los_commands: list[dict[str, Any]] = []
         self._seq = 0
-        self._last_contact_relay_by_gid: dict[int, float] = {}
+        self._last_visual_relay_by_gid: dict[int, float] = {}
+        self._last_acoustic_relay_by_gid: dict[int, float] = {}
         self._last_isolated_log_by_gid: dict[int, float] = {}
         self._pending_blasts: dict[str, dict[str, Any]] = {}
         self.last_step_logs: list[dict[str, Any]] = []
+        self.last_checkin_updates: list[dict[str, Any]] = []
 
     def reset(self, seed: int | None = None) -> None:
         if seed is not None:
@@ -92,10 +102,12 @@ class C2Engine:
         self.commander_inbox.clear()
         self.comms_links.clear()
         self.pending_los_commands.clear()
-        self._last_contact_relay_by_gid.clear()
+        self._last_visual_relay_by_gid.clear()
+        self._last_acoustic_relay_by_gid.clear()
         self._last_isolated_log_by_gid.clear()
         self._pending_blasts.clear()
         self.last_step_logs.clear()
+        self.last_checkin_updates.clear()
         self._seq = 0
 
     def _next_id(self, prefix: str) -> str:
@@ -107,11 +119,11 @@ class C2Engine:
 
     def _has_sr_los(self, ga: GroupState, gb: GroupState) -> bool:
         pk = self._pair_key(ga.gid, gb.gid)
+        dyn = self.wm.relay_los.get(pk)
+        if dyn is not None:
+            return dyn[1]
         if pk in self.wm.static_sr_los:
             return self.wm.static_sr_los[pk]
-        for bucket in self.wm.relay_los.values():
-            if pk in bucket:
-                return bucket[pk]
         if self.wm.atlas is not None:
             return self.wm.atlas.terrain_los_fallback(ga.pos, gb.pos)
         return True
@@ -145,26 +157,51 @@ class C2Engine:
         return False, "out_of_range"
 
     def group_can_reach_command(self, g: GroupState) -> bool:
-        """Can group g reach Commander directly (LR) or via 1-hop relay to another living group?"""
+        """BFS over same-faction comms graph: reaches LR node, or local SR cluster if faction has no LR."""
         if g.combat_effective <= 0:
             return False
-        if "IND_L_F" in g.faction.upper():
+        fac_u = g.faction.upper()
+        if "IND_L_F" in fac_u or "LOOTER" in fac_u:
             return False
         if g.radio_tier == "LR":
             return True
-        if g.radio_tier == "SR":
-            # SR can reach command via any same-faction LR group (up to 2 hops) OR coordinate across its local SR net
-            return any(
-                o.faction == g.faction and self.can_communicate(g, o)[0]
-                for o in self.wm.groups.values()
-                if o.gid != g.gid
-            )
-        # NONE: only if within 200m shout of a group that has a radio
-        return any(
-            o.radio_tier in ("SR", "LR") and self.can_communicate(g, o)[0]
-            for o in self.wm.groups.values()
-            if o.gid != g.gid
-        )
+
+        same_fac = [
+            o for o in self.wm.groups.values()
+            if o.faction == g.faction and o.combat_effective > 0
+        ]
+        has_any_lr = any(o.radio_tier == "LR" for o in same_fac)
+
+        visited: set[int] = {g.gid}
+        q: collections.deque[GroupState] = collections.deque([g])
+        reached_radio_peer = False
+        while q:
+            cur = q.popleft()
+            for o in same_fac:
+                if o.gid in visited:
+                    continue
+                ok, _ = self.can_communicate(cur, o)
+                if not ok:
+                    continue
+                if o.radio_tier == "LR":
+                    return True
+                if o.radio_tier == "SR":
+                    reached_radio_peer = True
+                visited.add(o.gid)
+                q.append(o)
+        return (not has_any_lr) and reached_radio_peer
+
+    def can_receive_order(self, g: GroupState) -> bool:
+        """Two-way C2: a group can receive orders iff it is reachable on the live comms graph."""
+        return self.group_can_reach_command(g)
+
+    def get_intel_by_id(self, intel_id: str) -> CommanderIntelItem | None:
+        if not intel_id:
+            return None
+        for it in reversed(self.commander_inbox):
+            if it.intel_id == intel_id:
+                return it
+        return None
 
     def rebuild_comms_graph(self) -> None:
         links = []
@@ -194,6 +231,7 @@ class C2Engine:
         now = self.wm.mission_time
         delivered_now: list[CommanderIntelItem] = []
         self.last_step_logs = []
+        self.last_checkin_updates = []
 
         # 1. Inspect signals (blasts, shots, OOB sweep)
         for sig in signals:
@@ -247,11 +285,16 @@ class C2Engine:
                 item = self._materialize_intel(rel, grp, now)
                 self.commander_inbox.append(item)
                 delivered_now.append(item)
-                self._raise_site_jumpiness(grp.site_id, "COMBAT_ALERT" if rel.kind == "visual_contact" else "JUMPY")
+                if rel.kind == "visual_contact":
+                    self._raise_site_jumpiness(grp.site_id, "COMBAT_ALERT")
+                elif rel.kind.startswith("blast_observed"):
+                    self._raise_nearby_jumpiness(rel.raw_pos, rel.faction, 2200.0, "JUMPY")
+                else:
+                    self._raise_site_jumpiness(grp.site_id, "JUMPY")
 
         # 3. Advance randomly phased site check-in clocks (in World Model, independent of FSM!)
         for sid, sc in self.wm.sites.items():
-            if sc.start_strength <= 0 or "IND_L_F" in sc.faction.upper():
+            if sc.start_strength <= 0 or not sc.had_comms or "IND_L_F" in sc.faction.upper():
                 continue
             if now >= sc.next_checkin:
                 iv = TIER_CHECKIN_JUMPY.get(sc.tier, 180.0) if sc.jumpiness in ("JUMPY", "COMBAT_ALERT") else TIER_CHECKIN_CALM.get(sc.tier, 480.0)
@@ -263,7 +306,23 @@ class C2Engine:
                 if alive_with_comms:
                     sc.last_checkin_ok = now
                     sc.missed_checkin_reported = False
-                elif sc.current_strength == 0 and not sc.missed_checkin_reported:
+                    self.last_checkin_updates.append({
+                        "site_id": sid,
+                        "ok": True,
+                        "t": now,
+                        "reported_groups": [
+                            {
+                                "gid": g.gid,
+                                "eff": g.combat_effective,
+                                "pos": [round(g.pos[0]), round(g.pos[1])],
+                                "radio": g.radio_tier,
+                                "role": g.role,
+                                "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
+                            }
+                            for g in alive_with_comms
+                        ],
+                    })
+                elif not sc.missed_checkin_reported:
                     sc.missed_checkin_reported = True
                     loc_txt = sc.name
                     item = CommanderIntelItem(
@@ -277,14 +336,24 @@ class C2Engine:
                         reported_pos=list(sc.pos),
                         uncertainty_m=200.0,
                         distorted_text=f"[{sc.tier} NET] No radio response from {loc_txt} on scheduled check-in.",
-                        ground_truth_text=f"Site {sid} ({loc_txt}) wiped silently; check-in expired at t={now:.0f}s.",
+                        ground_truth_text=f"Site {sid} ({loc_txt}) lost comms (cur_str={sc.current_strength}/{sc.start_strength}); check-in expired at t={now:.0f}s.",
                     )
                     self.commander_inbox.append(item)
                     delivered_now.append(item)
+                    self.last_checkin_updates.append({"site_id": sid, "ok": False, "t": now, "reported_groups": []})
                     self._raise_nearby_jumpiness(sc.pos, sc.faction, 2000.0, "JUMPY")
 
         if len(self.commander_inbox) > 80:
             self.commander_inbox = self.commander_inbox[-80:]
+        # Prune finished/cancelled relays and old blasts to prevent unbounded growth
+        if len(self.pending_relays) > 60:
+            for rid, rel in list(self.pending_relays.items()):
+                if (rel.delivered or rel.cancelled) and (now - rel.deliver_at) > 180.0:
+                    self.pending_relays.pop(rid, None)
+        if len(self._pending_blasts) > 40:
+            for bid, binfo in list(self._pending_blasts.items()):
+                if binfo.get("processed") and (now - float(binfo.get("t", 0.0))) > 300.0:
+                    self._pending_blasts.pop(bid, None)
         self._decay_site_jumpiness(now)
         return delivered_now
 
@@ -297,16 +366,20 @@ class C2Engine:
             for p in g.perceptions:
                 if p["knows"] < 2.0:
                     continue
-                age = p.get("seen_age")
-                if age is None:
-                    age = (now - p["last_seen"]) if p["last_seen"] >= 0 else -1.0
+                age = perception_seen_age(p, now)
                 recent_visual = (0.0 <= age <= 60.0)
-                active_combat = bool(p.get("known_by_grp")) and g.behaviour == "COMBAT" and p["knows"] >= 3.0
+                active_combat = (
+                    bool(p.get("known_by_grp"))
+                    and g.behaviour == "COMBAT"
+                    and p["knows"] >= 3.0
+                    and (0.0 <= age <= 120.0)
+                    and (g.lambs_contact_until > (now - 30.0))
+                )
                 if recent_visual or active_combat:
                     confirmed.append(p)
             if not confirmed:
                 continue
-            last_t = self._last_contact_relay_by_gid.get(g.gid, -999.0)
+            last_t = self._last_visual_relay_by_gid.get(g.gid, -999.0)
             if (now - last_t) < 45.0:
                 continue
             if not self.group_can_reach_command(g):
@@ -322,7 +395,11 @@ class C2Engine:
                     })
                 continue
 
-            self._last_contact_relay_by_gid[g.gid] = now
+            self._last_visual_relay_by_gid[g.gid] = now
+            # Visual contact upgrades/supersedes any in-flight acoustic relay from the same group
+            for rel in self.pending_relays.values():
+                if not rel.delivered and not rel.cancelled and rel.from_gid == g.gid and rel.kind == "acoustic_fire":
+                    rel.cancelled = True
             best = max(confirmed, key=lambda p: p["knows"])
             lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
             delay = self.rng.uniform(lo, hi)
@@ -348,7 +425,7 @@ class C2Engine:
                         "op": "los_batch",
                         "req_id": los_req_id,
                         "kind": "relay",
-                        "pairs": pairs[:30],
+                        "pairs": pairs[:15],
                     })
 
             rid = self._next_id("rel")
@@ -418,7 +495,6 @@ class C2Engine:
             "text": f"G{best_obs.gid} ({best_obs.faction}, {best_obs.radio_tier}/{best_obs.tier}) detected blast ({best_reason}) — calling HQ (ETA {int(delay)}s)",
             "pos": [round(bpos[0]), round(bpos[1])],
         })
-        self._raise_nearby_jumpiness(bpos, best_obs.faction, 2200.0, "JUMPY")
 
     def _process_shot(self, sdata: dict[str, Any], now: float) -> None:
         if not sdata.get("player"):
@@ -434,11 +510,13 @@ class C2Engine:
             d = math.hypot(g.pos[0] - spos[0], g.pos[1] - spos[1])
             if d > hear_r:
                 continue
-            self._raise_site_jumpiness(g.site_id, "WARY" if sup else "JUMPY")
-            last_t = self._last_contact_relay_by_gid.get(g.gid, -999.0)
-            if (now - last_t) < 60.0 or not self.group_can_reach_command(g):
+            if not self.group_can_reach_command(g):
                 continue
-            self._last_contact_relay_by_gid[g.gid] = now
+            last_a = self._last_acoustic_relay_by_gid.get(g.gid, -999.0)
+            last_v = self._last_visual_relay_by_gid.get(g.gid, -999.0)
+            if (now - last_a) < 60.0 or (now - last_v) < 30.0:
+                continue
+            self._last_acoustic_relay_by_gid[g.gid] = now
             lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
             delay = self.rng.uniform(lo, hi)
             rid = self._next_id("acou")
@@ -467,8 +545,10 @@ class C2Engine:
         nlo, nhi = NOISE_RADIUS_M.get(rel.tier, (100.0, 150.0))
         noise_r = self.rng.uniform(nlo, nhi) + rel.engine_error
         ang = self.rng.uniform(0.0, math.tau)
-        rx = rel.raw_pos[0] + math.cos(ang) * noise_r
-        ry = rel.raw_pos[1] + math.sin(ang) * noise_r
+        # Sample inside the uncertainty disk (not on the exact circumference)
+        offset_r = noise_r * math.sqrt(self.rng.random())
+        rx = rel.raw_pos[0] + math.cos(ang) * offset_r
+        ry = rel.raw_pos[1] + math.sin(ang) * offset_r
         rep_pos = [round(rx), round(ry)]
 
         place = self.wm.atlas.describe_pos(rx, ry) if self.wm.atlas else f"[{int(rx)},{int(ry)}]"
@@ -509,6 +589,11 @@ class C2Engine:
             distorted_text=distorted,
             ground_truth_text=truth,
             origin=rel.origin,
+            sender_eff=grp.combat_effective,
+            sender_pos=[int(round(grp.pos[0])), int(round(grp.pos[1]))],
+            sender_radio=grp.radio_tier,
+            sender_tactic=grp.lambs_tactic or grp.lambs_task or grp.behaviour,
+            sender_role=grp.role,
         )
 
     def _raise_site_jumpiness(self, site_id: str, level: str) -> None:

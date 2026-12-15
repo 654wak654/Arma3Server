@@ -7,7 +7,31 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from c2_engine import C2Engine, CommanderIntelItem
-from world_model import WorldModel
+from commander_picture import CommanderPicture
+from world_model import WorldModel, is_fresh_visual
+
+
+def _safe_int(val: Any, default: int = -1) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_pos2(val: Any, world_size: int) -> list[float] | None:
+    if not isinstance(val, (list, tuple)) or len(val) < 2:
+        return None
+    try:
+        x = float(val[0])
+        y = float(val[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    lim = float(max(1024, world_size))
+    return [max(0.0, min(lim, x)), max(0.0, min(lim, y))]
 
 
 HAT_A_ACTIONS = {
@@ -73,6 +97,8 @@ class CuratorFSM:
         self.bookmarks: list[dict[str, Any]] = []
         self.director_notes: list[dict[str, Any]] = []
         self._prop_seq: int = 0
+        self._battered_sites_reported: set[str] = set()
+        self._action_meta: dict[str, dict[str, Any]] = {}
 
     def reset(self) -> None:
         self.state = "STAGING"
@@ -87,6 +113,58 @@ class CuratorFSM:
         self.bookmarks.clear()
         self.director_notes.clear()
         self._prop_seq = 0
+        self._battered_sites_reported.clear()
+        self._action_meta.clear()
+
+    def record_dispatched(self, action_id: str, act: dict[str, Any], now: float) -> None:
+        gid = _safe_int(act.get("group_id"), -1)
+        prev_order_t: float | None = None
+        used_maneuver = False
+        if act.get("kind") in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
+            self.maneuver_times.append(now)
+            used_maneuver = True
+            g = self.wm.groups.get(gid)
+            if g is not None:
+                prev_order_t = g.last_order_time
+                g.last_order_time = now
+        self.executed_history.append({
+            "action_id": action_id,
+            "t": int(now),
+            "kind": act.get("kind"),
+            "gid": gid if gid >= 0 else None,
+        })
+        if len(self.executed_history) > 80:
+            self.executed_history = self.executed_history[-80:]
+        self._action_meta[action_id] = {
+            "t": now,
+            "gid": gid,
+            "prev_order_t": prev_order_t,
+            "used_maneuver": used_maneuver,
+        }
+        if len(self._action_meta) > 120:
+            oldest = list(self._action_meta.keys())[:-80]
+            for k in oldest:
+                self._action_meta.pop(k, None)
+
+    def rollback_dispatched(self, action_id: str) -> None:
+        if not action_id:
+            return
+        self.executed_history = [h for h in self.executed_history if h.get("action_id") != action_id]
+        meta = self._action_meta.pop(action_id, None)
+        if not meta:
+            return
+        if meta.get("used_maneuver"):
+            t_val = meta["t"]
+            for i, mt in enumerate(self.maneuver_times):
+                if mt == t_val:
+                    self.maneuver_times.pop(i)
+                    break
+        prev_t = meta.get("prev_order_t")
+        gid = meta.get("gid", -1)
+        if prev_t is not None and gid >= 0:
+            g = self.wm.groups.get(gid)
+            if g is not None and g.last_order_time == meta["t"]:
+                g.last_order_time = prev_t
 
     def next_proposal_id(self) -> str:
         self._prop_seq += 1
@@ -105,21 +183,24 @@ class CuratorFSM:
         self.state_entered_at = self.wm.mission_time
         return f"{old} -> {new_state}"
 
-    def enter_resync(self) -> str:
+    def enter_resync(self, picture: CommanderPicture | None = None) -> str:
         """Infer operational posture directly from live world evidence after restart."""
         self.state = "RESYNC"
+        loss_ratio = picture.believed_loss_ratio() if picture is not None else self.wm.enemy_loss_ratio()
         if self.wm.primary_tasks_complete():
             target = "CONCLUDED"
-        elif self.wm.enemy_loss_ratio() >= 0.65:
+        elif loss_ratio >= 0.65:
             target = "ENDGAME_CONTEST"
         elif any(
-            g.combat_effective > 0 and any(p["knows"] >= 2.0 for p in g.perceptions)
+            g.combat_effective > 0
+            and self.c2.group_can_reach_command(g)
+            and any(p["knows"] >= 2.0 and is_fresh_visual(p, self.wm.mission_time, 60.0) for p in g.perceptions)
             for g in self.wm.groups.values()
             if g.side in ("EAST", "GUER", "INDEP")
         ):
             target = "ACTIVE_CONTACT"
             self.last_contact_time = self.wm.mission_time
-        elif self.wm.squad_outside_base() or self.wm.enemy_loss_ratio() > 0.05:
+        elif self.wm.squad_outside_base() or loss_ratio > 0.05:
             target = "LIVING_WORLD"
         else:
             target = "STAGING"
@@ -127,14 +208,19 @@ class CuratorFSM:
         self.state_entered_at = self.wm.mission_time
         return f"RESYNC -> {target}"
 
-    def update(self, new_intel: list[CommanderIntelItem], signals: list[dict[str, Any]]) -> list[str]:
+    def update(
+        self,
+        new_intel: list[CommanderIntelItem],
+        signals: list[dict[str, Any]],
+        picture: CommanderPicture | None = None,
+    ) -> list[str]:
         """Advance Operational Posture FSM based solely on mission time + earned C2 intel."""
         now = self.wm.mission_time
         transitions: list[str] = []
 
         for sig in signals:
             if sig.get("type") == "scan_done" and sig.get("resync"):
-                transitions.append(self.enter_resync())
+                transitions.append(self.enter_resync(picture))
                 return transitions
 
         has_new_contact = any(it.kind == "contact" for it in new_intel)
@@ -144,14 +230,15 @@ class CuratorFSM:
         if has_new_cue:
             self.last_alert_time = now
 
-        # Check endgame / completion globally once past STAGING
+        # Check endgame / completion globally once past STAGING (strictly from CommanderPicture believed loss!)
         if self.state != "STAGING":
             if self.wm.primary_tasks_complete() and self.state != "CONCLUDED":
                 tr = self._transition("CONCLUDED")
                 if tr:
                     transitions.append(tr)
                 return transitions
-            if self.wm.enemy_loss_ratio() >= 0.65 and self.state not in ("ENDGAME_CONTEST", "CONCLUDED"):
+            believed_loss = picture.believed_loss_ratio() if picture is not None else 0.0
+            if believed_loss >= 0.65 and self.state not in ("ENDGAME_CONTEST", "CONCLUDED"):
                 tr = self._transition("ENDGAME_CONTEST")
                 if tr:
                     transitions.append(tr)
@@ -188,12 +275,11 @@ class CuratorFSM:
                     transitions.append(tr)
 
         elif self.state == "ACTIVE_CONTACT":
-            any_site_battered = any(
-                sc.start_strength >= 3 and (sc.current_strength / sc.start_strength) < 0.40 and sc.current_strength > 0
-                for sc in self.wm.sites.values()
-            )
+            newly_battered = picture.newly_battered_sites(self._battered_sites_reported) if picture is not None else []
+            if newly_battered:
+                self._battered_sites_reported.update(newly_battered)
             contact_broken = (now - self.last_contact_time) > 180.0
-            if any_site_battered or contact_broken:
+            if newly_battered or contact_broken:
                 tr = self._transition("REORGANIZE")
                 if tr:
                     transitions.append(tr)
@@ -257,7 +343,9 @@ class CuratorFSM:
 
     def validate_action(self, hat: str, action: dict[str, Any], snapshot_id: int) -> tuple[bool, str]:
         """Enforce all §6 server invariants and return (ok, reason) — run even in Shadow Mode!"""
-        kind = str(action.get("kind", "noop"))
+        if not isinstance(action, dict):
+            return False, "invalid_action_not_object"
+        kind = str(action.get("kind") or "noop")
         if kind == "noop":
             return True, "noop"
 
@@ -270,16 +358,28 @@ class CuratorFSM:
             return False, f"low_server_fps:{self.wm.fps:.1f}"
 
         now = self.wm.mission_time
-        # Trim 5-minute maneuver window
-        self.maneuver_times = [t for t in self.maneuver_times if (now - t) <= 300.0]
+        # Trim 5-minute maneuver window (guard against negative age after restart)
+        self.maneuver_times = [t for t in self.maneuver_times if 0.0 <= (now - t) <= 300.0]
 
         if kind in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
-            gid = int(action.get("group_id", -1))
+            gid = _safe_int(action.get("group_id"), -1)
+            pos = _safe_pos2(action.get("pos"), self.wm.world_size)
+            if gid < 0:
+                return False, "missing_group_id"
+            if pos is None:
+                return False, "bad_pos"
+            action["group_id"] = gid
+            action["pos"] = pos
             g = self.wm.groups.get(gid)
             if g is None or g.combat_effective <= 0:
                 return False, f"group_dead_or_missing:{gid}"
+            if g.side not in ("EAST", "GUER", "INDEP"):
+                return False, f"invalid_target_side:{g.side}"
             if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
                 return False, f"group_protected:{g.role}"
+            # Two-Way C2: orders travel over the same live comms graph as reports
+            if not self.c2.can_receive_order(g):
+                return False, "order_no_comms"
             if (now - g.last_order_time) < 180.0:
                 return False, f"group_cooldown:{int(180 - (now - g.last_order_time))}s"
             if len(self.maneuver_times) >= 2:
@@ -291,34 +391,86 @@ class CuratorFSM:
                     return False, "no_dogpile_critical_casualties"
 
         elif kind == "relay_radio_intel":
-            fg = self.wm.groups.get(int(action.get("from_group", -1)))
-            tg = self.wm.groups.get(int(action.get("to_group", -1)))
+            fg_id = _safe_int(action.get("from_group"), -1)
+            tg_id = _safe_int(action.get("to_group"), -1)
+            if fg_id < 0 or tg_id < 0:
+                return False, "relay_missing_group_id"
+            action["from_group"] = fg_id
+            action["to_group"] = tg_id
+            # Require a real delivered intel item and snap pos server-side (prevents hallucinated reveals)
+            intel_id = str(action.get("intel_id") or "")
+            intel = self.c2.get_intel_by_id(intel_id)
+            if intel is None:
+                return False, "relay_invalid_intel_id"
+            if not intel.reported_pos or len(intel.reported_pos) < 2:
+                return False, "relay_intel_no_pos"
+            action["pos"] = [float(intel.reported_pos[0]), float(intel.reported_pos[1])]
+            action["intel_kind"] = intel.kind
+            fg = self.wm.groups.get(fg_id)
+            tg = self.wm.groups.get(tg_id)
             if fg is None or tg is None or fg.combat_effective <= 0 or tg.combat_effective <= 0:
                 return False, "relay_group_dead"
+            if fg.side not in ("EAST", "GUER", "INDEP") or tg.side not in ("EAST", "GUER", "INDEP"):
+                return False, "relay_invalid_side"
+            if tg.locked or tg.role in ("LOCKED", "CIVILIAN"):
+                return False, f"relay_target_protected:{tg.role}"
+            if not self.c2.can_receive_order(fg):
+                return False, "relay_sender_no_c2"
             ok, reason = self.c2.can_communicate(fg, tg)
             if not ok:
                 return False, f"relay_no_comms:{reason}"
 
         elif kind == "fire_signal_flare":
-            pos = action.get("pos", [0, 0])
+            pos = _safe_pos2(action.get("pos"), self.wm.world_size)
+            if pos is None:
+                return False, "bad_pos"
+            action["pos"] = pos
             near = any(
-                g.side in ("EAST", "GUER", "INDEP") and g.combat_effective > 0 and math.hypot(g.pos[0] - pos[0], g.pos[1] - pos[1]) <= 350.0
+                g.side in ("EAST", "GUER", "INDEP")
+                and g.combat_effective > 0
+                and self.c2.can_receive_order(g)
+                and math.hypot(g.pos[0] - pos[0], g.pos[1] - pos[1]) <= 350.0
                 for g in self.wm.groups.values()
             )
             if not near:
                 return False, "flare_no_nearby_enemy"
 
         elif kind == "modulate_mortar":
+            m_act = str(action.get("action") or "pause").lower()
+            action["action"] = m_act
+            if m_act != "pause":
+                pos = _safe_pos2(action.get("pos"), self.wm.world_size)
+                if pos is None:
+                    return False, "bad_pos"
+                action["pos"] = pos
             has_mortar = any(
-                g.veh_cat == "STATIC_MORTAR" and g.combat_effective > 0
+                g.veh_cat == "STATIC_MORTAR" and g.combat_effective > 0 and self.c2.can_receive_order(g)
                 for g in self.wm.groups.values()
             )
             if not has_mortar:
                 return False, "no_live_mortar"
 
+        elif kind == "civ_react_area":
+            pos = _safe_pos2(action.get("center_pos") or action.get("pos"), self.wm.world_size)
+            if pos is None:
+                return False, "bad_pos"
+            action["center_pos"] = pos
+
+        elif kind == "civ_divert_traffic":
+            pos = _safe_pos2(action.get("avoid_pos") or action.get("pos"), self.wm.world_size)
+            if pos is None:
+                return False, "bad_pos"
+            action["avoid_pos"] = pos
+
         elif kind == "spawn_ambient_world":
-            skind = str(action.get("spawn_kind", "civ_vehicle"))
-            from_pos = action.get("from_pos", [0, 0])
+            skind = str(action.get("spawn_kind") or "civ_vehicle")
+            from_pos = _safe_pos2(action.get("from_pos"), self.wm.world_size)
+            to_pos = _safe_pos2(action.get("to_pos"), self.wm.world_size)
+            if from_pos is None or to_pos is None:
+                return False, "bad_pos"
+            action["spawn_kind"] = skind
+            action["from_pos"] = from_pos
+            action["to_pos"] = to_pos
             if self.wm.total_ai >= 140:
                 return False, f"ai_cap_reached:{self.wm.total_ai}"
             if skind != "civ_vehicle":

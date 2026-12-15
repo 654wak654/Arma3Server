@@ -299,14 +299,14 @@ def download_and_extract_modfile(base_url: str, rel_path: str, is_raw: bool):
         copy2(target_path, ROOT_PATH / "keys")
 
 
-def build_and_stage_curator():
+def build_and_stage_curator() -> bool:
     if getenv("CURATOR_ENABLED", "true").lower() in ("0", "false", "no"):
         logger.info("CURATOR_ENABLED is disabled; skipping @mco_curator staging.")
-        return
+        return False
 
     curator_dir = ROOT_PATH / "curator"
     if not (curator_dir / "Dockerfile").is_file():
-        return
+        return False
 
     servermods = ROOT_PATH / "servermods"
     servermods.mkdir(parents=True, exist_ok=True)
@@ -317,30 +317,48 @@ def build_and_stage_curator():
         docker_ok = run(["docker", "compose", "version"], stdout=DEVNULL, stderr=DEVNULL).returncode == 0
     except OSError:
         docker_ok = False
-    if docker_ok and compose_file.is_file():
-        run(
-            ["docker", "compose", "--file", str(compose_file), "build", "curator"],
-            check=True,
-        )
-        run(
-            ["docker", "compose", "--file", str(compose_file), "run", "--rm", "--no-deps", "curator", "--stage-only"],
-            check=True,
-        )
-        logger.info("Staged servermods/@mco_curator via Docker builder.")
-        return
+    try:
+        if docker_ok and compose_file.is_file():
+            run(
+                ["docker", "compose", "--file", str(compose_file), "--profile", "curator", "build", "curator"],
+                check=True,
+            )
+            run(
+                ["docker", "compose", "--file", str(compose_file), "--profile", "curator", "run", "--rm", "--no-deps", "curator", "--stage-only"],
+                check=True,
+            )
+            logger.info("Staged servermods/@mco_curator via Docker builder.")
+            return (servermods / "@mco_curator" / "mco_curator_x64.so").is_file()
 
-    build_sh = curator_dir / "ext" / "build_linux.sh"
-    if build_sh.is_file():
-        run(["bash", str(build_sh)], check=True)
-        staged = curator_dir / "out" / "@mco_curator"
-        dest = servermods / "@mco_curator"
-        rmtree(dest, ignore_errors=True)
-        run(["cp", "-r", str(staged), str(dest)], check=True)
-        logger.info("Staged servermods/@mco_curator via local build_linux.sh.")
+        build_sh = curator_dir / "ext" / "build_linux.sh"
+        if build_sh.is_file():
+            run(["bash", str(build_sh)], check=True)
+            staged = curator_dir / "out" / "@mco_curator"
+            dest = servermods / "@mco_curator"
+            rmtree(dest, ignore_errors=True)
+            run(["cp", "-r", str(staged), str(dest)], check=True)
+            logger.info("Staged servermods/@mco_curator via local build_linux.sh.")
+            return (dest / "mco_curator_x64.so").is_file()
+    except Exception as err:
+        logger.warning(f"Curator build/stage failed (Arma 3 will still start without AI Curator): {err}")
+        rmtree(servermods / "@mco_curator", ignore_errors=True)
+    return False
+
+
+def update_compose_profiles(env_path: Path, enable_curator: bool):
+    lines = []
+    if env_path.is_file():
+        lines = [
+            ln for ln in env_path.read_text(encoding="utf-8").splitlines()
+            if not ln.strip().startswith("COMPOSE_PROFILES=")
+        ]
+    lines.append("COMPOSE_PROFILES=curator" if enable_curator else "COMPOSE_PROFILES=")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
     load_env(ROOT_PATH / ".env")
+    load_env(ROOT_PATH / ".env.arma3")
 
     # Add passwords to config
     config_file = ROOT_PATH / "configs" / "server.cfg"
@@ -371,9 +389,10 @@ if __name__ == "__main__":
         logger.info(f"Syncing {len(mod_entries)} mod files from {base_url}...")
 
         workers = min(8, (os.cpu_count() or 4) * 2)
+        curator_ready = False
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(build_and_stage_curator)]
-            futures.extend(
+            curator_future = executor.submit(build_and_stage_curator)
+            mod_futures = [
                 executor.submit(
                     download_and_extract_modfile,
                     base_url,
@@ -381,9 +400,11 @@ if __name__ == "__main__":
                     is_raw,
                 )
                 for rel_path, _, is_raw in mod_entries
-            )
-            for future in as_completed(futures):
+            ]
+            for future in as_completed(mod_futures):
                 future.result()
+            curator_ready = bool(curator_future.result())
+        update_compose_profiles(ROOT_PATH / ".env", curator_ready)
     finally:
         _close_all_conns()
         rmtree(DL_DIR, ignore_errors=True)
