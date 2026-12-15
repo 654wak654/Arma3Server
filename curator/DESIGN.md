@@ -51,7 +51,7 @@ flowchart LR
     end
 
     subgraph Edge["Cloudflare Zero Trust"]
-        CF["Cloudflare Access (zeus.mcore.xyz)"]
+        CF["Cloudflare Access (curator.mcore.xyz)"]
         TUN["cloudflared Tunnel Container (no open HTTP/443 ports)"]
         CF <-->|"Outbound QUIC/HTTP2"| TUN
     end
@@ -69,9 +69,9 @@ flowchart LR
   - **Windows (`mco_curator_x64.dll`):** Static MinGW + WinHTTP for rapid local experimentation on `ozan-pc` (alongside `mco-arma-bridge`).
   - **Linux (`mco_curator_x64.so`):** `dlopen("libcurl.so.4")` targeting Debian Bookworm ABI (`GLIBC <= 2.36`, `GLIBCXX <= 3.4.30`), matching `Arma3Server/Dockerfile` with zero extra system libraries.
   - **Unified server-only mod:** `@mco_curator` is the **only** server-only MCo mod — in addition to Curator telemetry/actions (`version`, `config`, `send`, `poll`, `status`), the same native extension and PBO provide `mco_fnc_fetchScript` (`fetch`, `meta`, `chunk`, `free` against `mts2.mcore.xyz` with comment stripping, UTF-8 8 KB chunking, and 2 MB cap; `fetch_done`/`fetch_error` callbacks stay cleanly disjoint from Curator's `cmd`/`connected` callbacks).
-- **DNS & Ephemeral-Safe Ingress (`zeus.mcore.xyz` via Cloudflare Tunnel):**
+- **DNS & Ephemeral-Safe Ingress (`curator.mcore.xyz` via Cloudflare Tunnel):**
   - `arma.mcore.xyz` remains a **raw, unproxied DNS record** strictly for Arma 3 UDP game traffic (`2302–2306`), serving nothing on HTTP/HTTPS.
-  - **`zeus.mcore.xyz`** routes over a `cloudflared` Tunnel (`CLOUDFLARE_TUNNEL_TOKEN` in `.env`) directly to `http://127.0.0.1:18770`, protected by **Cloudflare Access** (allowlisted Zeus emails; sidecar reads `Cf-Access-Authenticated-User-Email` for audit logs).
+  - **`curator.mcore.xyz`** routes over a `cloudflared` Tunnel (`CLOUDFLARE_TUNNEL_TOKEN` in `.env`) directly to `http://127.0.0.1:18770`, protected by **Cloudflare Access** (allowlisted Zeus emails; sidecar reads `Cf-Access-Authenticated-User-Email` for audit logs).
   - **Zero certs, zero ACME rate-limit risk, zero open HTTP/HTTPS ports:** Works identically across frequent Hetzner teardowns/rebuilds and makes direct-IP bypass of Cloudflare Access impossible.
 
 ### Resilience (Failure Isolation & Resync)
@@ -101,7 +101,7 @@ To avoid main-thread frame drops on a live dedicated server, SQF **never** runs 
 ### 3.1 Pre-Baked Island Atlas & Modpack Catalog (`0 ms` Live Terrain Cost)
 Because MCo plays on a fixed set of official terrains (`Altis`, `Malden`, `Tanoa`, `Stratis`, `Livonia`), immutable island geometry and static modpack config are extracted **once offline** via `curator/tools/extract_atlas.py` (using `mco-arma-bridge`) and committed as compact data files — **starting with Altis (`maps/altis.json.gz`)** and expanding as other maps enter rotation:
 - **`maps/<world>.json.gz` (~400–600 KB per island):**
-  - **High-res elevation grid (`50 m` on Altis, `25 m` on smaller islands):** Crisp dark topographic contours + exact coastline on `zeus.mcore.xyz`, instant Python elevation/high-ground analysis, and a terrain-raymarch fallback for offline `replay.py` if an unrecorded LOS pair is tested.
+  - **High-res elevation grid (`50 m` on Altis, `25 m` on smaller islands):** Crisp dark topographic contours + exact coastline on `curator.mcore.xyz`, instant Python elevation/high-ground analysis, and a terrain-raymarch fallback for offline `replay.py` if an unrecorded LOS pair is tested.
   - **Full simplified road graph:** Junctions + road polylines tagged by `getRoadInfo` type (`MAIN ROAD` / `ROAD` / `TRACK` / `TRAIL` + bridges) — completely eliminates live `nearRoads` calls and enables road-network chokepoint/route reasoning in Python.
   - **Named locations & land-cover summary:** All towns, villages, hills, airfields, ports (`nearestLocations`), coarse forest/water/urban-building density cells, and key static infrastructure (bridges, towers, power plants, airfields).
 - **`data/modpack.json`:** Static `mco_factionCoefNamespace` tiers and `CfgVehicles` classification lookup (`ARMORED_LR`, `COMMAND_LR`, `AIR_SENSOR`, `ARMED_TECH`, `UNARMED_CIV`, `STATIC_MORTAR`, `STATIC_AA`, `STATIC_MG`, `FORTIFICATION`, `tf_hasLRradio` packs), allowing SQF to send compact `typeOf` strings rather than repeated config queries.
@@ -202,7 +202,7 @@ stateDiagram-v2
 
 *(Op start for Eden/Zeus missions without `MCO_OP_Begin`: the curator idles in `STAGING` until either the **first confirmed enemy contact with players** (`→ ACTIVE_CONTACT`) or the **first player-caused enemy casualty / blast inside the enemy AO** (`→ LIVING_WORLD`, starting check-in clocks without breaking stealth). Any restart enters through `RESYNC`, which infers the current posture from the fresh scan + `MCO_CURATOR_Meta` — see §2 Resilience.)*
 
-*(Global interrupt from any state: **`ZEUS_YIELD`** pauses autonomous execution whenever a human Zeus edits objects/waypoints via `Curator*` EHs for a configurable grace window, or whenever paused from `zeus.mcore.xyz`.)*
+*(Global interrupt from any state: **`ZEUS_YIELD`** pauses autonomous execution whenever a human Zeus edits objects/waypoints via `Curator*` EHs for a configurable grace window, or whenever paused from `curator.mcore.xyz`.)*
 
 ### Dual-Hat Separation & Request Cycle
 
@@ -211,7 +211,7 @@ sequenceDiagram
     participant Arma as Arma 3 Server (SQF + .so/.dll)
     participant Py as Python Sidecar (World Model + C2)
     participant Gem as Gemini API (hydrogen/neon high)
-    participant UI as zeus.mcore.xyz Dashboard
+    participant UI as curator.mcore.xyz Dashboard
 
     Arma->>Py: Phased JSON slices (15s / 30s / 45s) + Event Ring-Buffer
     Py->>Py: Update World Model, Comms Graph, Physical Sensors, FSM
@@ -309,9 +309,9 @@ The `.jsonl` recording is a **re-playable input stream**, not just an after-acti
 - **Bookmark button** on the dashboard ("something interesting happened here") plus a **👍 / 👎 per proposal**, live or post-op, to build a labelled dataset.
 - **Per-op metrics:** agreement rate, `ZEUS_ONLY` misses, guardrail rejection counts by reason, decision latency p50/p95, calls and spend, and `noop` ratio.
 
-## 8. Zeus Web Dashboard (`zeus.mcore.xyz`)
+## 8. Zeus Web Dashboard (`curator.mcore.xyz`)
 
-A single lightweight Python-served web app (WebSocket push, works identically on `http://localhost:18770` during Windows `.dll` dev and `https://zeus.mcore.xyz` on Linux ops day):
+A single lightweight Python-served web app (WebSocket push, works identically on `http://localhost:18770` during Windows `.dll` dev and `https://curator.mcore.xyz` on Linux ops day):
 
 1. **Dark Topographic Vector Map (HTML Canvas — Works on Any Terrain):**
    - Rendered instantaneously from the pre-baked Island Atlas (`maps/<world>.json.gz`: 50 m elevation contours + exact coastline, tiered highway/paved/dirt road graph, town/village/hill labels, land-cover/landmark context; automatic tiled-scan fallback for uncached maps).
@@ -339,10 +339,10 @@ A single lightweight Python-served web app (WebSocket push, works identically on
    - Built `tools/extract_atlas.py` and pre-baked `maps/altis.json.gz` (320 KB) + `data/modpack.json` (116 KB).
    - Built dual-target C++17 extension (`mco_curator_x64.so` verified Debian Bookworm `GLIBC_2.34`/`GLIBCXX_3.4.29` + `build_windows.bat` for `.dll`) + `@mco_curator` PBO via `tools/pack_pbo.py`.
    - Built Python sidecar (`atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py`, `replay.py`, `server.py`) + Dark Tactical Web Dashboard on `localhost:18770`.
-3. **Milestone 2 — Action Executor + Linux Auto-Build + `zeus.mcore.xyz` (`DONE` — ready for Windows & Linux live testing):**
+3. **Milestone 2 — Action Executor + Linux Auto-Build + `curator.mcore.xyz` (`DONE` — ready for Windows & Linux live testing):**
    - Implemented all 10 closed SQF actions (`fn_executeAction.sqf`) + `snapshot_id` staleness gate + `LOCKED`/in-transit `SCRIPTED_QRF` protection + `mco_curator_origin` tagging + live-verified all 15 action & guardrail cases on Altis (`0` `.rpt` errors).
    - Wired SQF `action_audit` feedback badges in sidecar + dashboard and verified full Assistant Mode approval → C++ `poll` → SQF audit round-trip.
-   - Added multi-stage [curator/Dockerfile](file:///home/ozan/Documents/shared/mco/Arma3Server/curator/Dockerfile), parallel `@mco_curator` build/staging in [bootstrap.py](file:///home/ozan/Documents/shared/mco/Arma3Server/bootstrap.py), and `curator` + `cloudflared` tunnel services in [docker-compose.yml](file:///home/ozan/Documents/shared/mco/Arma3Server/docker-compose.yml) for `zeus.mcore.xyz`.
+   - Added multi-stage [curator/Dockerfile](file:///home/ozan/Documents/shared/mco/Arma3Server/curator/Dockerfile), parallel `@mco_curator` build/staging in [bootstrap.py](file:///home/ozan/Documents/shared/mco/Arma3Server/bootstrap.py), and `curator` + `cloudflared` tunnel services in [docker-compose.yml](file:///home/ozan/Documents/shared/mco/Arma3Server/docker-compose.yml) for `curator.mcore.xyz`.
 4. **Milestone 3 — Tuning & Autonomous Curator (Stage 3):**
    - Re-simulate recorded ops through `replay.py` to calibrate C2/acoustic/ambient thresholds and the Hat B rarity budget (and A/B `gemini-4-neon` `high` on identical inputs if desired), then graduate to hands-free autonomous ops night runs once agreement/rating metrics look right.
 
@@ -353,4 +353,4 @@ A single lightweight Python-served web app (WebSocket push, works identically on
 Tracked ideas for later iterations (explicitly deferred until core live tests and tuning stabilize):
 - **Automatic Close-Range (`<150 m`) Face-to-Face Shout Handoff:** Because MCo sets `lambs_main_radioDisabled = true`, LAMBS exits `lambs_main_fnc_doShareInformation` before its 200 m `combatShareRange` (and `lambs_main_maxRevealValue = 1` sits below Arma's `1.5` `COMBAT` threshold), leaving nearby buttoned-up vehicles (e.g., an MT-LB LV 10 m from a fighting infantry squad) in `"AWARE"` until an LLM `relay_radio_intel` fires. Add an optional deterministic `<150 m` local shout relay in `ASSISTANT`/`AUTO` mode so adjacent friendly units/vehicles switch to `COMBAT` immediately without spending a Gemini turn.
 - **Additional Island Atlases:** Run `tools/extract_atlas.py` to pre-bake `maps/malden.json.gz`, `maps/tanoa.json.gz`, and other rotation terrains as ops expand beyond Altis.
-- **Historical Charts & Multi-Op Telemetry:** Add lightweight timeline sparklines/charts (pacing, FPS, token cost, casualty curve) to `zeus.mcore.xyz` once the core map & proposal workflow is battle-tested.
+- **Historical Charts & Multi-Op Telemetry:** Add lightweight timeline sparklines/charts (pacing, FPS, token cost, casualty curve) to `curator.mcore.xyz` once the core map & proposal workflow is battle-tested.

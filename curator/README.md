@@ -1,7 +1,7 @@
 # MCo AI Curator (`@mco_curator`)
 
 The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloads), combining two server-side capabilities in a single `.so`/`.dll` + `.pbo`:
-1. **AI Curator** — Server-side, Fog-of-War operational commander and living-world steward for Arma 3 MCo ops (Shadow / Assistant / Auto modes + Dark Tactical Web Dashboard on `zeus.mcore.xyz`). See [DESIGN.md](DESIGN.md) for the full architecture, state machine, C2 model, and roadmap.
+1. **AI Curator** — Server-side, Fog-of-War operational commander and living-world steward for Arma 3 MCo ops (Shadow / Assistant / Auto modes + Dark Tactical Web Dashboard on `curator.mcore.xyz`). See [DESIGN.md](DESIGN.md) for the full architecture, state machine, C2 model, and roadmap.
 2. **Remote SQF Script Fetcher (`mco_fnc_fetchScript`)** — Off-thread HTTPS/HTTP script loader from `mts2.mcore.xyz` (up to 2 MB, comment stripping, UTF-8 8 KB chunking, FIFO execution) bypassing Arma's 32 KB Debug Console limit.
 
 ## Layout
@@ -40,12 +40,12 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    python3 replay.py ../recordings/<op>.jsonl --model gemini-4-neon --thinking high --seed 42 --out ../recordings/ab_neon.jsonl
    ```
 
-## Linux Dedicated Server Build & `zeus.mcore.xyz` Deployment (`Arma3Server`)
+## Linux Dedicated Server Build & `curator.mcore.xyz` Deployment (`Arma3Server`)
 1. **Automatic on fresh Hetzner spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:bookworm-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
 2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3`, `curator` (`127.0.0.1:18770`, recordings in `curator/recordings/`), and `cloudflared` together under `arma.service`.
-3. **Cloudflare Zero Trust setup (`zeus.mcore.xyz`):**
+3. **Cloudflare Zero Trust setup (`curator.mcore.xyz`):**
    - Keep `arma.mcore.xyz` as raw unproxied DNS for Arma 3 UDP traffic.
-   - Create a Cloudflare Tunnel pointing `zeus.mcore.xyz` → `http://127.0.0.1:18770`, protect `zeus.mcore.xyz/*` with a **Cloudflare Access** policy (allowlisted Zeus emails), and set `CLOUDFLARE_TUNNEL_TOKEN` + `GEMINI_API_KEY` + `CURATOR_MODE=SHADOW` (or `ASSISTANT`) in `Arma3Server/.env`.
+   - Create a Cloudflare Tunnel pointing `curator.mcore.xyz` → `http://127.0.0.1:18770`, protect `curator.mcore.xyz/*` with a **Cloudflare Access** policy (allowlisted Zeus emails), and set `CLOUDFLARE_TUNNEL_TOKEN` + `GEMINI_API_KEY` + `CURATOR_MODE=SHADOW` (or `ASSISTANT`) in `Arma3Server/.env`.
 4. **Manual Linux build (dev host):**
    ```bash
    Arma3Server/curator/ext/build_linux.sh
