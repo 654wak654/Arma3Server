@@ -143,6 +143,20 @@ class CuratorApp:
             for it in new_intel:
                 self.recorder.write("c2_intel", it.t, asdict(it))
 
+            # Combat-intensity-scaled stand-down recovery (3.5m..30m quiet -> AWARE + resume patrol/garrison)
+            if any(sig.get("type") == "oob_sweep_done" for sig in signals):
+                for sd in self.wm.collect_due_stand_downs():
+                    self.recorder.write("stand_down", self.wm.mission_time, {**sd, "executed": self.fsm.mode in ("ASSISTANT", "AUTO")})
+                    if self.fsm.mode in ("ASSISTANT", "AUTO"):
+                        aid = f"sd_{sd['group_id']}_{int(self.wm.mission_time)}"
+                        self.command_queue.append({
+                            "op": "exec",
+                            "action_id": aid,
+                            "snapshot_id": self.wm.snapshot_id,
+                            "t": self.wm.mission_time,
+                            **sd,
+                        })
+
             if self.fsm.mode != "PAUSED" and not self._llm_busy:
                 wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
                 wake_b = (not wake_a) and self.fsm.should_wake_hat_b(signals, has_urgent_note=False)
@@ -451,25 +465,30 @@ def make_handler(app: CuratorApp):
 
             if path == "/api/stream":
                 self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache, no-transform")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Transfer-Encoding", "chunked")
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
+
+                def send_chunk(text: str) -> None:
+                    raw = text.encode("utf-8")
+                    self.wfile.write(f"{len(raw):x}\r\n".encode("ascii") + raw + b"\r\n")
+                    self.wfile.flush()
+
                 q: queue.Queue[str] = queue.Queue(maxsize=32)
                 with app.lock:
                     app.sse_clients.append(q)
                 try:
                     init_msg = f"event: state\ndata: {json.dumps(app.ui_state(), separators=(',', ':'))}\n\n"
-                    self.wfile.write(init_msg.encode("utf-8"))
-                    self.wfile.flush()
+                    send_chunk(init_msg)
                     while True:
                         try:
                             chunk = q.get(timeout=15.0)
-                            self.wfile.write(chunk.encode("utf-8"))
-                            self.wfile.flush()
+                            send_chunk(chunk)
                         except queue.Empty:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
+                            send_chunk(": keepalive\n\n")
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:

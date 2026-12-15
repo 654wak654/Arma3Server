@@ -118,6 +118,8 @@ class C2Engine:
             return False, "dead"
         # Multi-faction isolation: Looters never share a net; distinct factions don't share radio net
         if src.faction != dst.faction:
+            if src.side != dst.side:
+                return False, "diff_side"
             if "IND_L_F" in src.faction.upper() or "IND_L_F" in dst.faction.upper():
                 return False, "isolated_looters"
             # Allied irregulars on same side can only shout/word-of-mouth within 200m
@@ -147,12 +149,12 @@ class C2Engine:
         if g.radio_tier == "LR":
             return True
         if g.radio_tier == "SR":
-            # SR can reach any same-faction LR group within SR range (or command directly if small AO)
-            same_fac_lr = [o for o in self.wm.groups.values() if o.faction == g.faction and o.radio_tier == "LR" and o.combat_effective > 0]
-            if not same_fac_lr:
-                # Irregular faction with only SR radios still coordinates locally across its SR net
-                return any(self.can_communicate(g, o)[0] for o in self.wm.groups.values() if o.gid != g.gid)
-            return any(self.can_communicate(g, o)[0] for o in same_fac_lr)
+            # SR can reach command via any same-faction LR group (up to 2 hops) OR coordinate across its local SR net
+            return any(
+                o.faction == g.faction and self.can_communicate(g, o)[0]
+                for o in self.wm.groups.values()
+                if o.gid != g.gid
+            )
         # NONE: only if within 200m shout of a group that has a radio
         return any(
             o.radio_tier in ("SR", "LR") and self.can_communicate(g, o)[0]
@@ -167,7 +169,7 @@ class C2Engine:
             ga = enemies[i]
             for j in range(i + 1, len(enemies)):
                 gb = enemies[j]
-                if ga.faction != gb.faction:
+                if ga.side != gb.side:
                     continue
                 ok, mode = self.can_communicate(ga, gb)
                 if ok:
@@ -177,7 +179,7 @@ class C2Engine:
                         "mode": mode,
                         "alive": True,
                     })
-                elif ga.start_count > 0 and gb.start_count > 0 and (ga.combat_effective == 0 or gb.combat_effective == 0):
+                elif ga.faction == gb.faction and ga.start_count > 0 and gb.start_count > 0 and (ga.combat_effective == 0 or gb.combat_effective == 0):
                     d = math.hypot(ga.start_pos[0] - gb.start_pos[0], ga.start_pos[1] - gb.start_pos[1])
                     if d <= 2500.0:
                         links.append({"a": ga.gid, "b": gb.gid, "mode": "severed", "alive": False})
@@ -266,6 +268,7 @@ class C2Engine:
 
         if len(self.commander_inbox) > 80:
             self.commander_inbox = self.commander_inbox[-80:]
+        self._decay_site_jumpiness(now)
         return delivered_now
 
     def _scan_engine_perceptions(self, now: float) -> None:
@@ -273,7 +276,17 @@ class C2Engine:
         for g in self.wm.groups.values():
             if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
                 continue
-            confirmed = [p for p in g.perceptions if p["knows"] >= 2.0 and (now - p["last_seen"]) <= 35.0]
+            confirmed = []
+            for p in g.perceptions:
+                if p["knows"] < 2.0:
+                    continue
+                age = p.get("seen_age")
+                if age is None:
+                    age = (now - p["last_seen"]) if p["last_seen"] >= 0 else -1.0
+                recent_visual = (0.0 <= age <= 60.0)
+                active_combat = bool(p.get("known_by_grp")) and g.behaviour == "COMBAT" and p["knows"] >= 3.0
+                if recent_visual or active_combat:
+                    confirmed.append(p)
             if not confirmed:
                 continue
             last_t = self._last_contact_relay_by_gid.get(g.gid, -999.0)
@@ -461,6 +474,25 @@ class C2Engine:
             if level in ("JUMPY", "COMBAT_ALERT"):
                 iv = TIER_CHECKIN_JUMPY.get(sc.tier, 180.0)
                 sc.next_checkin = min(sc.next_checkin, self.wm.mission_time + iv)
+        sc.last_alert_time = self.wm.mission_time
+
+    def _decay_site_jumpiness(self, now: float) -> None:
+        """Gradually relax site jumpiness after prolonged quiet (scaled by site casualties)."""
+        decay_steps = {
+            "COMBAT_ALERT": ("JUMPY", 600.0),
+            "JUMPY": ("WARY", 900.0),
+            "WARY": ("COMPLACENT", 1200.0),
+        }
+        for sc in self.wm.sites.values():
+            if sc.jumpiness not in decay_steps or sc.current_strength <= 0:
+                continue
+            next_lvl, base_wait = decay_steps[sc.jumpiness]
+            # Sites that took heavy losses stay tense up to 2x longer
+            loss_frac = max(0.0, (sc.start_strength - sc.current_strength) / max(1, sc.start_strength))
+            wait_s = base_wait * (1.0 + loss_frac)
+            if (now - sc.last_alert_time) >= wait_s:
+                sc.jumpiness = next_lvl
+                sc.last_alert_time = now
 
     def _raise_nearby_jumpiness(self, pos: list[float], faction: str, radius: float, level: str) -> None:
         for sid, sc in self.wm.sites.items():

@@ -43,19 +43,32 @@ private _arr = [];
         _grp setVariable ["mco_curator_qrf_transit", false];
     };
 
-    // Explicit LR radio hardware check (backpack / LAMBS flag / vehicle radio)
+    // Physical radio hardware check on conscious, uncuffed units (LR backpack / SR inventory / vehicle radio)
+    private _eff = _alive select {
+        !(_x getVariable ["ACE_isUnconscious", false])
+        && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+    };
     private _hasLrPack = false;
-    private _rtoAlive = false;
+    private _hasSrRadio = false;
     {
         if (
-            (_x getVariable ["lambs_danger_dangerRadio", false])
-            || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
-            || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
-        ) exitWith {
+            !_hasLrPack
+            && {
+                (_x getVariable ["lambs_danger_dangerRadio", false])
+                || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
+                || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
+            }
+        ) then {
             _hasLrPack = true;
-            _rtoAlive = true;
         };
-    } forEach _alive;
+        if (
+            !_hasSrRadio
+            && { (((assignedItems _x) + (items _x)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0 }
+        ) then {
+            _hasSrRadio = true;
+        };
+        if (_hasLrPack && _hasSrRadio) exitWith {};
+    } forEach _eff;
 
     private _hasVehRadio = _inVeh && { !isNil "TFAR_fnc_hasVehicleRadio" } && { _v call TFAR_fnc_hasVehicleRadio };
 
@@ -67,13 +80,16 @@ private _arr = [];
             if (_ka >= 0.5) then {
                 private _tk = _ldr targetKnowledge _x;
                 private _tp = _tk select 6;
+                private _tSeen = _tk select 2;
+                private _seenAge = if (_tSeen >= 0) then { round ((time - _tSeen) * 10) / 10 } else { -1 };
                 _percep pushBack [
                     name _x,
                     round (_ka * 100) / 100,
                     _tk select 0,
-                    round ((_tk select 2) * 10) / 10,
+                    round (_tSeen * 10) / 10,
                     round ((_tk select 5) * 10) / 10,
-                    [round (_tp select 0), round (_tp select 1), round (_tp select 2)]
+                    [round (_tp select 0), round (_tp select 1), round (_tp select 2)],
+                    _seenAge
                 ];
             };
         } forEach _west;
@@ -100,6 +116,7 @@ private _arr = [];
         ["va", _vehAlt],
         ["vs", _vehSpd],
         ["lrp", _hasLrPack],
+        ["srr", _hasSrRadio],
         ["vr", _hasVehRadio],
         ["ldr", _ldrCls],
         ["rnk", _ldrRank],

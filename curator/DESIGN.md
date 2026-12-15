@@ -345,3 +345,12 @@ A single lightweight Python-served web app (WebSocket push, works identically on
    - Added multi-stage [curator/Dockerfile](file:///home/ozan/Documents/shared/mco/Arma3Server/curator/Dockerfile), parallel `@mco_curator` build/staging in [bootstrap.py](file:///home/ozan/Documents/shared/mco/Arma3Server/bootstrap.py), and `curator` + `cloudflared` tunnel services in [docker-compose.yml](file:///home/ozan/Documents/shared/mco/Arma3Server/docker-compose.yml) for `zeus.mcore.xyz`.
 4. **Milestone 3 — Tuning & Autonomous Curator (Stage 3):**
    - Re-simulate recorded ops through `replay.py` to calibrate C2/acoustic/ambient thresholds and the Hat B rarity budget (and A/B `gemini-4-neon` `high` on identical inputs if desired), then graduate to hands-free autonomous ops night runs once agreement/rating metrics look right.
+
+---
+
+## 10. Future Ideas & Backlog
+
+Tracked ideas for later iterations (explicitly deferred until core live tests and tuning stabilize):
+- **Automatic Close-Range (`<150 m`) Face-to-Face Shout Handoff:** Because MCo sets `lambs_main_radioDisabled = true`, LAMBS exits `lambs_main_fnc_doShareInformation` before its 200 m `combatShareRange` (and `lambs_main_maxRevealValue = 1` sits below Arma's `1.5` `COMBAT` threshold), leaving nearby buttoned-up vehicles (e.g., an MT-LB LV 10 m from a fighting infantry squad) in `"AWARE"` until an LLM `relay_radio_intel` fires. Add an optional deterministic `<150 m` local shout relay in `ASSISTANT`/`AUTO` mode so adjacent friendly units/vehicles switch to `COMBAT` immediately without spending a Gemini turn.
+- **Additional Island Atlases:** Run `tools/extract_atlas.py` to pre-bake `maps/malden.json.gz`, `maps/tanoa.json.gz`, and other rotation terrains as ops expand beyond Altis.
+- **Historical Charts & Multi-Op Telemetry:** Add lightweight timeline sparklines/charts (pacing, FPS, token cost, casualty curve) to `zeus.mcore.xyz` once the core map & proposal workflow is battle-tested.

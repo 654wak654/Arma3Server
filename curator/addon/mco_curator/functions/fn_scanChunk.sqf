@@ -81,11 +81,19 @@ switch (_step) do {
                 (_x getVariable ["mco_curator_locked", false])
                 || { _x getVariable ["lambs_danger_disableGroupAI", false] }
                 || { !(_ldr checkAIFeature "PATH") };
+            private _eff = _alive select {
+                !(_x getVariable ["ACE_isUnconscious", false])
+                && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+            };
             private _hasLrPack = ({
                 (_x getVariable ["lambs_danger_dangerRadio", false])
                 || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
                 || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
-            } count _alive) > 0;
+            } count _eff) > 0;
+            private _hasSrRadio = ({
+                (((assignedItems _x) + (items _x)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0
+            } count _eff) > 0;
+            private _hasVehRadio = _inVeh && { !isNil "TFAR_fnc_hasVehicleRadio" } && { _v call TFAR_fnc_hasVehicleRadio };
             private _hasNvg = ({ (hmd _x) != "" } count _alive) > 0;
             private _fac = faction _ldr;
             private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
@@ -101,6 +109,8 @@ switch (_step) do {
                 ["lk", _locked],
                 ["vc", if (_inVeh) then { typeOf _v } else { "" }],
                 ["lrp", _hasLrPack],
+                ["srr", _hasSrRadio],
+                ["vr", _hasVehRadio],
                 ["nvg", _hasNvg],
                 ["ldr", typeOf _ldr],
                 ["lt", _x getVariable ["lambs_main_currentTactic", ""]],

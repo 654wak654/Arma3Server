@@ -26,6 +26,68 @@ if (_gid < 0) then {
     ]];
     _meta set ["roster", _roster];
     MCO_CURATOR_Meta = _meta;
+
+    // Physical inventory radio roll for LOW-tier guerrillas (strip by default; scarce SL radio, higher when isolated)
+    if (
+        (side _grp) in [east, independent]
+        && { !isNull _ldr }
+        && { !(_grp getVariable ["mco_curator_radioRolled", false]) }
+    ) then {
+        _grp setVariable ["mco_curator_radioRolled", true];
+        private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
+        private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
+        if (_fCoef < 0.95) then {
+            private _hasExplicitHardware = ({
+                (_x getVariable ["lambs_danger_dangerRadio", false])
+                || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
+                || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
+                || { (vehicle _x isNotEqualTo _x) && { !isNil "TFAR_fnc_hasVehicleRadio" } && { (vehicle _x) call TFAR_fnc_hasVehicleRadio } }
+            } count _alive) > 0;
+
+            if (!_hasExplicitHardware) then {
+                {
+                    private _u = _x;
+                    {
+                        if (_x isKindOf ["ItemRadio", configFile >> "CfgWeapons"]) then {
+                            _u unlinkItem _x;
+                        };
+                    } forEach (assignedItems _u);
+                    {
+                        if (_x isKindOf ["ItemRadio", configFile >> "CfgWeapons"]) then {
+                            _u removeItem _x;
+                        };
+                    } forEach (items _u);
+                } forEach _alive;
+
+                private _facL = toLowerANSI _fac;
+                if (!("ind_l_f" in _facL) && { !("looter" in _facL) }) then {
+                    private _nearestDist = 99999;
+                    {
+                        if (_x isNotEqualTo _grp && { side _x == side _grp }) then {
+                            private _ol = leader _x;
+                            if (!isNull _ol && { alive _ol } && { faction _ol == _fac }) then {
+                                private _d = _ldr distance2D _ol;
+                                if (_d < _nearestDist) then { _nearestDist = _d; };
+                            };
+                        };
+                    } forEach allGroups;
+
+                    private _chance = if (_nearestDist > 900) then { 0.55 } else { if (_nearestDist > 400) then { 0.30 } else { 0.15 } };
+                    private _ldrL = toLowerANSI (typeOf _ldr);
+                    private _isLeaderRole =
+                        ("_sl" in _ldrL) || { "_tl" in _ldrL } || { "officer" in _ldrL } || { "leader" in _ldrL } || { "warlord" in _ldrL }
+                        || { (rank _ldr) in ["SERGEANT", "LIEUTENANT", "CAPTAIN", "MAJOR", "COLONEL"] };
+                    if (_isLeaderRole) then { _chance = (_chance + 0.10) min 0.75; };
+
+                    if (random 1 < _chance) then {
+                        private _radioCls = if (side _grp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
+                        if !(isClass (configFile >> "CfgWeapons" >> _radioCls)) then { _radioCls = "ItemRadio"; };
+                        _ldr linkItem _radioCls;
+                    };
+                };
+            };
+        };
+    };
 };
 
 // Attach throttled acoustic FiredMan EH once per living unit (max 1 event per group per 5s)

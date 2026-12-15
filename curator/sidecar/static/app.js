@@ -626,17 +626,41 @@
       console.warn("Atlas load error:", e);
     }
 
+    let lastSseAt = 0;
+
+    async function pollState() {
+      if (replayMode) return;
+      try {
+        const r = await fetch("/api/state", { cache: "no-store" });
+        if (r.ok) {
+          state = await r.json();
+          renderUI();
+        }
+      } catch (_) {}
+    }
+
+    await pollState();
+
     const es = new EventSource("/api/stream");
     es.addEventListener("state", (ev) => {
+      lastSseAt = Date.now();
       if (replayMode) return;
       state = JSON.parse(ev.data);
       renderUI();
     });
     es.addEventListener("health", (ev) => {
+      lastSseAt = Date.now();
       if (replayMode || !state) return;
       state.health = JSON.parse(ev.data);
       renderUI();
     });
+
+    // Safety-net fallback poll (3s) whenever SSE is stalled or buffered by proxy
+    setInterval(() => {
+      if (Date.now() - lastSseAt > 5000) {
+        pollState();
+      }
+    }, 3000);
   }
 
   boot();

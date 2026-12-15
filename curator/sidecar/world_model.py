@@ -61,6 +61,7 @@ class GroupState:
     veh_alt: float = 0.0
     veh_spd: float = 0.0
     has_lr_pack: bool = False
+    has_sr_radio: bool | None = None
     has_veh_radio: bool = False
     leader_cls: str = ""
     leader_rank: str = "PRIVATE"
@@ -73,6 +74,15 @@ class GroupState:
     perceptions: list[dict[str, Any]] = field(default_factory=list)
     last_order_time: float = -999.0
     origin: str = "mission"
+    initial_duty: str = ""  # "PATROL" | "GARRISON" | "GUARD"
+    in_combat_episode: bool = False
+    combat_started_at: float = -1.0
+    last_combat_activity: float = -1.0
+    combat_duration_s: float = 0.0
+    closest_contact_m: float = 9999.0
+    episode_start_count: int = 0
+    episode_casualties: int = 0
+    last_stand_down: float = -999.0
 
     @property
     def combat_effective(self) -> int:
@@ -94,6 +104,7 @@ class SiteCluster:
     next_checkin: float = 0.0
     missed_checkin_reported: bool = False
     last_checkin_ok: float = 0.0
+    last_alert_time: float = -999.0
 
 
 class WorldModel:
@@ -187,12 +198,22 @@ class WorldModel:
         if g.veh_cat == "ARMED_TECH" or g.has_veh_radio:
             return "SR" if g.tier == "LOW" else "LR"
 
-        # Role + tier fallback when no explicit radio pack/armored vehicle
+        # Physical inventory radio check (live srr from SQF) with fallback for legacy recordings
         fac_u = g.faction.upper()
         if "IND_L_F" in fac_u or "LOOTER" in fac_u:
             return "NONE"
         ldr_l = g.leader_cls.lower()
         is_leader_role = any(k in ldr_l for k in ("_sl", "_tl", "officer", "commander", "leader", "warlord")) or g.leader_rank in ("SERGEANT", "LIEUTENANT", "CAPTAIN", "MAJOR", "COLONEL")
+        if g.has_sr_radio is not None:
+            if not g.has_sr_radio:
+                return "NONE"
+            if g.tier == "LOW":
+                return "SR"
+            if g.tier == "NORM":
+                return "LR" if (is_leader_role and g.combat_effective >= 2) else "SR"
+            return "LR" if g.combat_effective >= 2 else "SR"
+
+        # Fallback only when replaying legacy recordings without `srr`
         if g.tier == "LOW":
             if g.combat_effective >= 3 and is_leader_role:
                 return "SR"
@@ -450,6 +471,10 @@ class WorldModel:
                 elif ek == "unit_killed":
                     if ed.get("k_player") and ed.get("side") in ("EAST", "GUER", "INDEP"):
                         self.first_stealth_hostile_event = True
+                    kgid = int(ed.get("gid", -1))
+                    kg = self.groups.get(kgid)
+                    if kg is not None and kg.side in ("EAST", "GUER", "INDEP"):
+                        self._mark_combat_activity(kg, et, casualty=True)
                     signals.append({"type": "unit_killed", "data": ed, "t": et})
                 elif ek == "civ_killed":
                     signals.append({"type": "civ_killed", "data": ed, "t": et})
@@ -458,6 +483,10 @@ class WorldModel:
                         self.first_stealth_hostile_event = True
                     signals.append({"type": "blast", "data": ed, "t": et})
                 elif ek == "shot":
+                    sgid = int(ed.get("gid", -1))
+                    sg = self.groups.get(sgid)
+                    if sg is not None and sg.side in ("EAST", "GUER", "INDEP"):
+                        self._mark_combat_activity(sg, et, casualty=False)
                     signals.append({"type": "shot", "data": ed, "t": et})
                 elif ek == "ace_uncon":
                     signals.append({"type": "ace_uncon", "data": ed, "t": et})
@@ -541,6 +570,8 @@ class WorldModel:
         existing.veh_alt = float(gd.get("va", existing.veh_alt))
         existing.veh_spd = float(gd.get("vs", existing.veh_spd))
         existing.has_lr_pack = bool(gd.get("lrp", existing.has_lr_pack))
+        if "srr" in gd:
+            existing.has_sr_radio = bool(gd["srr"])
         existing.has_veh_radio = bool(gd.get("vr", existing.has_veh_radio))
         if gd.get("ldr"):
             existing.leader_cls = str(gd["ldr"])
@@ -554,18 +585,133 @@ class WorldModel:
         if "k" in gd:
             perceps = []
             for row in gd["k"]:
-                perceps.append({
+                p_entry = {
                     "target": str(row[0]),
                     "knows": float(row[1]),
                     "known_by_grp": bool(row[2]),
                     "last_seen": float(row[3]),
                     "pos_error": float(row[4]),
                     "pos_asl": [float(v) for v in row[5]],
-                })
+                }
+                if len(row) >= 7:
+                    p_entry["seen_age"] = float(row[6])
+                perceps.append(p_entry)
             existing.perceptions = perceps
 
         existing.radio_tier = self._classify_radio(existing)
         existing.role = self._classify_role(existing)
+        if not existing.initial_duty and existing.side in ("EAST", "GUER", "INDEP"):
+            lt_l = existing.lambs_tactic.lower()
+            ut_l = existing.lambs_task.lower()
+            if existing.role == "SCREEN_PATROL" or "patrol" in lt_l:
+                existing.initial_duty = "PATROL"
+            elif existing.veh_cls == "" and ("garrison" in lt_l or "garrison" in ut_l or existing.waypoints <= 1):
+                existing.initial_duty = "GARRISON"
+            else:
+                existing.initial_duty = "GUARD"
+
+        if existing.side in ("EAST", "GUER", "INDEP") and existing.combat_effective > 0:
+            now = self.mission_time
+            active_percep = [
+                p for p in existing.perceptions
+                if p["knows"] >= 1.5 and (p.get("seen_age", max(0.0, now - p["last_seen"])) <= 45.0)
+            ]
+            if active_percep or existing.lambs_contact_until > now:
+                min_d = 9999.0
+                for p in active_percep:
+                    tp = p.get("pos_asl")
+                    if tp and len(tp) >= 2:
+                        min_d = min(min_d, math.hypot(existing.pos[0] - tp[0], existing.pos[1] - tp[1]))
+                self._mark_combat_activity(existing, now, casualty=False, contact_dist=min_d)
+            elif existing.behaviour == "COMBAT" and not existing.in_combat_episode:
+                self._mark_combat_activity(existing, now, casualty=False)
+
+    def _mark_combat_activity(
+        self,
+        g: GroupState,
+        t: float,
+        casualty: bool = False,
+        contact_dist: float | None = None,
+    ) -> None:
+        if not g.in_combat_episode:
+            g.in_combat_episode = True
+            g.combat_started_at = t
+            g.last_combat_activity = t
+            g.combat_duration_s = 0.0
+            g.closest_contact_m = 9999.0
+            g.episode_start_count = max(1, g.combat_effective + (1 if casualty else 0))
+            g.episode_casualties = 0
+        else:
+            dt = max(0.0, min(60.0, t - g.last_combat_activity))
+            g.combat_duration_s += dt
+            g.last_combat_activity = max(g.last_combat_activity, t)
+
+        if casualty:
+            g.episode_casualties += 1
+
+        if contact_dist is not None and contact_dist < g.closest_contact_m:
+            g.closest_contact_m = contact_dist
+        elif contact_dist is None:
+            for p in self.players.values():
+                if p.alive:
+                    d = math.hypot(g.pos[0] - p.pos[0], g.pos[1] - p.pos[1])
+                    if d < g.closest_contact_m:
+                        g.closest_contact_m = d
+
+    def compute_stand_down_delay(self, g: GroupState) -> tuple[float, float]:
+        """Map combat intensity [0..1] to stand-down cooldown [210s (3.5m) .. 1800s (30m)]."""
+        base_cnt = max(1, g.episode_start_count or g.start_count)
+        ep_loss = max(0.0, g.episode_casualties / base_cnt)
+        total_loss = max(0.0, (g.start_count - g.combat_effective) / max(1, g.start_count))
+        eff_loss = max(ep_loss, total_loss * 0.8)
+
+        cas_score = min(1.0, (eff_loss / 0.55) ** 0.9) if eff_loss > 0 else 0.0
+        prox_score = 0.25 if g.closest_contact_m <= 120.0 else (0.12 if g.closest_contact_m <= 300.0 else 0.02)
+        dur_score = min(0.20, (g.combat_duration_s / 300.0) * 0.20)
+        intensity = min(1.0, max(cas_score, prox_score + dur_score) + (0.15 if eff_loss > 0 else 0.0))
+
+        delay_s = 210.0 + (1800.0 - 210.0) * (intensity ** 1.15)
+        return round(delay_s, 1), round(intensity, 2)
+
+    def collect_due_stand_downs(self) -> list[dict[str, Any]]:
+        """Return combat groups ready to relax to AWARE and resume patrol/garrison."""
+        now = self.mission_time
+        due: list[dict[str, Any]] = []
+        for g in self.groups.values():
+            if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
+                continue
+            if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
+                continue
+            if not g.in_combat_episode:
+                continue
+            if (now - g.last_stand_down) < 120.0:
+                continue
+            # Never stand down while still perceiving or in LAMBS contact
+            if g.lambs_contact_until > (now - 30.0):
+                continue
+            if any(
+                p["knows"] >= 1.5 and (p.get("seen_age", max(0.0, now - p["last_seen"])) <= 60.0)
+                for p in g.perceptions
+            ):
+                continue
+            delay_s, intensity = self.compute_stand_down_delay(g)
+            quiet_s = now - g.last_combat_activity
+            if quiet_s < delay_s:
+                continue
+
+            g.in_combat_episode = False
+            g.last_stand_down = now
+            if g.behaviour == "COMBAT" or g.lambs_tactic in ("Contact!", "taskHunt", "taskAssault", "taskCreep"):
+                due.append({
+                    "kind": "stand_down_group",
+                    "group_id": g.gid,
+                    "duty": g.initial_duty or "GARRISON",
+                    "home_pos": [round(g.start_pos[0]), round(g.start_pos[1])],
+                    "intensity": intensity,
+                    "quiet_s": round(quiet_s),
+                    "delay_s": round(delay_s),
+                })
+        return due
 
     def _update_isolation_clock(self, now: float) -> None:
         dt = max(0.0, min(30.0, now - self._last_iso_check)) if self._last_iso_check > 0 else 0.0

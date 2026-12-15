@@ -102,10 +102,10 @@ switch (_kind) do {
         private _delay = ((_cmd getOrDefault ["delay_s", 20]) max 5) min 90;
         private _tier = _cmd getOrDefault ["tier", "NORM"];
         private _revealVal = switch (_tier) do {
-            case "LOW": { 0.9 };
-            case "HIGH": { 2.2 };
-            case "SUPER": { 3.0 };
-            default { 1.5 };
+            case "LOW": { 1.6 };
+            case "HIGH": { 2.6 };
+            case "SUPER": { 3.2 };
+            default { 2.0 };
         };
 
         [{
@@ -127,12 +127,14 @@ switch (_kind) do {
             } else {
                 []
             };
+            if (behaviour (leader _tg) isNotEqualTo "CARELESS") then {
+                _tg setBehaviour "COMBAT";
+            };
             if !(_near isEqualTo []) then {
                 { _tg reveal [_x, _revealVal]; } forEach (_near select [0, 3]);
-            } else {
-                if (_pos isNotEqualTo []) then {
-                    (leader _tg) doWatch [_pos select 0, _pos select 1, (getTerrainHeightASL _pos) + 1.5];
-                };
+            };
+            if (_pos isNotEqualTo []) then {
+                (leader _tg) doWatch [_pos select 0, _pos select 1, (getTerrainHeightASL _pos) + 1.5];
             };
         }, [_fg, _tg, _pos, _revealVal, _aid, _snapId], _delay] call CBA_fnc_waitAndExecute;
 
@@ -550,6 +552,59 @@ switch (_kind) do {
         };
 
         [true, format ["ambient_spawned:%1", _sKind]] call _audit;
+    };
+
+    // 11. stand_down_group (deterministic combat-intensity cooldown -> AWARE + resume patrol/garrison)
+    case "stand_down_group": {
+        private _grp = [_cmd getOrDefault ["group_id", -1]] call _findGrp;
+        private _duty = toUpperANSI (_cmd getOrDefault ["duty", "GARRISON"]);
+        private _homePos = [_cmd getOrDefault ["home_pos", []]] call _toPos3;
+        private _prot = [_grp] call _isProtected;
+        if (_prot != "") exitWith { [false, _prot] call _audit; };
+
+        // Live safety check: abort if group just re-engaged players
+        private _players = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
+        private _maxKa = 0;
+        {
+            private _ka = _grp knowsAbout _x;
+            if (_ka > _maxKa) then { _maxKa = _ka; };
+        } forEach _players;
+        if (_maxKa >= 1.5 && { CBA_missionTime <= ((_grp getVariable ["lambs_danger_contact", -999]) + 45) }) exitWith {
+            [false, "still_in_contact"] call _audit;
+        };
+
+        private _ldr = leader _grp;
+        if (_homePos isEqualTo []) then { _homePos = getPosATL _ldr; };
+
+        _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
+        [_grp, "AUTO"] call _unstickGrp;
+        { _grp forgetTarget _x; } forEach _players;
+        _grp setBehaviour "AWARE";
+        _grp setCombatMode "YELLOW";
+        _grp setSpeedMode "LIMITED";
+
+        private _onFoot = (vehicle _ldr) isEqualTo _ldr;
+        if (_duty == "PATROL") then {
+            [_grp, _homePos, 150, 4, [], true] call lambs_wp_fnc_taskPatrol;
+            _grp setBehaviour "AWARE";
+            _grp setSpeedMode "LIMITED";
+            { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
+        } else {
+            if (_duty == "GARRISON" && { _onFoot } && { count (nearestObjects [_homePos, ["House", "Building"], 90]) > 0 }) then {
+                [_grp, _homePos, 85, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
+                _grp setBehaviour "AWARE";
+            } else {
+                private _wp1 = _grp addWaypoint [_homePos, 20];
+                _wp1 setWaypointType "MOVE";
+                _wp1 setWaypointBehaviour "AWARE";
+                _wp1 setWaypointSpeed "LIMITED";
+                private _wp2 = _grp addWaypoint [_homePos, 25];
+                _wp2 setWaypointType "GUARD";
+                _wp2 setWaypointBehaviour "AWARE";
+            };
+        };
+
+        [true, format ["stand_down:%1", _duty]] call _audit;
     };
 
     default {

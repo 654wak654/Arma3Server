@@ -177,6 +177,27 @@ addMissionEventHandler ["EntityKilled", {
     ]] call mco_curator_fnc_enqueueEvent;
 }] call CBA_fnc_addEventHandler;
 
+// 2b. Throttled player gunfire acoustic event (1 / 5s per player group -> enemy hearing + Hat B civ reactions)
+["CAManBase", "FiredMan", {
+    params ["_unit", "_weapon", "_muzzle", "", "", "", "", "_veh"];
+    if (!isServer || {!isPlayer _unit}) exitWith {};
+    if (_weapon in ["Throw", "Put"]) exitWith {};
+    private _gk = str (group _unit);
+    private _now = CBA_missionTime;
+    if ((_now - (MCO_CURATOR_ShotThrottle getOrDefault [_gk, -99])) < 5) exitWith {};
+    MCO_CURATOR_ShotThrottle set [_gk, _now];
+    private _pos = getPosASL _unit;
+    private _inVeh = _veh isNotEqualTo _unit;
+    private _sup = (!_inVeh) && { ((_unit weaponAccessories _muzzle) param [0, ""]) != "" };
+    private _heavy = _inVeh || { _weapon == secondaryWeapon _unit };
+    ["shot", createHashMapFromArray [
+        ["player", true],
+        ["sup", _sup],
+        ["heavy", _heavy],
+        ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
+    ]] call mco_curator_fnc_enqueueEvent;
+}] call CBA_fnc_addClassEventHandler;
+
 // 3. Human Zeus curator edit EHs (for ZEUS_YIELD & Shadow evaluation label source)
 {
     private _cur = _x;
