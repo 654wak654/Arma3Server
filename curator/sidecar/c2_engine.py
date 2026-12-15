@@ -294,7 +294,7 @@ class C2Engine:
                 delivered_now.append(item)
                 if rel.kind == "visual_contact":
                     self._raise_site_jumpiness(grp.site_id, "COMBAT_ALERT")
-                elif rel.kind.startswith("blast_observed"):
+                elif rel.kind.startswith("blast_"):
                     self._raise_nearby_jumpiness(rel.raw_pos, rel.faction, 2200.0, "JUMPY")
                 else:
                     self._raise_site_jumpiness(grp.site_id, "JUMPY")
@@ -365,13 +365,13 @@ class C2Engine:
         return delivered_now
 
     def _scan_engine_perceptions(self, now: float) -> None:
-        """Start faction-tiered relay timers when Arma engine reports knowsAbout >= 2.0."""
+        """Start faction-tiered relay timers when Arma engine reports knowsAbout >= 1.5."""
         for g in self.wm.groups.values():
             if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
                 continue
             confirmed = []
             for p in g.perceptions:
-                if p["knows"] < 2.0:
+                if p["knows"] < 1.5:
                     continue
                 age = perception_seen_age(p, now)
                 pos_err = float(p.get("pos_error", 0.0))
@@ -456,9 +456,17 @@ class C2Engine:
     def _process_blast(self, bid: str, binfo: dict[str, Any], now: float) -> None:
         binfo["processed"] = True
         bpos = [float(v) for v in binfo.get("pos", [0, 0, 0])]
+        bcls = str(binfo.get("cls") or "")
+        bcat = self.wm.catalog.vehicle_category(bcls) if bcls else ""
+        cls_l = bcls.lower()
+        is_air_wreck = (
+            bcat in ("AIR_SENSOR", "UAV_SENSOR")
+            or any(k in cls_l for k in ("heli", "plane", "uav", "jet", "chopper", "ah64", "uh60", "mi8", "mi24", "ka52", "ch47"))
+        )
         los_map = self.wm.blast_los.get(bid, {})
         best_obs: GroupState | None = None
         best_reason = ""
+        best_saw = False
         best_dist = 99999.0
 
         for g in self.wm.groups.values():
@@ -478,6 +486,7 @@ class C2Engine:
             if (heard or saw) and d < best_dist:
                 best_dist = d
                 best_obs = g
+                best_saw = saw
                 best_reason = "airborne visual" if (is_air and saw) else ("visual smoke/blast" if saw else "heard explosion")
 
         if best_obs is None:
@@ -485,6 +494,7 @@ class C2Engine:
         lo, hi = RELAY_DELAYS.get(best_obs.tier, (25.0, 45.0))
         delay = self.rng.uniform(lo, hi)
         rid = self._next_id("blst")
+        blast_tag = f"blast_air_crash:{best_reason}" if (is_air_wreck and best_saw) else f"blast_observed:{best_reason}"
         self.pending_relays[rid] = PendingRelay(
             relay_id=rid,
             from_gid=best_obs.gid,
@@ -495,13 +505,14 @@ class C2Engine:
             raw_pos=bpos,
             engine_error=max(80.0, best_dist * 0.12),
             target_count_true=0,
-            kind=f"blast_observed:{best_reason}",
+            kind=blast_tag,
             origin=best_obs.origin,
         )
+        evt_lbl = "aircraft crash" if (is_air_wreck and best_saw) else "blast"
         self.last_step_logs.append({
             "t": now,
             "cat": "RELAY",
-            "text": f"G{best_obs.gid} ({best_obs.faction}, {best_obs.radio_tier}/{best_obs.tier}) detected blast ({best_reason}) — calling HQ (ETA {int(delay)}s)",
+            "text": f"G{best_obs.gid} ({best_obs.faction}, {best_obs.radio_tier}/{best_obs.tier}) detected {evt_lbl} ({best_reason}) — calling HQ (ETA {int(delay)}s)",
             "pos": [round(bpos[0]), round(bpos[1])],
         })
 
@@ -575,6 +586,11 @@ class C2Engine:
                 distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: SALUTE — {rel.target_count_true} hostile infantry at {place} ({int(rx)},{int(ry)} ±{int(noise_r)}m)."
             truth = f"True visual contact by G{grp.gid} ({rel.target_count_true} WEST @ {int(rel.raw_pos[0])},{int(rel.raw_pos[1])}, engineErr={rel.engine_error:.1f}m)."
             kind = "contact"
+        elif rel.kind.startswith("blast_air_crash"):
+            how = rel.kind.split(":", 1)[1]
+            distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Downed aircraft/helicopter crash ({how}) ~{dist}m {brg} near {place}."
+            truth = f"Downed aircraft crash at {int(rel.raw_pos[0])},{int(rel.raw_pos[1])} detected by G{grp.gid} via {how}."
+            kind = "blast"
         elif rel.kind.startswith("blast_observed"):
             how = rel.kind.split(":", 1)[1]
             distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Explosion/smoke ({how}) ~{dist}m {brg} near {place}."

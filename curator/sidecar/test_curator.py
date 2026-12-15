@@ -652,6 +652,66 @@ class TestCuratorRemediation(unittest.TestCase):
         }, llm)
         self.assertTrue(pipe.fsm.is_zeus_yielding())
 
+    def test_12_briarwood1_doctrine_and_combat_guards(self) -> None:
+        """Verify knowsAbout >= 1.5 visual relay, combat probe block, sector leash, and downed aircraft blast label."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=121, mode="AUTO")
+        pipe.reset_for_epoch("ep_bw1_d", world="Altis", seed=121)
+
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_bw1_d", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "BW1D",
+            "run_id": 12, "has_mco_op": True, "base_pos": [20793, 7249],
+            "lambs_radio_disabled": False, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_bw1_d", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_bw1_d",
+            "g": [
+                # G401: LOW armed technical at Krya Nera; G402: LOW infantry SR at Galati; G403: LOW armed Offroad near Thronos
+                {"gid": 401, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 3, "p": [10045, 21957, 44], "lk": False, "vc": "I_C_Offroad_02_LMG_F", "lrp": False, "srr": False, "vr": True, "ldr": "I_C_Soldier_Bandit_1_F", "lt": "", "wp": 1},
+                {"gid": 402, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 5, "p": [10238, 19064, 127], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+                {"gid": 403, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 3, "p": [5768, 22174, 190], "lk": False, "vc": "I_G_Offroad_01_armed_F", "lrp": False, "srr": True, "vr": True, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_bw1_d", "resync": False}, llm)
+
+        # 1. Sector leash: Krya Nera tech -> Syrta (3.9km) blocked; Galati inf -> Syrta (1.8km) allowed!
+        ok_far, rsn_far = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 401, "pos": [8640, 18277]}, 1)
+        self.assertFalse(ok_far)
+        self.assertTrue(rsn_far.startswith("sector_leash_exceeded"))
+        ok_near, _ = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 402, "pos": [8640, 18277]}, 1)
+        self.assertTrue(ok_near)
+
+        # 2. G403 spots player at knowsAbout=1.86 (COMBAT / Holding!) -> starts visual relay AND blocks dispatch_investigate!
+        pipe.step({
+            "k": "slice_b", "t": 200.0, "ep": "ep_bw1_d", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 403, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [5768, 22174, 190], "b": "COMBAT", "srr": True, "vr": True, "vc": "I_G_Offroad_01_armed_F", "lt": "Holding!",
+                 "k": [["Oktay S", 1.86, True, 195.0, 0.1, [5583, 21817, 284], 5.0]]},
+            ],
+        }, llm)
+        vis_relays = [r for r in pipe.c2.pending_relays.values() if r.from_gid == 403 and r.kind == "visual_contact"]
+        self.assertEqual(len(vis_relays), 1)
+        ok_cbt, rsn_cbt = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 403, "pos": [5858, 21593]}, 2)
+        self.assertFalse(ok_cbt)
+        self.assertEqual(rsn_cbt, "group_already_in_combat")
+
+        # 3. Downed BLUFOR heli blast visually seen by G403 reports aircraft crash context!
+        pipe.step({
+            "k": "events", "t": 300.0, "ep": "ep_bw1_d",
+            "ev": [{"t": 300.0, "e": "blast", "d": {"id": "blast_heli1", "cls": "MCo_Heli_Transport_01_DAP_F", "pos": [5094, 22142, 531], "k_player": False, "k_side": "GUER"}}],
+        }, llm)
+        pipe.step({
+            "k": "los_result", "t": 301.0, "ep": "ep_bw1_d",
+            "req_id": "blast_heli1", "kind": "blast", "r": [[403, True]],
+        }, llm)
+        res = pipe.step({"k": "slice_c", "t": 420.0, "ep": "ep_bw1_d", "fps": 50, "ai": 12}, llm)
+        crash_intel = [it for it in res["new_intel"] if it.kind == "blast"]
+        self.assertEqual(len(crash_intel), 1)
+        self.assertIn("Downed aircraft/helicopter crash", crash_intel[0].distorted_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

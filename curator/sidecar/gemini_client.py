@@ -37,6 +37,8 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
 - For `relay_radio_intel`, ALWAYS pass `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report).
 - Never touch LOCKED, FIRE_SUPPORT, or in-transit SCRIPTED_QRF groups.
+- Sector anchoring: keep forces tied to their own objective/sector; do NOT pull patrols or vehicles >2 km away to chase a distant site blackout, especially LOW-tier militias.
+- Aircraft wrecks: do NOT pull a site's perimeter patrol off an active ground threat axis just to inspect a downed aircraft/helicopter crash unless no other ground contact is nearby.
 - When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile; let already-engaged squads finish their fight naturally.
 - Return at most 2 actions (usually 0 or 1, or a single `noop`) matching the strict JSON schema."""
 

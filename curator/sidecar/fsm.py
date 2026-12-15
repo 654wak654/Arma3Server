@@ -409,6 +409,21 @@ class CuratorFSM:
             # Two-Way C2: orders travel over the same live comms graph as reports
             if not self.c2.can_receive_order(g):
                 return False, "order_no_comms"
+            # Never interrupt a group already actively engaged in a firefight with a probe order
+            if kind == "dispatch_investigate":
+                active_lambs = g.lambs_tactic in ("Contact!", "Holding!", "Flanking", "Suppressing")
+                fresh_vis = any(p["knows"] >= 1.5 and is_fresh_visual(p, now, 30.0) for p in g.perceptions)
+                if g.behaviour == "COMBAT" or active_lambs or fresh_vis:
+                    return False, "group_already_in_combat"
+            # Sector leash: keep squads/vehicles anchored to their own objective/sector
+            if kind in ("dispatch_investigate", "task_maneuver_group"):
+                is_mobile_veh = bool(g.veh_cls) and g.veh_cat not in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG")
+                max_leash = (2500.0 if g.tier == "LOW" else 3500.0) if is_mobile_veh else 2000.0
+                dist_cur = math.hypot(pos[0] - g.pos[0], pos[1] - g.pos[1])
+                dist_home = math.hypot(pos[0] - g.start_pos[0], pos[1] - g.start_pos[1])
+                leash_dist = max(dist_cur, dist_home)
+                if leash_dist > max_leash:
+                    return False, f"sector_leash_exceeded:{int(leash_dist)}m>{int(max_leash)}m"
             if (now - g.last_order_time) < 180.0:
                 return False, f"group_cooldown:{int(180 - (now - g.last_order_time))}s"
             if len(self.maneuver_times) >= 2:
