@@ -1,7 +1,10 @@
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 from string import Template
 
 import local
@@ -9,7 +12,7 @@ import workshop
 
 
 def mod_param(name, mods):
-    return ' -{}="{}" '.format(name, ";".join(mods))
+    return f"-{name}={';'.join(mods)}"
 
 
 def env_defined(key):
@@ -19,8 +22,19 @@ def env_defined(key):
 CONFIG_FILE = os.environ["ARMA_CONFIG"]
 KEYS = "/arma3/keys"
 
-if env_defined("CLEAR_KEYS") and os.environ["CLEAR_KEYS"] == "true" and os.path.isdir(KEYS):
-    shutil.rmtree(KEYS)
+if (
+    env_defined("CLEAR_KEYS")
+    and os.environ["CLEAR_KEYS"] == "true"
+    and os.path.isdir(KEYS)
+):
+    for entry in os.listdir(KEYS):
+        if entry.lower() == "a3.bikey":
+            continue
+        path = os.path.join(KEYS, entry)
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
 if not os.path.isdir(KEYS):
     if os.path.exists(KEYS):
         os.remove(KEYS)
@@ -70,31 +84,33 @@ if os.environ["MODS_PRESET"] != "":
 if os.environ["MODS_LOCAL"] == "true" and os.path.exists("mods"):
     mods.extend(local.mods("mods"))
 
-launch = "{} -limitFPS={} -world={} {} {}".format(
+launch = [
     os.environ["ARMA_BINARY"],
-    os.environ["ARMA_LIMITFPS"],
-    os.environ["ARMA_WORLD"],
-    os.environ["ARMA_PARAMS"],
-    mod_param("mod", mods),
-)
+    f"-limitFPS={os.environ['ARMA_LIMITFPS']}",
+    f"-world={os.environ['ARMA_WORLD']}",
+]
+if env_defined("ARMA_PARAMS"):
+    launch.extend(shlex.split(os.environ["ARMA_PARAMS"]))
+launch.append(mod_param("mod", mods))
 
 if os.environ["ARMA_CDLC"] != "":
     for cdlc in os.environ["ARMA_CDLC"].split(";"):
-        launch += " -mod={}".format(cdlc)
+        if cdlc:
+            launch.append(f"-mod={cdlc}")
 
 clients = int(os.environ["HEADLESS_CLIENTS"])
 print("Headless Clients:", clients)
 
+hc_procs = []
 if clients != 0:
-    with open("/arma3/configs/{}".format(CONFIG_FILE)) as config:
+    with open(f"/arma3/configs/{CONFIG_FILE}") as config:
         data = config.read()
         regex = r"(.+?)(?:\s+)?=(?:\s+)?(.+?)(?:$|\/|;)"
 
         config_values = {}
 
-        matches = re.finditer(regex, data, re.MULTILINE)
-        for matchNum, match in enumerate(matches, start=1):
-            config_values[match.group(1).lower()] = match.group(2)
+        for match in re.finditer(regex, data, re.MULTILINE):
+            config_values[match.group(1).strip().lower()] = match.group(2).strip()
 
         if "headlessclients[]" not in config_values:
             data += '\nheadlessclients[] = {"127.0.0.1"};\n'
@@ -103,34 +119,68 @@ if clients != 0:
 
         with open("/tmp/arma3.cfg", "w") as tmp_config:
             tmp_config.write(data)
-        launch += ' -config="/tmp/arma3.cfg"'
+        launch.append("-config=/tmp/arma3.cfg")
 
-    client_launch = launch
-    client_launch += " -client -connect=127.0.0.1 -port={}".format(os.environ["PORT"])
+    client_launch = [
+        *launch,
+        "-client",
+        "-connect=127.0.0.1",
+        f"-port={os.environ['PORT']}",
+    ]
     if "password" in config_values:
-        client_launch += " -password={}".format(config_values["password"])
+        password = config_values["password"]
+        if len(password) >= 2 and password[0] == '"' and password[-1] == '"':
+            password = password[1:-1]
+        if password:
+            client_launch.append(f"-password={password}")
 
     for i in range(0, clients):
         hc_template = Template(
             os.environ["HEADLESS_CLIENTS_PROFILE"]
         )  # eg. '$profile-hc-$i'
         hc_name = hc_template.substitute(
-            profile=os.environ["ARMA_PROFILE"], i=i, ii=i + 1
+            profile=os.environ["ARMA_PROFILE"],
+            i=i,
+            ii=i + 1,
         )
 
-        hc_launch = client_launch + ' -name="{}"'.format(hc_name)
-        print("LAUNCHING ARMA CLIENT {} WITH".format(i), hc_launch)
-        subprocess.Popen(hc_launch, shell=True)
+        hc_launch = [*client_launch, f"-name={hc_name}"]
+        print(f"LAUNCHING ARMA CLIENT {i} WITH", shlex.join(hc_launch), flush=True)
+        hc_procs.append(subprocess.Popen(hc_launch))
 
 else:
-    launch += ' -config="/arma3/configs/{}"'.format(CONFIG_FILE)
+    launch.append(f"-config=/arma3/configs/{CONFIG_FILE}")
 
-launch += ' -port={} -name="{}" -profiles="/arma3/configs/profiles"'.format(
-    os.environ["PORT"], os.environ["ARMA_PROFILE"]
+launch.extend(
+    [
+        f"-port={os.environ['PORT']}",
+        f"-name={os.environ['ARMA_PROFILE']}",
+        "-profiles=/arma3/configs/profiles",
+    ]
 )
 
 if os.path.exists("servermods"):
-    launch += mod_param("serverMod", local.mods("servermods"))
+    server_mods = local.mods("servermods")
+    if server_mods:
+        launch.append(mod_param("serverMod", server_mods))
 
-print("LAUNCHING ARMA SERVER WITH", launch, flush=True)
-os.system(launch)
+print("LAUNCHING ARMA SERVER WITH", shlex.join(launch), flush=True)
+if not hc_procs:
+    os.execvp(launch[0], launch)
+
+server = subprocess.Popen(launch)
+
+
+def _forward_signal(signum, _frame):
+    for proc in [server, *hc_procs]:
+        if proc.poll() is None:
+            proc.send_signal(signum)
+
+
+signal.signal(signal.SIGINT, _forward_signal)
+signal.signal(signal.SIGTERM, _forward_signal)
+returncode = server.wait()
+for proc in hc_procs:
+    if proc.poll() is None:
+        proc.terminate()
+sys.exit(returncode)
