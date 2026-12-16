@@ -1,6 +1,6 @@
 """Gemini Interactions API client for Hat A (Enemy Commander) & Hat B (Living World Steward).
 
-Uses the official `google-genai` SDK (>=3.8.0) when installed, with a clean stdlib HTTPS
+Uses the official `google-genai` SDK (>=3.10.0) when installed, with a clean stdlib HTTPS
 fallback to `POST https://generativelanguage.googleapis.com/v1/interactions` so local dev
 works out of the box even in a zero-pip environment.
 """

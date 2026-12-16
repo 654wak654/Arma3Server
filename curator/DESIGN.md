@@ -67,7 +67,7 @@ flowchart LR
 - **Single [docker-compose.yml](file:///home/ozan/Documents/shared/mco/Arma3Server/docker-compose.yml) stack:** The Python Curator sidecar and `cloudflare/cloudflared` tunnel container run right alongside `arma3` in the same Compose file (`network_mode: host`, managed together by `systemd` `arma.service`).
 - **Dual Windows `.dll` + Linux `.so` from one C++17 codebase (also hosts `mco_fnc_fetchScript`):**
   - **Windows (`mco_curator_x64.dll`):** Static MinGW + WinHTTP for rapid local experimentation on `ozan-pc` (alongside `mco-arma-bridge`).
-  - **Linux (`mco_curator_x64.so`):** `dlopen("libcurl.so.4")` targeting Debian Bookworm ABI (`GLIBC <= 2.36`, `GLIBCXX <= 3.4.30`), matching `Arma3Server/Dockerfile` with zero extra system libraries.
+  - **Linux (`mco_curator_x64.so`):** `dlopen("libcurl.so.4")` targeting Debian Trixie ABI (`GLIBC <= 2.41`, statically linked `libstdc++`/`libgcc`), matching `Arma3Server/Dockerfile` with zero extra system libraries.
   - **Unified server-only mod:** `@mco_curator` is the **only** server-only MCo mod — in addition to Curator telemetry/actions (`version`, `config`, `send`, `poll`, `status`), the same native extension and PBO provide `mco_fnc_fetchScript` (`fetch`, `meta`, `chunk`, `free` against `mts2.mcore.xyz` with comment stripping, UTF-8 8 KB chunking, and 2 MB cap; `fetch_done`/`fetch_error` callbacks stay cleanly disjoint from Curator's `cmd`/`connected` callbacks).
 - **DNS & Ephemeral-Safe Ingress (`curator.mcore.xyz` via Cloudflare Tunnel):**
   - `arma.mcore.xyz` remains a **raw, unproxied DNS record** strictly for Arma 3 UDP game traffic (`2302–2306`), serving nothing on HTTP/HTTPS.

@@ -1,5 +1,5 @@
-# Stage 1: Build mco_curator_x64.so (exact Debian Bookworm ABI) & pack mco_curator.pbo
-FROM debian:bookworm-slim AS builder
+# Stage 1: Build mco_curator_x64.so (exact Debian Trixie ABI) & pack mco_curator.pbo
+FROM debian:trixie-slim AS builder
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends g++ python3 binutils \
@@ -14,7 +14,7 @@ RUN chmod +x /src/ext/build_linux.sh /src/tools/pack_pbo.py \
     && /src/ext/build_linux.sh
 
 # Stage 2: Slim Python runtime for sidecar + Zeus web dashboard
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-trixie
 
 ENV PYTHONUNBUFFERED=1
 WORKDIR /app

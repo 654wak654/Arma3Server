@@ -41,7 +41,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    ```
 
 ## Linux Dedicated Server Build & `curator.mcore.xyz` Deployment (`Arma3Server`)
-1. **Automatic on fresh Hetzner spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:bookworm-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
+1. **Automatic on fresh Hetzner spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:trixie-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
 2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3` plus (under Compose profile `curator` when enabled & staged) `curator` (Dashboard on `127.0.0.1:18770`, loopback-only extension ingest on `127.0.0.1:18771`, recordings in `curator/recordings/`) and `cloudflared` together under `arma.service`.
 3. **Cloudflare Zero Trust setup (`curator.mcore.xyz`):**
    - Keep `arma.mcore.xyz` as raw unproxied DNS for Arma 3 UDP traffic.
@@ -50,7 +50,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    ```bash
    Arma3Server/curator/ext/build_linux.sh
    ```
-   Compiles `mco_curator_x64.so` (statically linked `libstdc++`/`libgcc`, verified Debian Bookworm `GLIBC <= 2.36`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`.
+   Compiles `mco_curator_x64.so` (statically linked `libstdc++`/`libgcc`, verified Debian Trixie `GLIBC <= 2.41`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`.
 
 ## Remote SQF Script Fetcher (`mco_fnc_fetchScript`)
 

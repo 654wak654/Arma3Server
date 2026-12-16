@@ -5,14 +5,6 @@
 #include <mutex>
 #include <string>
 
-// Hosts with glibc >= 2.38 (e.g. Debian 13) ship libstdc++.a(eh_alloc.o) referencing
-// __isoc23_strtoul@GLIBC_2.38. Redirect it to strtoul@GLIBC_2.2.5 so local builds stay
-// ABI-compatible with Debian Bookworm's glibc 2.36 (Arma3Server container).
-extern "C" unsigned long mco_glibc_strtoul(const char *nptr, char **endptr, int base) asm("strtoul");
-extern "C" unsigned long __wrap___isoc23_strtoul(const char *nptr, char **endptr, int base) {
-    return mco_glibc_strtoul(nptr, endptr, base);
-}
-
 namespace mco_curator {
 
 namespace {

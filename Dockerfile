@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 LABEL maintainer="Brett - github.com/brettmayson"
 LABEL org.opencontainers.image.source=https://github.com/654wak654/Arma3Server
@@ -10,16 +10,14 @@ RUN apt-get update \
         python3 \
         lib32stdc++6 \
         lib32gcc-s1 \
-        libcurl4 \
+        libcurl4t64 \
         wget \
         curl \
         ca-certificates \
         libstdc++6 \
-        libssl3 \
+        libssl3t64 \
         libc6 \
         libavahi-client3 \
-    && \
-    apt-get remove --purge -y \
     && \
     apt-get clean autoclean \
     && \
