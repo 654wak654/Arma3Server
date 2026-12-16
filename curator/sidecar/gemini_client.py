@@ -23,11 +23,12 @@ if TYPE_CHECKING:
     from world_model import WorldModel
 
 
-# Approximate indicative pricing USD per 1M tokens (updated easily via env/config)
+# Official Gemini API Standard Paid pricing (USD per 1M tokens; output includes thinking tokens)
 MODEL_PRICING_PER_M = {
-    "gemini-4-hydrogen": {"in": 0.50, "cached": 0.125, "out": 3.00},
-    "gemini-4-neon": {"in": 2.00, "cached": 0.50, "out": 12.00},
-    "gemini-3.5-flash-lite": {"in": 0.15, "cached": 0.0375, "out": 0.60},
+    "gemini-4-hydrogen": {"in": 1.50, "cached": 0.075, "out": 7.50},
+    "gemini-4-neon": {"in": 3.00, "cached": 0.15, "out": 15.00},
+    "gemini-4-carbon": {"in": 4.00, "cached": 0.20, "out": 20.00},
+    "gemini-3.5-flash-lite": {"in": 0.30, "cached": 0.03, "out": 2.50},
 }
 
 
@@ -51,7 +52,7 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Prefer `noop` when existing squads + LAMBS Danger are already contesting well or no credible new intel arrived.
 - Respect faction tier psychology: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops follow road/compound doctrine; HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays.
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
-- For `relay_radio_intel`, ALWAYS pass `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `delay_s` is only the short HQ-to-recipient rebroadcast lag (5-25s, since the initial spotter-to-HQ delay already elapsed).
+- For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
 - For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle.
 - `fire_support` lists static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (optionally with mortar `group_id`) for live mortars (check `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
 - Use each group's pre-computed `to_intel` (`dist_m`, `brg`, `d_elev_m`, `los`, `steep`, `in_leash`, `road_m`), readiness (`at`, `veh_traits`, `veh_immobile`, `veh_no_gun`, `nvg`), and site `road`/`landmarks`/`high_ground`/`assets`/`neighbors` when planning routes and checking sector anchoring.
@@ -59,7 +60,7 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Sector anchoring: keep forces tied to their own objective/sector; do NOT pull patrols or vehicles >2 km away to chase a distant site blackout, especially LOW-tier militias.
 - Aircraft wrecks: do NOT pull a site's perimeter patrol off an active ground threat axis just to inspect a downed aircraft/helicopter crash unless no other ground contact is nearby.
 - When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile; let already-engaged squads finish their fight naturally.
-- Return at most 2 actions (usually 0 or 1, or a single `noop`) matching the strict JSON schema."""
+- Populate `actions` first with every concrete order you intend (at most 2, or a single `noop`), then write `rationale` summarizing strictly those emitted `actions` — never describe an order in `rationale` that is omitted from `actions`."""
 
 HAT_B_SYSTEM = """You are the Living World Steward inside an Arma 3 semi-realism milsim operation.
 You ONLY manage one-way civilian realism and rare, non-homing ambient terrain life:
@@ -67,14 +68,15 @@ You ONLY manage one-way civilian realism and rare, non-homing ambient terrain li
 - Enemy AI NEVER reacts to civilians.
 - Long 15-30 minute silent player hikes are normal Arma gameplay -> default to `noop`!
 - ONLY if players are isolated >1.2 km from all mission AI on a long detour, you may RARELY propose `spawn_ambient_world` on a strictly NON-HOMING point-A-to-point-B road/valley route (>650 m from players, >400 m from FOBs/RPs).
-- Return at most 1 action (usually `noop`) matching the strict JSON schema."""
+- Populate `actions` first (at most 1 action, usually `noop`), then write `rationale` matching strictly the emitted action."""
 
 HAT_A_SCHEMA = {
     "type": "object",
     "properties": {
-        "rationale": {"type": "string"},
         "actions": {
             "type": "array",
+            "description": "Every concrete order to execute (1-2 items, or 1 noop). Must include every order described in rationale.",
+            "minItems": 1,
             "maxItems": 2,
             "items": {
                 "type": "object",
@@ -92,10 +94,10 @@ HAT_A_SCHEMA = {
                         ],
                     },
                     "reason": {"type": "string"},
-                    "group_id": {"type": "integer"},
-                    "from_group": {"type": "integer"},
-                    "to_group": {"type": "integer"},
-                    "intel_id": {"type": "string"},
+                    "group_id": {"type": "integer", "description": "Target orderable group gid (required for maneuver/investigate/withdraw; optional for mortar)."},
+                    "from_group": {"type": "integer", "description": "Required for relay_radio_intel: sender group gid with comms."},
+                    "to_group": {"type": "integer", "description": "Required for relay_radio_intel: recipient group gid."},
+                    "intel_id": {"type": "string", "description": "Required for relay_radio_intel: exact id from fog_of_war_intel."},
                     "order": {
                         "type": "string",
                         "enum": ["patrol_shift", "creep_flank", "hunt_area", "cqb_clear", "assault_pos", "defend_garrison"],
@@ -112,16 +114,22 @@ HAT_A_SCHEMA = {
                 "required": ["kind"],
             },
         },
+        "rationale": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Non-empty concise operational explanation matching ONLY the actions emitted in `actions`.",
+        },
     },
-    "required": ["rationale", "actions"],
+    "required": ["actions", "rationale"],
 }
 
 HAT_B_SCHEMA = {
     "type": "object",
     "properties": {
-        "rationale": {"type": "string"},
         "actions": {
             "type": "array",
+            "description": "Single ambient/civilian action to execute (or 1 noop).",
+            "minItems": 1,
             "maxItems": 1,
             "items": {
                 "type": "object",
@@ -142,22 +150,31 @@ HAT_B_SCHEMA = {
                 "required": ["kind"],
             },
         },
+        "rationale": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Non-empty concise explanation matching strictly the emitted action.",
+        },
     },
-    "required": ["rationale", "actions"],
+    "required": ["actions", "rationale"],
 }
 
 
 class GeminiCuratorClient:
     def __init__(
         self,
-        model: str = "gemini-4-hydrogen",
+        model: str = "gemini-4-neon",
         thinking_level: str = "high",
+        hat_b_model: str | None = None,
+        hat_b_thinking_level: str | None = None,
         api_key: str | None = None,
         dry_mock: bool = False,
         request_timeout_s: float | None = None,
     ) -> None:
         self.model = model
         self.thinking_level = thinking_level
+        self.hat_b_model = (hat_b_model or "").strip() or "gemini-4-hydrogen"
+        self.hat_b_thinking_level = (hat_b_thinking_level or "").strip() or "high"
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
         self.dry_mock = dry_mock
         self.request_timeout_s = float(request_timeout_s if request_timeout_s is not None else os.environ.get("CURATOR_LLM_TIMEOUT", "60.0"))
@@ -181,6 +198,11 @@ class GeminiCuratorClient:
         self._consecutive_errors: int = 0
         self.backoff_until_wall: float = 0.0
 
+    def model_for_hat(self, hat: str) -> tuple[str, str]:
+        if hat == "B":
+            return self.hat_b_model, self.hat_b_thinking_level
+        return self.model, self.thinking_level
+
     @property
     def is_ready(self) -> bool:
         return self.dry_mock or bool(self.api_key)
@@ -198,6 +220,8 @@ class GeminiCuratorClient:
         return {
             "model": self.model,
             "thinking": self.thinking_level,
+            "hat_b_model": self.hat_b_model,
+            "hat_b_thinking": self.hat_b_thinking_level,
             "calls": self.calls,
             "errors": self.errors,
             "last_error": self.last_error,
@@ -334,18 +358,19 @@ class GeminiCuratorClient:
 
         sys_inst = HAT_A_SYSTEM if hat == "A" else HAT_B_SYSTEM
         schema = HAT_A_SCHEMA if hat == "A" else HAT_B_SCHEMA
+        req_model, req_thinking = self.model_for_hat(hat)
         prompt_text = json.dumps(payload, separators=(",", ":"))
         response_format = {
             "type": "text",
             "mime_type": "application/json",
             "schema": schema,
         }
-        gen_cfg = {"thinking_level": self.thinking_level}
+        gen_cfg = {"thinking_level": req_thinking}
 
         try:
             if self.sdk_client is not None:
                 interaction = self.sdk_client.interactions.create(
-                    model=self.model,
+                    model=req_model,
                     system_instruction=sys_inst,
                     input=prompt_text,
                     store=False,
@@ -362,7 +387,7 @@ class GeminiCuratorClient:
                     "thought": int(getattr(u, "total_thought_tokens", 0) or 0),
                 }
             else:
-                out_text, usage = self._rest_interactions(sys_inst, prompt_text, gen_cfg, response_format)
+                out_text, usage = self._rest_interactions(req_model, sys_inst, prompt_text, gen_cfg, response_format)
 
             ms = int((time.monotonic() - t0) * 1000)
             self.calls += 1
@@ -372,7 +397,7 @@ class GeminiCuratorClient:
             self.last_error = ""
             self._consecutive_errors = 0
             self.backoff_until_wall = 0.0
-            self._record_usage(usage)
+            self._record_usage(usage, model=req_model)
             parsed = json.loads(out_text)
             if not isinstance(parsed, dict):
                 parsed = {"rationale": "Invalid JSON root", "actions": [{"kind": "noop", "reason": "bad_json"}]}
@@ -412,6 +437,7 @@ class GeminiCuratorClient:
 
     def _rest_interactions(
         self,
+        model: str,
         sys_inst: str,
         prompt_text: str,
         gen_cfg: dict[str, Any],
@@ -419,7 +445,7 @@ class GeminiCuratorClient:
     ) -> tuple[str, dict[str, int]]:
         url = "https://generativelanguage.googleapis.com/v1/interactions"
         body = {
-            "model": self.model,
+            "model": model,
             "system_instruction": sys_inst,
             "input": prompt_text,
             "store": False,
@@ -454,12 +480,12 @@ class GeminiCuratorClient:
         }
         return out_text, usage
 
-    def _record_usage(self, usage: dict[str, int]) -> None:
+    def _record_usage(self, usage: dict[str, int], model: str | None = None) -> None:
         self.total_input_tokens += usage.get("input", 0)
         self.total_cached_tokens += usage.get("cached", 0)
         self.total_output_tokens += usage.get("output", 0)
         self.total_thought_tokens += usage.get("thought", 0)
-        self.est_cost_usd += estimate_usage_cost(self.model, usage)
+        self.est_cost_usd += estimate_usage_cost(model or self.model, usage)
 
     def _mock_decide(self, hat: str, payload: dict[str, Any]) -> dict[str, Any]:
         if hat == "A":

@@ -36,8 +36,9 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 3. **Offline Replay & A/B Testing (No Arma Required):**
    ```bash
    cd Arma3Server/curator/sidecar
+   # Defaults to split-hat: gemini-4-neon (high) for Hat A + gemini-4-hydrogen (high) for Hat B
+   python3 replay.py ../recordings/<op>.jsonl --seed 42 --out ../recordings/ab_split.jsonl
    python3 replay.py ../recordings/<op>.jsonl --model gemini-4-hydrogen --thinking high --seed 42
-   python3 replay.py ../recordings/<op>.jsonl --model gemini-4-neon --thinking high --seed 42 --out ../recordings/ab_neon.jsonl
    ```
 
 4. **Adding a New Map (Machine Atlas + Native In-Game Map Tiles):**

@@ -265,6 +265,14 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertIn("error", usage)
         self.assertEqual(parsed["actions"][0]["kind"], "noop")
 
+        # Verify split-hat routing, omit-to-hydrogen default, and per-hat official pricing
+        sh = GeminiCuratorClient(model="gemini-4-neon", thinking_level="high", hat_b_model="", dry_mock=True)
+        self.assertEqual(sh.model_for_hat("A"), ("gemini-4-neon", "high"))
+        self.assertEqual(sh.model_for_hat("B"), ("gemini-4-hydrogen", "high"))
+        sh._record_usage({"input": 1_000_000, "cached": 0, "output": 0, "thought": 0}, model=sh.model_for_hat("A")[0])
+        sh._record_usage({"input": 1_000_000, "cached": 0, "output": 0, "thought": 0}, model=sh.model_for_hat("B")[0])
+        self.assertAlmostEqual(sh.est_cost_usd, 4.50, places=4)
+
         # Null fields must validate cleanly to False instead of raising TypeError
         ok, rsn = app.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": None, "pos": None}, 1)
         self.assertFalse(ok)
@@ -302,7 +310,24 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertTrue(rsn3.startswith("group_cooldown"))
 
-        # Advance time +200s -> prop_2 is now stale (>90s) -> rejected!
+        # Advance time +105s -> still within 120s Assistant approval window (Neon high headroom)
+        app.wm.mission_time = 255.0
+        app.pipeline.materialize_proposals(
+            "B",
+            {"rationale": "shelter", "actions": [{"kind": "civ_react_area", "center_pos": [7500, 16600], "radius": 300, "mood": "shelter_indoors"}]},
+            10,
+            app.llm,
+            snap_id=1,
+            t_snap=150.0,
+            fsm_st="ALERT_INVESTIGATING",
+            dist_intel=[],
+            gt="",
+        )
+        ok_b, rsn_b = app.decide_proposal("prop_4", True, "zeus@mcore.xyz")
+        self.assertTrue(ok_b, rsn_b)
+        self.assertEqual(app.fsm.proposals[-1].model, "gemini-4-hydrogen [mock]")
+
+        # Advance time +200s -> prop_2 is now stale (>120s) -> rejected!
         app.wm.mission_time = 350.0
         ok2, rsn2 = app.decide_proposal("prop_2", True, "zeus@mcore.xyz")
         self.assertFalse(ok2)
@@ -605,6 +630,7 @@ class TestCuratorRemediation(unittest.TestCase):
         }, llm)
         self.assertFalse(r2["wake_b"])
         # civ_killed immediately bypasses shelter_indoors cooldown!
+        pipe.fsm.last_hat_a_call = 265.0
         r3 = pipe.step({
             "k": "events", "t": 270.0, "ep": "ep_bw1",
             "ev": [{"t": 270.0, "e": "civ_killed", "d": {"pos": [8645, 18255, 180], "k_player": True}}],
@@ -764,11 +790,11 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertIn("to_intel", g504_view)
         self.assertIn("road_m", g504_view["to_intel"])
 
-        # 3. relay_radio_intel clamps delay_s to [5, 25], dispatch_investigate normalizes mode, modulate_mortar validates group_id
+        # 3. relay_radio_intel clamps delay_s to [3, 15], dispatch_investigate normalizes mode, modulate_mortar validates group_id
         rel_act = {"kind": "relay_radio_intel", "from_group": 501, "to_group": 504, "intel_id": intel_id, "delay_s": 85}
         ok_r, _ = pipe.fsm.validate_action("A", rel_act, 2)
         self.assertTrue(ok_r)
-        self.assertEqual(rel_act["delay_s"], 25.0)
+        self.assertEqual(rel_act["delay_s"], 15.0)
 
         inv_act = {"kind": "dispatch_investigate", "group_id": 504, "pos": [8800, 18300], "mode": "scout_pair"}
         ok_i, _ = pipe.fsm.validate_action("A", inv_act, 2)

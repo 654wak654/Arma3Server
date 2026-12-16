@@ -362,6 +362,7 @@ class CuratorPipeline:
                 zmood = str(act.get("mood") or "divert")
                 self.fsm.record_civ_zone(zpos, zmood, self.wm.mission_time)
 
+            hat_model, hat_thinking = llm.model_for_hat(hat)
             pr = ProposalRecord(
                 proposal_id=self.fsm.next_proposal_id(),
                 hat=hat,
@@ -369,8 +370,8 @@ class CuratorPipeline:
                 snapshot_id=snap_id,
                 fsm_state=fsm_st,
                 mode=cur_mode,
-                model=f"{llm.model} [mock]" if llm.dry_mock else llm.model,
-                thinking=llm.thinking_level,
+                model=f"{hat_model} [mock]" if llm.dry_mock else hat_model,
+                thinking=hat_thinking,
                 latency_ms=latency_ms,
                 rationale=rationale,
                 distorted_intel=dist_intel,

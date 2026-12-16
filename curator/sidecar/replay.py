@@ -26,8 +26,10 @@ from pipeline import CuratorPipeline
 
 def run_replay(
     recording_path: Path,
-    model: str = "gemini-4-hydrogen",
+    model: str = "gemini-4-neon",
     thinking: str = "high",
+    hat_b_model: str | None = None,
+    hat_b_thinking: str | None = None,
     seed: int | None = None,
     no_llm: bool = False,
     out_path: Path | None = None,
@@ -35,7 +37,13 @@ def run_replay(
     catalog = ModpackCatalog.load()
     init_seed = seed if seed is not None else 1337
     pipe = CuratorPipeline(catalog, seed=init_seed, mode="SHADOW")
-    llm = GeminiCuratorClient(model=model, thinking_level=thinking, dry_mock=no_llm)
+    llm = GeminiCuratorClient(
+        model=model,
+        thinking_level=thinking,
+        hat_b_model=hat_b_model,
+        hat_b_thinking_level=hat_b_thinking,
+        dry_mock=no_llm,
+    )
 
     rec_out = None
     if out_path is not None:
@@ -167,8 +175,10 @@ def run_replay(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline MCo AI Curator Replay Harness")
     ap.add_argument("recording", type=Path, help="Input .jsonl op recording")
-    ap.add_argument("--model", default="gemini-4-hydrogen")
+    ap.add_argument("--model", default="gemini-4-neon")
     ap.add_argument("--thinking", default="high")
+    ap.add_argument("--hat-b-model", default="gemini-4-hydrogen")
+    ap.add_argument("--hat-b-thinking", default="high")
     ap.add_argument("--seed", type=int, default=None, help="Override RNG seed (defaults to recording session_header / epoch seed)")
     ap.add_argument("--no-llm", action="store_true", help="Use deterministic mock brain (0 API calls)")
     ap.add_argument("--out", type=Path, default=None, help="Write replayed .jsonl stream for Dashboard Replay mode")
@@ -178,6 +188,8 @@ def main() -> int:
         recording_path=args.recording,
         model=args.model,
         thinking=args.thinking,
+        hat_b_model=args.hat_b_model,
+        hat_b_thinking=args.hat_b_thinking,
         seed=args.seed,
         no_llm=args.no_llm,
         out_path=args.out,

@@ -16,8 +16,8 @@ if (_kind == "noop") exitWith {
 };
 
 // 1. Snapshot staleness & server FPS gate
-private _defaultMaxAge = missionNamespace getVariable ["MCO_CURATOR_MaxActionAge", 45];
-private _maxAge = ((_cmd getOrDefault ["max_age", _defaultMaxAge]) max 10) min 120;
+private _defaultMaxAge = missionNamespace getVariable ["MCO_CURATOR_MaxActionAge", 65];
+private _maxAge = ((_cmd getOrDefault ["max_age", _defaultMaxAge]) max 10) min 150;
 private _cmdAge = CBA_missionTime - _cmdTime;
 if (_cmdAge < -5 || { _cmdAge > _maxAge }) exitWith {
     [false, format ["stale_snapshot:%1s", round _cmdAge]] call _audit;
@@ -139,7 +139,7 @@ switch (_kind) do {
         private _tgProt = [_tg] call _canReceiveIntel;
         if (_tgProt != "") exitWith { [false, format ["relay_target_%1", _tgProt]] call _audit; };
 
-        private _delay = ((_cmd getOrDefault ["delay_s", 12]) max 5) min 25;
+        private _delay = ((_cmd getOrDefault ["delay_s", 6]) max 3) min 15;
         private _tier = _cmd getOrDefault ["tier", "NORM"];
         private _revealVal = switch (_tier) do {
             case "LOW": { 1.6 };

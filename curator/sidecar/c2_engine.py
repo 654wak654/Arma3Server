@@ -28,10 +28,10 @@ from world_model import (
 
 
 RELAY_DELAYS = {
-    "LOW": (45.0, 90.0),
-    "NORM": (25.0, 45.0),
-    "HIGH": (15.0, 20.0),
-    "SUPER": (10.0, 15.0),
+    "LOW": (30.0, 75.0),
+    "NORM": (12.0, 30.0),
+    "HIGH": (5.0, 10.0),
+    "SUPER": (3.0, 6.0),
 }
 
 NOISE_RADIUS_M = {
@@ -415,7 +415,7 @@ class C2Engine:
                 if not rel.delivered and not rel.cancelled and rel.from_gid == g.gid and rel.kind == "acoustic_fire":
                     rel.cancelled = True
             best = max(confirmed, key=lambda p: p["knows"])
-            lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
+            lo, hi = RELAY_DELAYS.get(g.tier, (12.0, 30.0))
             delay = self.rng.uniform(lo, hi)
             place = self.wm.atlas.describe_pos(g.pos[0], g.pos[1]) if self.wm.atlas else ""
             self.last_step_logs.append({
@@ -511,7 +511,7 @@ class C2Engine:
 
         if best_obs is None:
             return
-        lo, hi = RELAY_DELAYS.get(best_obs.tier, (25.0, 45.0))
+        lo, hi = RELAY_DELAYS.get(best_obs.tier, (12.0, 30.0))
         delay = self.rng.uniform(lo, hi)
         rid = self._next_id("blst")
         blast_tag = f"blast_air_crash:{best_reason}" if (is_air_wreck and best_saw) else f"blast_observed:{best_reason}"
@@ -568,7 +568,7 @@ class C2Engine:
         candidates.sort(key=lambda item: (item[0], item[1].gid))
         d, g = candidates[0]
         self._last_acoustic_relay_by_gid[g.gid] = now
-        lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
+        lo, hi = RELAY_DELAYS.get(g.tier, (12.0, 30.0))
         delay = self.rng.uniform(lo, hi)
         rid = self._next_id("acou")
         self.pending_relays[rid] = PendingRelay(

@@ -474,8 +474,8 @@ class CuratorFSM:
             ok, reason = self.c2.can_communicate(fg, tg)
             if not ok:
                 return False, f"relay_no_comms:{reason}"
-            # Initial spotter->HQ delay already elapsed; clamp rebroadcast hop to 5..25s by tier
-            tier_default = {"LOW": 18.0, "NORM": 12.0, "HIGH": 8.0, "SUPER": 5.0}.get(fg.tier, 12.0)
+            # Initial spotter->HQ delay already elapsed; clamp rebroadcast hop to 3..15s by tier
+            tier_default = {"LOW": 10.0, "NORM": 6.0, "HIGH": 4.0, "SUPER": 3.0}.get(fg.tier, 6.0)
             raw_delay = action.get("delay_s")
             try:
                 d_val = float(raw_delay) if (raw_delay is not None and not isinstance(raw_delay, bool)) else tier_default
@@ -483,7 +483,7 @@ class CuratorFSM:
                 d_val = tier_default
             if not math.isfinite(d_val) or d_val <= 0.0:
                 d_val = tier_default
-            action["delay_s"] = round(max(5.0, min(25.0, d_val)), 1)
+            action["delay_s"] = round(max(3.0, min(15.0, d_val)), 1)
 
         elif kind == "fire_signal_flare":
             pos = _safe_pos2(action.get("pos"), self.wm.world_size)

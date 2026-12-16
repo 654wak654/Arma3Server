@@ -179,8 +179,10 @@ TILE_PATH_RE = re.compile(r"^/api/tiles/([a-z0-9_-]{1,64})/(topo|sat|dark|topoda
 class CuratorApp:
     def __init__(
         self,
-        model: str = "gemini-4-hydrogen",
+        model: str = "gemini-4-neon",
         thinking: str = "high",
+        hat_b_model: str | None = None,
+        hat_b_thinking: str | None = None,
         mode: str = "SHADOW",
         token: str = "",
         dry_mock: bool = False,
@@ -198,7 +200,13 @@ class CuratorApp:
         self.picture = self.pipeline.picture
         self.fsm = self.pipeline.fsm
         self.event_log = self.pipeline.event_log
-        self.llm = GeminiCuratorClient(model=model, thinking_level=thinking, dry_mock=dry_mock)
+        self.llm = GeminiCuratorClient(
+            model=model,
+            thinking_level=thinking,
+            hat_b_model=hat_b_model,
+            hat_b_thinking_level=hat_b_thinking,
+            dry_mock=dry_mock,
+        )
         if not self.llm.is_ready:
             self.fsm.mode = "SHADOW"
         self.recorder = OpRecorder(enabled=True)
@@ -621,7 +629,7 @@ class CuratorApp:
                         return True, "rejected"
 
                     age_s = self.wm.mission_time - pr.t
-                    if age_s < -5.0 or age_s > 90.0:
+                    if age_s < -5.0 or age_s > 120.0:
                         pr.status = "rejected"
                         pr.guardrail_ok = False
                         pr.guardrail_reason = f"expired_card:{int(max(0.0, age_s))}s"
@@ -643,7 +651,7 @@ class CuratorApp:
                         return False, reason
 
                     pr.status = "approved"
-                    pr.action_id = self._dispatch_action_locked(pr.action, pr.snapshot_id, pr.t, max_age=95)
+                    pr.action_id = self._dispatch_action_locked(pr.action, pr.snapshot_id, pr.t, max_age=125)
                     self.recorder.write("proposal_decision", self.wm.mission_time, {"proposal_id": prop_id, "approved": True, "by": author})
                     self.broadcast_sse("state", self.ui_state())
                     return True, "approved"
@@ -1010,8 +1018,19 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                 with app.lock:
                     app.llm.model = model
                     app.llm.thinking_level = thinking
+                    if "hat_b_model" in body:
+                        app.llm.hat_b_model = str(body.get("hat_b_model") or "").strip() or "gemini-4-hydrogen"
+                    if "hat_b_thinking" in body:
+                        app.llm.hat_b_thinking_level = str(body.get("hat_b_thinking") or "").strip() or "high"
+                    res = {
+                        "ok": True,
+                        "model": app.llm.model,
+                        "thinking": app.llm.thinking_level,
+                        "hat_b_model": app.llm.hat_b_model,
+                        "hat_b_thinking": app.llm.hat_b_thinking_level,
+                    }
                 app.broadcast_sse("state", app.ui_state())
-                self._send_json(200, {"ok": True, "model": model, "thinking": thinking})
+                self._send_json(200, res)
                 return
 
             if path == "/api/note":
@@ -1058,8 +1077,10 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=int(os.environ.get("CURATOR_PORT", "18770")))
     ap.add_argument("--ingest-host", default=os.environ.get("CURATOR_INGEST_BIND", "127.0.0.1"))
     ap.add_argument("--ingest-port", type=int, default=int(os.environ.get("CURATOR_INGEST_PORT", "18771")))
-    ap.add_argument("--model", default=os.environ.get("CURATOR_MODEL", "gemini-4-hydrogen"))
+    ap.add_argument("--model", default=os.environ.get("CURATOR_MODEL", "gemini-4-neon"))
     ap.add_argument("--thinking", default=os.environ.get("CURATOR_THINKING", "high"))
+    ap.add_argument("--hat-b-model", default=os.environ.get("CURATOR_HAT_B_MODEL", "gemini-4-hydrogen"))
+    ap.add_argument("--hat-b-thinking", default=os.environ.get("CURATOR_HAT_B_THINKING", "high"))
     ap.add_argument("--mode", default=os.environ.get("CURATOR_MODE", "SHADOW"))
     ap.add_argument("--token", default=os.environ.get("MCO_CURATOR_TOKEN", ""))
     ap.add_argument("--dry-mock", action="store_true", help="Run deterministic mock brain instead of calling Gemini API")
@@ -1075,6 +1096,8 @@ def main() -> int:
     app = CuratorApp(
         model=args.model,
         thinking=args.thinking,
+        hat_b_model=args.hat_b_model,
+        hat_b_thinking=args.hat_b_thinking,
         mode=args.mode.upper(),
         token=token,
         dry_mock=args.dry_mock,
@@ -1086,7 +1109,7 @@ def main() -> int:
     ingest_thread.start()
     print(
         f"[MCO CURATOR] UI on http://{args.host}:{args.port} | Ingest on http://{args.ingest_host}:{args.ingest_port} "
-        f"(mode={app.fsm.mode}, model={app.llm.model}/{app.llm.thinking_level})",
+        f"(mode={app.fsm.mode}, model=A:{app.llm.model}/{app.llm.thinking_level}, B:{app.llm.hat_b_model}/{app.llm.hat_b_thinking_level})",
         flush=True,
     )
     def _on_sigterm(_signum: int, _frame: Any) -> None:
