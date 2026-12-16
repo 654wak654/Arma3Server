@@ -82,19 +82,8 @@ def run_replay(
 
             raw_packets += 1
             kind = data.get("k", "")
-            pkt_ep = str(data.get("ep") or ((data.get("meta") or {}).get("epoch") if kind == "scan_meta" else "") or "")
-            if kind == "scan_meta":
-                is_resync = bool(data.get("resync", False))
-                epoch_changed = bool(pkt_ep and pipe.wm.epoch and pkt_ep != pipe.wm.epoch)
-                if (not is_resync) or epoch_changed:
-                    use_seed = seed if seed is not None else recorded_seed
-                    pipe.reset_for_epoch(
-                        epoch=pkt_ep or pipe.wm.epoch,
-                        world=str(data.get("world", "Altis")),
-                        seed=use_seed,
-                    )
-            elif pkt_ep and pipe.wm.epoch and pkt_ep != pipe.wm.epoch:
-                pipe.reset_for_epoch(epoch=pkt_ep, world=pipe.wm.world, seed=seed)
+            use_seed = seed if seed is not None else recorded_seed
+            pipe.sync_epoch_for_packet(data, seed=use_seed)
 
             emit("raw_packet", float(data.get("t", pipe.wm.mission_time)), data)
             if kind == "action_audit":
@@ -145,7 +134,7 @@ def run_replay(
                         mode_override="REPLAY",
                     )
                     for pr in created:
-                        emit("proposal", t_snap, {"proposal": asdict(pr), "prompt": payload, "usage": usage})
+                        emit("proposal", t_snap, {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": usage})
                         decision_stream.append({
                             "k": "prop",
                             "hat": hat,

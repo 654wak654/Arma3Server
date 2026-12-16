@@ -15,6 +15,7 @@ import gzip
 import json
 import math
 import os
+import struct
 import sys
 import time
 import urllib.error
@@ -97,7 +98,7 @@ def rdp_simplify(pts: list[tuple[float, float]], eps: float) -> list[tuple[float
 def extract_heightmap(bridge: BridgeClient, world_size: int, step: int) -> tuple[int, int, list[int]]:
     nx = (world_size // step) + 1
     ny = (world_size // step) + 1
-    print(f"[1/5] Extracting elevation grid ({nx}x{ny} @ {step}m)...", flush=True)
+    print(f"[1/8] Extracting elevation grid ({nx}x{ny} @ {step}m)...", flush=True)
     elev: list[int] = [0] * (nx * ny)
     rows_per_batch = 16
     t0 = time.time()
@@ -123,7 +124,7 @@ def extract_heightmap(bridge: BridgeClient, world_size: int, step: int) -> tuple
 
 
 def extract_locations(bridge: BridgeClient, world_size: int) -> list[list[Any]]:
-    print("[2/5] Extracting named locations...", flush=True)
+    print("[2/8] Extracting named locations...", flush=True)
     mid = world_size / 2.0
     rad = math.ceil(world_size * 0.75)
     sqf = f"""
@@ -157,14 +158,11 @@ def extract_locations(bridge: BridgeClient, world_size: int) -> list[list[Any]]:
     return locs
 
 
-def extract_roads(bridge: BridgeClient, world_size: int, nx: int, ny: int, step: int, elev: list[int]) -> tuple[list[list[Any]], list[list[Any]]]:
-    print("[3/5] Extracting road graph (tiled nearRoads 720m over land tiles)...", flush=True)
-    tile = 1000
+def _build_land_tiles(world_size: int, nx: int, ny: int, step: int, elev: list[int], tile: int = 1000) -> tuple[list[tuple[int, int]], int]:
     n_tiles = math.ceil(world_size / tile)
     land_tiles: list[tuple[int, int]] = []
     for ty in range(n_tiles):
         for tx in range(n_tiles):
-            # Check if any sample inside/around this 1 km tile is above -2 m
             has_land = False
             x_start = max(0, (tx * tile - 100) // step)
             x_end = min(nx - 1, ((tx + 1) * tile + 100) // step)
@@ -180,8 +178,13 @@ def extract_roads(bridge: BridgeClient, world_size: int, nx: int, ny: int, step:
                     break
             if has_land:
                 land_tiles.append((tx * tile + tile // 2, ty * tile + tile // 2))
+    return land_tiles, n_tiles * n_tiles
 
-    print(f"    scanning {len(land_tiles)} land tiles (skipped {n_tiles * n_tiles - len(land_tiles)} sea tiles)...", flush=True)
+
+def extract_roads(bridge: BridgeClient, world_size: int, nx: int, ny: int, step: int, elev: list[int]) -> tuple[list[list[Any]], list[list[Any]], list[tuple[int, int]]]:
+    print("[3/8] Extracting road graph (tiled nearRoads 720m over land tiles)...", flush=True)
+    land_tiles, total_tiles = _build_land_tiles(world_size, nx, ny, step, elev)
+    print(f"    scanning {len(land_tiles)} land tiles (skipped {total_tiles - len(land_tiles)} sea tiles)...", flush=True)
 
     # node_id -> (x, y, type_int, is_bridge, neighbors_list)
     type_map = {"MAIN ROAD": 0, "ROAD": 1, "TRACK": 2, "TRAIL": 3}
@@ -294,7 +297,98 @@ def extract_roads(bridge: BridgeClient, world_size: int, nx: int, ny: int, step:
             bridge_clusters.append([bx, by, bt])
 
     print(f"    simplified {len(nodes)} segments -> {len(polylines)} polylines, {len(bridge_clusters)} bridges", flush=True)
-    return polylines, bridge_clusters
+    return polylines, bridge_clusters, land_tiles
+
+
+def extract_landmarks(bridge: BridgeClient, land_tiles: list[tuple[int, int]]) -> list[list[Any]]:
+    print(f"[4/8] Extracting tactical landmarks (towers, radars, bunkers, helipads, ports over {len(land_tiles)} land tiles)...", flush=True)
+    raw_marks: list[tuple[str, int, int, int]] = []
+    seen_ids: set[str] = set()
+    t0 = time.time()
+    tiles_per_batch = 15
+    for b in range(0, len(land_tiles), tiles_per_batch):
+        chunk = land_tiles[b : b + tiles_per_batch]
+        centers_sqf = "[" + ",".join(f"[{cx},{cy},0]" for cx, cy in chunk) + "]"
+        sqf = f"""
+        private _seen = createHashMap;
+        private _out = [];
+        private _add = {{
+            params ["_obj", "_tag"];
+            private _k = str _obj;
+            if (_k in _seen) exitWith {{}};
+            _seen set [_k, true];
+            private _p = getPosASL _obj;
+            _out pushBack [_k, _tag, round (_p select 0), round (_p select 1), round (_p select 2)];
+        }};
+        private _specTypes = [
+            ["BUNKER", "bunker"],
+            ["FORTRESS", "fortress"],
+            ["TRANSMITTER", "radio_tower"],
+            ["FUELSTATION", "fuel"],
+            ["HOSPITAL", "hospital"],
+            ["LIGHTHOUSE", "lighthouse"],
+            ["WATERTOWER", "watertower"],
+            ["QUAY", "port"]
+        ];
+        {{
+            private _c = _x;
+            {{
+                _x params ["_tType", "_tag"];
+                {{ [_x, _tag] call _add; }} forEach (nearestTerrainObjects [_c, [_tType], 720, false, true]);
+            }} forEach _specTypes;
+            {{
+                private _cl = toLowerANSI (typeOf _x);
+                if (_cl != "") then {{
+                    private _tag = "";
+                    if ("cargo_tower" in _cl || {{ "cargo_patrol" in _cl }} || {{ "watchtower" in _cl }} || {{ "airport_tower" in _cl }}) then {{
+                        _tag = "watchtower";
+                    }} else {{
+                        if ("radar" in _cl) then {{
+                            _tag = "radar";
+                        }} else {{
+                            if ("ttower" in _cl || {{ "communication" in _cl }}) then {{
+                                _tag = "radio_tower";
+                            }} else {{
+                                if ("helipad" in _cl) then {{
+                                    _tag = "helipad";
+                                }} else {{
+                                    if ("barracks" in _cl || {{ "miloffices" in _cl }} || {{ "cargo_hq" in _cl }}) then {{
+                                        _tag = "barracks";
+                                    }} else {{
+                                        if ("spp_tower" in _cl || {{ "dp_mainfactory" in _cl }}) then {{
+                                            _tag = "industrial";
+                                        }};
+                                    }};
+                                }};
+                            }};
+                        }};
+                    }};
+                    if (_tag != "") then {{ [_x, _tag] call _add; }};
+                }};
+            }} forEach (nearestTerrainObjects [_c, ["BUILDING", "HOUSE"], 720, false, true]);
+        }} forEach {centers_sqf};
+        toJSON _out
+        """
+        rows = bridge.exec_json(sqf, timeout_ms=45000)
+        for oid, tag, lx, ly, lz in rows:
+            if oid not in seen_ids:
+                seen_ids.add(oid)
+                raw_marks.append((str(tag), int(lx), int(ly), int(lz)))
+        if (b // tiles_per_batch) % 10 == 0 or b + tiles_per_batch >= len(land_tiles):
+            print(f"    tiles {min(b + tiles_per_batch, len(land_tiles))}/{len(land_tiles)} -> {len(raw_marks)} raw landmarks ({time.time() - t0:.1f}s)", flush=True)
+
+    # Cluster nearby identical landmark types within 140m to keep atlas compact
+    clustered: list[list[Any]] = []
+    for tag, lx, ly, lz in raw_marks:
+        merged = False
+        for c in clustered:
+            if c[0] == tag and math.hypot(c[1] - lx, c[2] - ly) < 140.0:
+                merged = True
+                break
+        if not merged:
+            clustered.append([tag, lx, ly, lz])
+    print(f"    clustered {len(raw_marks)} -> {len(clustered)} tactical landmarks", flush=True)
+    return clustered
 
 
 def extract_landcover(bridge: BridgeClient, world_size: int, nx: int, ny: int, step: int, elev: list[int]) -> tuple[int, int, int, bytes, bytes]:
@@ -314,7 +408,7 @@ def extract_landcover(bridge: BridgeClient, world_size: int, nx: int, ny: int, s
             if elev[gy * nx + gx] > 0:
                 land_cells.append((ix, iy, wx, wy))
 
-    print(f"[4/5] Extracting land-cover grid ({lc_nx}x{lc_ny} @ {lc_step}m, {len(land_cells)} land cells)...", flush=True)
+    print(f"[5/8] Extracting land-cover grid ({lc_nx}x{lc_ny} @ {lc_step}m, {len(land_cells)} land cells)...", flush=True)
     t0 = time.time()
     batch_size = 80
     for b in range(0, len(land_cells), batch_size):
@@ -340,8 +434,125 @@ def extract_landcover(bridge: BridgeClient, world_size: int, nx: int, ny: int, s
     return lc_step, lc_nx, lc_ny, bytes(trees), bytes(houses)
 
 
+def extract_buildings(bridge: BridgeClient, land_tiles: list[tuple[int, int]]) -> tuple[int, bytes]:
+    print(f"[6/8] Extracting rotated building footprints over {len(land_tiles)} land tiles...", flush=True)
+    seen: dict[str, tuple[int, int, int, int, int, int]] = {}
+    t0 = time.time()
+    tiles_per_batch = 8
+    for b in range(0, len(land_tiles), tiles_per_batch):
+        chunk = land_tiles[b : b + tiles_per_batch]
+        centers_sqf = "[" + ",".join(f"[{cx},{cy},0]" for cx, cy in chunk) + "]"
+        sqf = f"""
+        private _seen = createHashMap;
+        private _out = [];
+        private _types = ["HOUSE", "BUILDING", "CHURCH", "CHAPEL", "FUELSTATION", "HOSPITAL", "FORTRESS", "BUNKER", "RUIN", "QUAY"];
+        {{
+            private _objs = nearestTerrainObjects [_x, _types, 720, false, true];
+            {{
+                private _id = str _x;
+                if !(_id in _seen) then {{
+                    _seen set [_id, true];
+                    private _bb = boundingBoxReal _x;
+                    _bb params ["_b0", "_b1"];
+                    private _w = round (((_b1 select 0) - (_b0 select 0)) max 0);
+                    private _l = round (((_b1 select 1) - (_b0 select 1)) max 0);
+                    if (_w >= 3 || {{ _l >= 3 }}) then {{
+                        private _p = getPosATL _x;
+                        private _px = (round (_p select 0)) max 0 min 65535;
+                        private _py = (round (_p select 1)) max 0 min 65535;
+                        private _d = (((round (getDir _x)) mod 180) + 180) mod 180;
+                        private _cl = toLowerANSI (typeOf _x);
+                        private _kd = 0;
+                        if ("bunker" in _cl || {{ "barracks" in _cl }} || {{ "cargo_hq" in _cl }} || {{ "cargo_house" in _cl }} || {{ "cargo_patrol" in _cl }} || {{ "cargo_tower" in _cl }} || {{ "miloffices" in _cl }} || {{ "radar" in _cl }} || {{ "fortress" in _cl }}) then {{
+                            _kd = 1;
+                        }} else {{
+                            if ("factory" in _cl || {{ "warehouse" in _cl }} || {{ "shed_big" in _cl }} || {{ "spp_" in _cl }} || {{ "dp_" in _cl }} || {{ "fuel" in _cl }} || {{ "hangar" in _cl }} || {{ "silo" in _cl }}) then {{
+                                _kd = 2;
+                            }} else {{
+                                if ("church" in _cl || {{ "chapel" in _cl }} || {{ "hospital" in _cl }} || {{ "lighthouse" in _cl }} || {{ "airport_tower" in _cl }} || {{ "watertower" in _cl }}) then {{
+                                    _kd = 3;
+                                }} else {{
+                                    if ("ruin" in _cl || {{ "pier" in _cl }} || {{ "quay" in _cl }} || {{ "jetty" in _cl }}) then {{
+                                        _kd = 4;
+                                    }};
+                                }};
+                            }};
+                        }};
+                        _out pushBack [_id, _px, _py, (_w max 2 min 250), (_l max 2 min 250), _d, _kd];
+                    }};
+                }};
+            }} forEach _objs;
+        }} forEach {centers_sqf};
+        toJSON _out
+        """
+        rows = bridge.exec_json(sqf, timeout_ms=45000)
+        for oid, bx, by, bw, bl, bd, bkind in rows:
+            if oid not in seen:
+                seen[oid] = (int(bx), int(by), int(bw), int(bl), int(bd), int(bkind))
+        if (b // tiles_per_batch) % 10 == 0 or b + tiles_per_batch >= len(land_tiles):
+            print(f"    tiles {min(b + tiles_per_batch, len(land_tiles))}/{len(land_tiles)} -> {len(seen)} buildings ({time.time() - t0:.1f}s)", flush=True)
+
+    ordered = sorted(seen.values(), key=lambda r: (r[1] >> 8, r[0] >> 8, r[0], r[1]))
+    buf = bytearray(len(ordered) * 8)
+    for i, (bx, by, bw, bl, bd, bkind) in enumerate(ordered):
+        struct.pack_into("<HHBBBB", buf, i * 8, bx, by, bw, bl, bd, bkind)
+    print(f"    packed {len(ordered)} buildings ({len(buf):,} bytes raw)", flush=True)
+    return len(ordered), bytes(buf)
+
+
+def extract_forest_grid(
+    bridge: BridgeClient,
+    nx: int,
+    ny: int,
+    step: int,
+    land_tiles: list[tuple[int, int]],
+) -> bytes:
+    print(f"[7/8] Extracting {step}m forest density raster ({nx}x{ny}) over {len(land_tiles)} land tiles...", flush=True)
+    grid = bytearray(nx * ny)
+    t0 = time.time()
+    tiles_per_batch = 6
+    for b in range(0, len(land_tiles), tiles_per_batch):
+        chunk = land_tiles[b : b + tiles_per_batch]
+        centers_sqf = "[" + ",".join(f"[{cx},{cy}]" for cx, cy in chunk) + "]"
+        sqf = f"""
+        private _bins = createHashMap;
+        {{
+            _x params ["_cx", "_cy"];
+            private _x0 = _cx - 500;
+            private _x1 = _cx + 500;
+            private _y0 = _cy - 500;
+            private _y1 = _cy + 500;
+            private _trees = nearestTerrainObjects [[_cx, _cy, 0], ["TREE", "SMALL TREE", "FOREST"], 710, false, true];
+            {{
+                private _p = getPosATL _x;
+                private _px = _p select 0;
+                private _py = _p select 1;
+                if (_px >= _x0 && {{ _px < _x1 }} && {{ _py >= _y0 }} && {{ _py < _y1 }}) then {{
+                    private _ix = (floor (_px / {step})) max 0 min {nx - 1};
+                    private _iy = (floor (_py / {step})) max 0 min {ny - 1};
+                    private _k = _iy * {nx} + _ix;
+                    _bins set [_k, (_bins getOrDefault [_k, 0]) + 1];
+                }};
+            }} forEach _trees;
+        }} forEach {centers_sqf};
+        private _out = [];
+        {{ _out pushBack [_x, (_y min 255)]; }} forEach _bins;
+        toJSON _out
+        """
+        rows = bridge.exec_json(sqf, timeout_ms=45000)
+        for cell_idx, cnt in rows:
+            idx = int(cell_idx)
+            if 0 <= idx < len(grid):
+                grid[idx] = min(255, grid[idx] + int(cnt))
+        if (b // tiles_per_batch) % 10 == 0 or b + tiles_per_batch >= len(land_tiles):
+            print(f"    tiles {min(b + tiles_per_batch, len(land_tiles))}/{len(land_tiles)} ({time.time() - t0:.1f}s)", flush=True)
+    nonzero = sum(1 for v in grid if v > 0)
+    print(f"    forest raster populated: {nonzero:,} wooded {step}m cells", flush=True)
+    return bytes(grid)
+
+
 def extract_modpack(bridge: BridgeClient) -> dict[str, Any]:
-    print("[5/5] Extracting static MCo modpack catalog (factions, vehicles, radios)...", flush=True)
+    print("[8/8] Extracting static MCo modpack catalog (factions, vehicles, traits, radios)...", flush=True)
     sqf = """
     private _factions = createHashMap;
     private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
@@ -364,8 +575,10 @@ def extract_modpack(bridge: BridgeClient) -> dict[str, Any]:
         ]];
     } forEach ("true" configClasses (configFile >> "CfgFactionClasses"));
 
+    private _horns = ["carhorn", "truckhorn", "truckhorn2", "truckhorn3", "sportcarhorn", "minigunhorn", "fakehorn", "bikecarhorn"];
     private _lrPacks = [];
     private _vehCats = createHashMap;
+    private _vehTraits = createHashMap;
     {
         private _cn = configName _x;
         if (getNumber (_x >> "isBackpack") == 1) then {
@@ -387,7 +600,88 @@ def extract_modpack(bridge: BridgeClient) -> dict[str, Any]:
                     else { if (_hasTurret) then { _cat = "ARMED_TECH"; }
                     else { _cat = "TRANSPORT"; }; };
                 }; }; }; }; }; };
-                if (_cat != "") then { _vehCats set [_cn, _cat]; };
+                if (_cat != "") then {
+                    _vehCats set [_cn, _cat];
+
+                    private _tr = createHashMap;
+                    private _hasAt = false;
+                    private _hasAa = (_cat == "STATIC_AA") || { "zu23" in (toLowerANSI _cn) } || { "shilka" in (toLowerANSI _cn) } || { "tigris" in (toLowerANSI _cn) } || { "cheetah" in (toLowerANSI _cn) } || { "tunguska" in (toLowerANSI _cn) };
+                    private _hasTi = false;
+                    private _allWpns = [];
+                    private _allMags = [];
+                    if !(_cat in ["UNARMED_CIV", "TRANSPORT"]) then {
+                        private _turrets = ("getNumber (_x >> 'isPersonTurret') == 0" configClasses (_x >> "Turrets"));
+                        _allWpns = (getArray (_x >> "weapons")) select { !(toLowerANSI _x in _horns) };
+                        _allMags = getArray (_x >> "magazines");
+                        {
+                            private _tCfg = _x;
+                            _allWpns append ((getArray (_tCfg >> "weapons")) select { !(toLowerANSI _x in _horns) });
+                            _allMags append (getArray (_tCfg >> "magazines"));
+                            private _vm = (getArray (_tCfg >> "visionMode")) + (getArray (_tCfg >> "OpticsIn" >> "Wide" >> "visionMode")) + (getArray (_tCfg >> "OpticsIn" >> "Narrow" >> "visionMode")) + (getArray (_tCfg >> "ViewOptics" >> "visionMode"));
+                            if ((_vm findIf { toLowerANSI _x == "ti" }) >= 0) then { _hasTi = true; };
+                        } forEach _turrets;
+
+                        if (_cat != "STATIC_MORTAR") then {
+                            {
+                                private _wCfg = configFile >> "CfgWeapons" >> _x;
+                                if (isClass _wCfg) then {
+                                    private _wl = toLowerANSI _x;
+                                    if ("zu23" in _wl || { "2a38" in _wl } || { "igla" in _wl } || { "stinger" in _wl } || { "titan_aa" in _wl } || { "aa_" in _wl }) then { _hasAa = true; };
+                                    if (_x isKindOf ["MissileLauncher", configFile >> "CfgWeapons"] || { _x isKindOf ["RocketPods", configFile >> "CfgWeapons"] } || { "atgm" in _wl } || { "tow" in _wl } || { "spg9" in _wl } || { "metis" in _wl } || { "kornet" in _wl } || { "konkurs" in _wl } || { "cannon" in _wl }) then {
+                                        if !("smoke" in _wl || { "flare" in _wl } || { "cm" in _wl }) then { _hasAt = true; };
+                                    };
+                                };
+                            } forEach _allWpns;
+
+                            {
+                                private _mCfg = configFile >> "CfgMagazines" >> _x;
+                                private _aName = getText (_mCfg >> "ammo");
+                                private _aCfg = configFile >> "CfgAmmo" >> _aName;
+                                if (isClass _aCfg) then {
+                                    private _airLock = getNumber (_aCfg >> "airLock");
+                                    private _hit = getNumber (_aCfg >> "hit");
+                                    if (_airLock >= 2) then { _hasAa = true; };
+                                    if (_hit >= 150 && { _airLock < 2 } && { !(_aName isKindOf "SmokeShell") }) then { _hasAt = true; };
+                                };
+                            } forEach _allMags;
+                        };
+                    };
+
+                    if (_hasAt) then { _tr set ["at", true]; };
+                    if (_hasAa) then { _tr set ["aa", true]; };
+                    if (_hasTi) then { _tr set ["ti", true]; };
+                    private _seats = getNumber (_x >> "transportSoldier");
+                    if (_seats >= 2) then { _tr set ["seats", _seats]; };
+                    if (getNumber (_x >> "canFloat") == 1) then { _tr set ["amphib", true]; };
+
+                    if (_cat == "STATIC_MORTAR") then {
+                        private _v0 = 0;
+                        {
+                            private _is = getNumber (configFile >> "CfgMagazines" >> _x >> "initSpeed");
+                            if (_is > _v0) then { _v0 = _is; };
+                        } forEach _allMags;
+                        private _minC = 99;
+                        private _maxC = 0;
+                        {
+                            private _wCfg = configFile >> "CfgWeapons" >> _x;
+                            {
+                                private _ch = getNumber (_wCfg >> _x >> "artilleryCharge");
+                                if (_ch > 0) then {
+                                    if (_ch < _minC) then { _minC = _ch; };
+                                    if (_ch > _maxC) then { _maxC = _ch; };
+                                };
+                            } forEach (getArray (_wCfg >> "modes"));
+                        } forEach _allWpns;
+                        if (_v0 > 0 && { _maxC > 0 }) then {
+                            if (_minC > _maxC) then { _minC = _maxC; };
+                            private _minR = round (((_v0 * _minC) ^ 2) * 0.17 / 9.81);
+                            private _maxR = round (((_v0 * _maxC) ^ 2) / 9.81);
+                            _tr set ["mortar_range", [_minR max 50, _maxR max 500]];
+                        };
+                    };
+
+                    if (count _tr > 0) then { _vehTraits set [_cn, _tr]; };
+                };
             };
         };
     } forEach ("true" configClasses (configFile >> "CfgVehicles"));
@@ -396,12 +690,13 @@ def extract_modpack(bridge: BridgeClient) -> dict[str, Any]:
         ["extracted_world", worldName],
         ["factions", _factions],
         ["lr_backpacks", _lrPacks],
-        ["vehicles", _vehCats]
+        ["vehicles", _vehCats],
+        ["vehicle_traits", _vehTraits]
     ])
     """
-    catalog = bridge.exec_json(sqf, timeout_ms=45000)
+    catalog = bridge.exec_json(sqf, timeout_ms=60000)
     print(
-        f"    factions={len(catalog['factions'])}, lr_backpacks={len(catalog['lr_backpacks'])}, vehicles={len(catalog['vehicles'])}",
+        f"    factions={len(catalog['factions'])}, lr_backpacks={len(catalog['lr_backpacks'])}, vehicles={len(catalog['vehicles'])}, vehicle_traits={len(catalog.get('vehicle_traits', {}))}",
         flush=True,
     )
     return catalog
@@ -442,15 +737,18 @@ def main() -> int:
 
     nx, ny, elev = extract_heightmap(bridge, world_size, step)
     locs = extract_locations(bridge, world_size)
-    roads, bridges = extract_roads(bridge, world_size, nx, ny, step, elev)
+    roads, bridges, land_tiles = extract_roads(bridge, world_size, nx, ny, step, elev)
+    landmarks = extract_landmarks(bridge, land_tiles)
     lc_step, lc_nx, lc_ny, trees_bytes, houses_bytes = extract_landcover(bridge, world_size, nx, ny, step, elev)
+    bldg_count, bldg_bytes = extract_buildings(bridge, land_tiles)
+    forest_bytes = extract_forest_grid(bridge, nx, ny, step, land_tiles)
 
     elev_arr = array.array("h", elev)
     if sys.byteorder != "little":
         elev_arr.byteswap()
 
     atlas = {
-        "schema": 1,
+        "schema": 3,
         "world": world,
         "worldSize": world_size,
         "grid": {
@@ -458,10 +756,18 @@ def main() -> int:
             "nx": nx,
             "ny": ny,
             "elev_i16_b64": base64.b64encode(elev_arr.tobytes()).decode("ascii"),
+            "forest_u8_b64": base64.b64encode(forest_bytes).decode("ascii"),
         },
         "locations": locs,
         "roads": roads,
         "bridges": bridges,
+        "landmarks": landmarks,
+        "buildings": {
+            "count": bldg_count,
+            "stride": 8,
+            "format": "HHBBBB",
+            "data_b64": base64.b64encode(bldg_bytes).decode("ascii"),
+        },
         "landcover": {
             "step": lc_step,
             "nx": lc_nx,
@@ -476,11 +782,22 @@ def main() -> int:
     atomic_write_bytes(map_path, gz_bytes)
     print(f"Saved Island Atlas: {map_path} ({len(gz_bytes):,} bytes gzipped)", flush=True)
 
+    debrief_dir = ROOT_DIR.parent.parent / "taf" / "debrief"
+    if debrief_dir.is_dir():
+        deb_map = debrief_dir / "maps" / f"{world.lower()}.json.gz"
+        atomic_write_bytes(deb_map, gz_bytes)
+        print(f"Synced Island Atlas to Debrief Studio: {deb_map}", flush=True)
+
     if not args.skip_modpack:
         catalog = extract_modpack(bridge)
+        modpack_bytes = json.dumps(catalog, separators=(",", ":")).encode("utf-8")
         modpack_path = DATA_DIR / "modpack.json"
-        atomic_write_bytes(modpack_path, json.dumps(catalog, separators=(",", ":")).encode("utf-8"))
+        atomic_write_bytes(modpack_path, modpack_bytes)
         print(f"Saved Modpack Catalog: {modpack_path} ({modpack_path.stat().st_size:,} bytes)", flush=True)
+        if debrief_dir.is_dir():
+            deb_mp = debrief_dir / "data" / "modpack.json"
+            atomic_write_bytes(deb_mp, modpack_bytes)
+            print(f"Synced Modpack Catalog to Debrief Studio: {deb_mp}", flush=True)
 
     return 0
 

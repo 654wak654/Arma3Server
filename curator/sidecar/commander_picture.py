@@ -16,9 +16,19 @@ import math
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from atlas import bearing_str
+from world_model import (
+    ENEMY_SIDES,
+    JUMPINESS_DECAY_STEPS,
+    JUMPINESS_ORDER,
+    compute_cohesion,
+    sector_leash_m,
+)
+
 if TYPE_CHECKING:
+    from atlas import IslandAtlas, ModpackCatalog
     from c2_engine import C2Engine, CommanderIntelItem
-    from world_model import GroupState, WorldModel
+    from world_model import WorldModel
 
 
 @dataclass
@@ -32,8 +42,16 @@ class BelievedGroup:
     start_count: int
     believed_eff: int
     believed_pos: list[int]
+    start_pos: list[int] = field(default_factory=lambda: [0, 0])
     veh: str = ""
+    veh_cls: str = ""
     tactic: str = "AWARE"
+    has_nvg: bool = False
+    has_at: bool = False
+    veh_can_move: bool = True
+    veh_can_fire: bool = True
+    mortar_ammo: int = -1
+    ordered_pos: list[int] | None = None
     last_report_t: float = 0.0
     last_order_time: float = -999.0
     status: str = "ACTIVE"  # ACTIVE | NO_RESPONSE | UNKNOWN
@@ -49,6 +67,10 @@ class BelievedSite:
     terrain: str
     faction: str
     tier: str
+    road: str = ""
+    landmarks: list[str] = field(default_factory=list)
+    high_ground: dict[str, Any] | None = None
+    assets: list[str] = field(default_factory=list)
     gids: list[int] = field(default_factory=list)
     start_strength: int = 0
     believed_strength: int = 0
@@ -62,6 +84,8 @@ class BelievedSite:
 class CommanderPicture:
     def __init__(self) -> None:
         self.world: str = "Altis"
+        self.atlas: IslandAtlas | None = None
+        self.catalog: ModpackCatalog | None = None
         self.sites: dict[str, BelievedSite] = {}
         self.groups: dict[int, BelievedGroup] = {}
         self.intel_log: list[dict[str, Any]] = []
@@ -70,15 +94,48 @@ class CommanderPicture:
 
     def reset(self, world: str = "Altis") -> None:
         self.world = world
+        self.atlas = None
         self.sites.clear()
         self.groups.clear()
         self.intel_log.clear()
         self.qrf_waves_reported = 0
         self._reported_qrf_gids.clear()
 
+    def _summarize_site_assets(self, wm: WorldModel, sx: float, sy: float) -> list[str]:
+        if not wm.assets:
+            return []
+        counts: dict[str, int] = {}
+        for row in wm.assets:
+            if not isinstance(row, (list, tuple)) or len(row) < 5:
+                continue
+            cls_name = str(row[0])
+            apos = row[1]
+            crew_cnt = int(row[2])
+            dmg = float(row[4])
+            if dmg >= 0.85 or not isinstance(apos, (list, tuple)) or len(apos) < 2:
+                continue
+            if math.hypot(float(apos[0]) - sx, float(apos[1]) - sy) > 220.0:
+                continue
+            cl = cls_name.lower()
+            if cl.startswith(("b_", "mco_heli_", "mco_fob", "rhsusf_")):
+                continue
+            vcat = wm.catalog.vehicle_category(cls_name)
+            if vcat in ("UNARMED_CIV", ""):
+                continue
+            if crew_cnt == 0:
+                lbl = f"empty {vcat}"
+            elif vcat in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG", "ARMORED_LR", "ARMED_TECH"):
+                lbl = vcat
+            else:
+                continue
+            counts[lbl] = counts.get(lbl, 0) + 1
+        return [f"{n}x {lbl}" for lbl, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]]
+
     def sync_from_scan(self, wm: WorldModel, c2: C2Engine, is_resync: bool = False) -> None:
         """Initialize HQ's baseline OOB from scan_done (never leaks silent wipes on resync)."""
         self.world = wm.world
+        self.atlas = wm.atlas
+        self.catalog = wm.catalog
         now = wm.mission_time
         if not is_resync:
             self.sites.clear()
@@ -88,7 +145,7 @@ class CommanderPicture:
             self._reported_qrf_gids.clear()
 
         for g in wm.groups.values():
-            if g.side not in ("EAST", "GUER", "INDEP") or g.start_count <= 0:
+            if g.side not in ENEMY_SIDES or g.start_count <= 0:
                 continue
             has_comms = c2.can_receive_order(g)
             if is_resync and g.gid in self.groups:
@@ -100,6 +157,14 @@ class CommanderPicture:
                     bg.believed_pos = [int(round(g.pos[0])), int(round(g.pos[1]))]
                     bg.radio = g.radio_tier
                     bg.tactic = g.lambs_tactic or g.lambs_task or g.behaviour
+                    bg.veh = g.veh_cat or g.veh_cls
+                    bg.veh_cls = g.veh_cls
+                    bg.has_nvg = g.has_nvg
+                    bg.has_at = g.has_at
+                    bg.veh_can_move = g.veh_can_move
+                    bg.veh_can_fire = g.veh_can_fire
+                    bg.mortar_ammo = g.mortar_ammo
+                    bg.ordered_pos = None
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
                     bg.believed_orderable = g.radio_tier in ("SR", "LR")
@@ -128,8 +193,15 @@ class CommanderPicture:
                 start_count=g.start_count,
                 believed_eff=eff,
                 believed_pos=pos2,
+                start_pos=[int(round(g.start_pos[0])), int(round(g.start_pos[1]))],
                 veh=g.veh_cat or g.veh_cls,
+                veh_cls=g.veh_cls,
                 tactic=tactic,
+                has_nvg=g.has_nvg,
+                has_at=g.has_at,
+                veh_can_move=True if (is_resync and not has_comms) else g.veh_can_move,
+                veh_can_fire=True if (is_resync and not has_comms) else g.veh_can_fire,
+                mortar_ammo=-1 if (is_resync and not has_comms) else g.mortar_ammo,
                 last_report_t=now,
                 last_order_time=g.last_order_time,
                 status=status,
@@ -145,6 +217,10 @@ class CommanderPicture:
                 self._recompute_site(bs)
                 continue
             lc = wm.atlas.landcover_summary(sc.pos[0], sc.pos[1]) if wm.atlas else ""
+            rd = wm.atlas.road_summary(sc.pos[0], sc.pos[1]) if wm.atlas else ""
+            lms = wm.atlas.nearby_landmarks(sc.pos[0], sc.pos[1]) if wm.atlas else []
+            hg = wm.atlas.nearest_high_ground(sc.pos[0], sc.pos[1]) if wm.atlas else None
+            site_assets = self._summarize_site_assets(wm, sc.pos[0], sc.pos[1])
             bs = BelievedSite(
                 site_id=sid,
                 name=sc.name,
@@ -152,6 +228,10 @@ class CommanderPicture:
                 terrain=lc,
                 faction=sc.faction,
                 tier=sc.tier,
+                road=rd,
+                landmarks=lms,
+                high_ground=hg,
+                assets=site_assets,
                 gids=list(sc.gids),
                 start_strength=sc.start_strength,
                 believed_strength=sc.start_strength,
@@ -167,14 +247,15 @@ class CommanderPicture:
         """Allow newly arrived dynamic QRF groups with live comms to check in to HQ."""
         now = wm.mission_time
         for g in wm.groups.values():
-            if not g.is_dynamic_spawn or g.side not in ("EAST", "GUER", "INDEP"):
+            if not g.is_dynamic_spawn or g.side not in ENEMY_SIDES:
                 continue
             if g.gid in self._reported_qrf_gids:
                 continue
             if g.combat_effective <= 0 or not c2.can_receive_order(g):
                 continue
             self._reported_qrf_gids.add(g.gid)
-            self.qrf_waves_reported += 1
+            if g.origin == "mission":
+                self.qrf_waves_reported += 1
             self.groups[g.gid] = BelievedGroup(
                 gid=g.gid,
                 site_id=g.site_id,
@@ -185,8 +266,15 @@ class CommanderPicture:
                 start_count=g.start_count,
                 believed_eff=g.combat_effective,
                 believed_pos=[int(round(g.pos[0])), int(round(g.pos[1]))],
+                start_pos=[int(round(g.start_pos[0])), int(round(g.start_pos[1]))],
                 veh=g.veh_cat or g.veh_cls,
+                veh_cls=g.veh_cls,
                 tactic=g.lambs_tactic or g.lambs_task or g.behaviour,
+                has_nvg=g.has_nvg,
+                has_at=g.has_at,
+                veh_can_move=g.veh_can_move,
+                veh_can_fire=g.veh_can_fire,
+                mortar_ammo=g.mortar_ammo,
                 last_report_t=now,
                 last_order_time=g.last_order_time,
                 status="ACTIVE",
@@ -225,6 +313,7 @@ class CommanderPicture:
                     bg.believed_eff = item.sender_eff
                 if item.sender_pos is not None:
                     bg.believed_pos = [int(round(item.sender_pos[0])), int(round(item.sender_pos[1]))]
+                    bg.ordered_pos = None
                 if item.sender_radio:
                     bg.radio = item.sender_radio
                 if item.sender_tactic:
@@ -232,6 +321,18 @@ class CommanderPicture:
                 if item.sender_role:
                     bg.role = item.sender_role
                     bg.is_locked_or_qrf = item.sender_role in ("LOCKED", "SCRIPTED_QRF")
+                if item.sender_veh_cls is not None:
+                    bg.veh_cls = item.sender_veh_cls
+                    if self.catalog is not None:
+                        bg.veh = self.catalog.vehicle_category(item.sender_veh_cls) or item.sender_veh_cls
+                if item.sender_at is not None:
+                    bg.has_at = item.sender_at
+                if item.sender_veh_mob is not None:
+                    bg.veh_can_move = item.sender_veh_mob
+                if item.sender_veh_gun is not None:
+                    bg.veh_can_fire = item.sender_veh_gun
+                if item.sender_mortar_ammo is not None:
+                    bg.mortar_ammo = item.sender_mortar_ammo
                 bg.last_report_t = now
                 bg.status = "ACTIVE"
                 bg.believed_orderable = bg.radio in ("SR", "LR")
@@ -269,11 +370,24 @@ class CommanderPicture:
                     r = reported_map[gid]
                     bg.believed_eff = int(r["eff"])
                     bg.believed_pos = [int(round(r["pos"][0])), int(round(r["pos"][1]))]
+                    bg.ordered_pos = None
                     bg.radio = str(r.get("radio") or bg.radio)
                     bg.tactic = str(r.get("tactic") or bg.tactic)
                     if r.get("role"):
                         bg.role = str(r["role"])
                         bg.is_locked_or_qrf = bg.role in ("LOCKED", "SCRIPTED_QRF")
+                    if "veh_cls" in r:
+                        bg.veh_cls = str(r["veh_cls"] or "")
+                        if self.catalog is not None:
+                            bg.veh = self.catalog.vehicle_category(bg.veh_cls) or bg.veh_cls
+                    if "at" in r:
+                        bg.has_at = bool(r["at"])
+                    if "vmob" in r:
+                        bg.veh_can_move = bool(r["vmob"])
+                    if "vgun" in r:
+                        bg.veh_can_fire = bool(r["vgun"])
+                    if "ma" in r:
+                        bg.mortar_ammo = int(r["ma"])
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
                     bg.believed_orderable = bg.radio in ("SR", "LR")
@@ -294,14 +408,33 @@ class CommanderPicture:
                     bg.status = "NO_RESPONSE"
                     bg.believed_orderable = False
 
-    def record_order_sent(self, gid: int, kind: str, pos: list[float] | None, now: float) -> None:
+    def record_order_sent(self, gid: int, kind: str, pos: list[float] | None, now: float) -> dict[str, Any] | None:
         bg = self.groups.get(gid)
         if bg is None:
-            return
+            return None
+        prev = {
+            "gid": gid,
+            "t": now,
+            "prev_order_t": bg.last_order_time,
+            "prev_tactic": bg.tactic,
+            "prev_ordered_pos": list(bg.ordered_pos) if bg.ordered_pos else None,
+        }
         bg.last_order_time = now
         bg.tactic = kind
         if pos and len(pos) >= 2:
-            bg.believed_pos = [int(round(pos[0])), int(round(pos[1]))]
+            bg.ordered_pos = [int(round(pos[0])), int(round(pos[1]))]
+        return prev
+
+    def rollback_order(self, snap: dict[str, Any] | None) -> None:
+        if not snap:
+            return
+        bg = self.groups.get(int(snap.get("gid", -1)))
+        if bg is None or bg.last_order_time != snap.get("t"):
+            return
+        bg.last_order_time = float(snap["prev_order_t"])
+        bg.tactic = str(snap["prev_tactic"])
+        prev_pos = snap.get("prev_ordered_pos")
+        bg.ordered_pos = list(prev_pos) if prev_pos else None
 
     def record_order_unreachable(self, gid: int, now: float) -> None:
         """Two-Way C2 feedback: HQ attempted to radio a group and got no ack."""
@@ -315,15 +448,10 @@ class CommanderPicture:
             self._recompute_site(self.sites[bg.site_id])
 
     def decay_jumpiness(self, now: float) -> None:
-        decay_steps = {
-            "COMBAT_ALERT": ("JUMPY", 600.0),
-            "JUMPY": ("WARY", 900.0),
-            "WARY": ("COMPLACENT", 1200.0),
-        }
         for bs in self.sites.values():
-            if bs.jumpiness not in decay_steps or bs.believed_strength <= 0:
+            if bs.jumpiness not in JUMPINESS_DECAY_STEPS or bs.believed_strength <= 0:
                 continue
-            next_lvl, base_wait = decay_steps[bs.jumpiness]
+            next_lvl, base_wait = JUMPINESS_DECAY_STEPS[bs.jumpiness]
             loss_frac = max(0.0, (bs.start_strength - bs.believed_strength) / max(1, bs.start_strength))
             wait_s = base_wait * (1.0 + loss_frac)
             if (now - bs.last_alert_time) >= wait_s:
@@ -353,20 +481,13 @@ class CommanderPicture:
             return
         cur = sum(self.groups[g].believed_eff for g in bs.gids if g in self.groups)
         bs.believed_strength = cur
-        ratio = cur / max(1, bs.start_strength)
-        if ratio <= 0.25:
-            bs.cohesion = "BROKEN"
-        elif ratio <= (0.60 if bs.tier == "LOW" else 0.45):
-            bs.cohesion = "SHAKEN"
-        else:
-            bs.cohesion = "STEADY"
+        bs.cohesion = compute_cohesion(cur, bs.start_strength, bs.tier)
 
     def _raise_site_jumpiness(self, site_id: str, level: str, now: float) -> None:
-        order = ["COMPLACENT", "WARY", "JUMPY", "COMBAT_ALERT"]
         bs = self.sites.get(site_id)
         if bs is None:
             return
-        if order.index(level) > order.index(bs.jumpiness):
+        if JUMPINESS_ORDER.index(level) > JUMPINESS_ORDER.index(bs.jumpiness):
             bs.jumpiness = level
         bs.last_alert_time = now
 
@@ -377,10 +498,38 @@ class CommanderPicture:
             if math.hypot(bs.pos[0] - pos[0], bs.pos[1] - pos[1]) <= radius:
                 self._raise_site_jumpiness(sid, level, now)
 
-    def to_hat_a_sections(self, now: float) -> dict[str, Any]:
+    def to_hat_a_sections(self, now: float, light_sun: float = 1.0) -> dict[str, Any]:
         """Serialize strictly Fog-of-War sections for Hat A's Gemini prompt."""
-        sites_view = [
-            {
+        all_sites = sorted(self.sites.values(), key=lambda x: x.site_id)
+        sites_view = []
+        for bs in all_sites:
+            # Nearest 3 sites (within 4km) with bearing, terrain LOS, and road distance if linked
+            nbrs = []
+            for ob in all_sites:
+                if ob.site_id == bs.site_id:
+                    continue
+                d = math.hypot(ob.pos[0] - bs.pos[0], ob.pos[1] - bs.pos[1])
+                if d <= 4000.0:
+                    nbrs.append((d, ob))
+            nbrs.sort(key=lambda x: x[0])
+            nbr_rows = []
+            for d, ob in nbrs[:3]:
+                entry: dict[str, Any] = {
+                    "site_id": ob.site_id,
+                    "dist_m": int(round(d)),
+                    "brg": bearing_str(ob.pos[0] - bs.pos[0], ob.pos[1] - bs.pos[1]),
+                }
+                if self.atlas is not None:
+                    entry["los"] = self.atlas.terrain_los_fallback(bs.pos, ob.pos)
+                    rt = self.atlas.road_route(bs.pos, ob.pos, max_dist=5000.0)
+                    if rt is not None:
+                        entry["road_m"] = rt["road_m"]
+                        entry["via"] = rt["via"]
+                        if rt["bridge"]:
+                            entry["bridge"] = True
+                nbr_rows.append(entry)
+
+            s_obj: dict[str, Any] = {
                 "site_id": bs.site_id,
                 "name": bs.name,
                 "pos": list(bs.pos),
@@ -393,41 +542,17 @@ class CommanderPicture:
                 "jumpiness": bs.jumpiness,
                 "cohesion": bs.cohesion,
             }
-            for bs in sorted(self.sites.values(), key=lambda x: x.site_id)
-        ]
-
-        maneuverable = []
-        fire_support = []
-        for bg in sorted(self.groups.values(), key=lambda x: x.gid):
-            if bg.believed_eff <= 0 or bg.status == "NO_RESPONSE" or bg.is_locked_or_qrf:
-                continue
-            if bg.role == "FIRE_SUPPORT":
-                fire_support.append({
-                    "gid": bg.gid,
-                    "site": bg.site_id,
-                    "faction": bg.faction,
-                    "veh": bg.veh,
-                    "radio": bg.radio,
-                    "orderable": bg.believed_orderable,
-                    "believed_pos": list(bg.believed_pos),
-                })
-                continue
-            cd_left = max(0, int(180.0 - (now - bg.last_order_time)))
-            maneuverable.append({
-                "gid": bg.gid,
-                "site": bg.site_id,
-                "role": bg.role,
-                "faction": bg.faction,
-                "tier": bg.tier,
-                "radio": bg.radio,
-                "orderable": bg.believed_orderable,
-                "believed_eff": bg.believed_eff,
-                "believed_pos": list(bg.believed_pos),
-                "report_age_s": int(max(0.0, now - bg.last_report_t)),
-                "veh": bg.veh,
-                "tactic": bg.tactic,
-                "cd_s": cd_left,
-            })
+            if bs.road:
+                s_obj["road"] = bs.road
+            if bs.landmarks:
+                s_obj["landmarks"] = list(bs.landmarks)
+            if bs.high_ground:
+                s_obj["high_ground"] = dict(bs.high_ground)
+            if bs.assets:
+                s_obj["assets"] = list(bs.assets)
+            if nbr_rows:
+                s_obj["neighbors"] = nbr_rows
+            sites_view.append(s_obj)
 
         recent_intel = [
             {
@@ -441,6 +566,101 @@ class CommanderPicture:
             }
             for it in self.intel_log[-10:]
         ]
+        latest_intel_pos = None
+        for it in reversed(recent_intel):
+            if it.get("pos") and len(it["pos"]) >= 2:
+                latest_intel_pos = it["pos"]
+                break
+
+        maneuverable = []
+        fire_support = []
+        for bg in sorted(self.groups.values(), key=lambda x: x.gid):
+            if bg.believed_eff <= 0 or bg.status == "NO_RESPONSE" or bg.is_locked_or_qrf:
+                continue
+            if bg.role == "FIRE_SUPPORT":
+                fs_obj: dict[str, Any] = {
+                    "gid": bg.gid,
+                    "site": bg.site_id,
+                    "faction": bg.faction,
+                    "veh": bg.veh,
+                    "radio": bg.radio,
+                    "orderable": bg.believed_orderable,
+                    "believed_pos": list(bg.believed_pos),
+                }
+                if bg.mortar_ammo >= 0:
+                    fs_obj["ammo"] = bg.mortar_ammo
+                if not bg.veh_can_fire:
+                    fs_obj["gun_disabled"] = True
+                m_range = None
+                if self.catalog is not None and bg.veh_cls:
+                    tags = self.catalog.vehicle_trait_tags(bg.veh_cls)
+                    if tags:
+                        fs_obj["veh_traits"] = tags
+                    tr = self.catalog.vehicle_trait(bg.veh_cls)
+                    if tr.get("mortar_range"):
+                        m_range = tr["mortar_range"]
+                        fs_obj["mortar_range"] = m_range
+                if latest_intel_pos is not None:
+                    d_i = math.hypot(latest_intel_pos[0] - bg.believed_pos[0], latest_intel_pos[1] - bg.believed_pos[1])
+                    fs_obj["dist_to_intel_m"] = int(round(d_i))
+                    if m_range is not None and len(m_range) == 2:
+                        fs_obj["in_range"] = float(m_range[0]) <= d_i <= float(m_range[1])
+                fire_support.append(fs_obj)
+                continue
+            cd_left = max(0, int(180.0 - (now - bg.last_order_time)))
+            g_obj: dict[str, Any] = {
+                "gid": bg.gid,
+                "site": bg.site_id,
+                "role": bg.role,
+                "faction": bg.faction,
+                "tier": bg.tier,
+                "radio": bg.radio,
+                "orderable": bg.believed_orderable,
+                "believed_eff": bg.believed_eff,
+                "believed_pos": list(bg.believed_pos),
+                "report_age_s": int(max(0.0, now - bg.last_report_t)),
+                "veh": bg.veh,
+                "tactic": bg.tactic,
+                "cd_s": cd_left,
+            }
+            if bg.has_at:
+                g_obj["at"] = True
+            if bg.veh_cls and not bg.veh_can_move:
+                g_obj["veh_immobile"] = True
+            if bg.veh_cls and not bg.veh_can_fire:
+                g_obj["veh_no_gun"] = True
+            if self.catalog is not None and bg.veh_cls:
+                tags = self.catalog.vehicle_trait_tags(bg.veh_cls)
+                if tags:
+                    g_obj["veh_traits"] = tags
+            if light_sun < 0.5:
+                g_obj["nvg"] = bg.has_nvg
+            if bg.ordered_pos is not None:
+                g_obj["ordered_to"] = list(bg.ordered_pos)
+            if latest_intel_pos is not None and bg.believed_orderable:
+                d_cur = math.hypot(latest_intel_pos[0] - bg.believed_pos[0], latest_intel_pos[1] - bg.believed_pos[1])
+                d_home = math.hypot(latest_intel_pos[0] - bg.start_pos[0], latest_intel_pos[1] - bg.start_pos[1])
+                is_veh = bool(bg.veh) and bg.veh not in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG")
+                max_leash = sector_leash_m(bg.tier, is_veh)
+                ti: dict[str, Any] = {
+                    "dist_m": int(round(d_cur)),
+                    "brg": bearing_str(latest_intel_pos[0] - bg.believed_pos[0], latest_intel_pos[1] - bg.believed_pos[1]),
+                    "in_leash": max(d_cur, d_home) <= max_leash,
+                }
+                if self.atlas is not None:
+                    e_grp = self.atlas.elevation_at(bg.believed_pos[0], bg.believed_pos[1])
+                    e_int = self.atlas.elevation_at(latest_intel_pos[0], latest_intel_pos[1])
+                    ti["d_elev_m"] = int(round(e_int - e_grp))
+                    ti["los"] = self.atlas.terrain_los_fallback(bg.believed_pos, latest_intel_pos)
+                    if self.atlas.max_slope_along(bg.believed_pos, latest_intel_pos) > 22.0:
+                        ti["steep"] = True
+                    if d_cur <= 3500.0:
+                        rt = self.atlas.road_route(bg.believed_pos, latest_intel_pos, max_dist=5000.0)
+                        if rt is not None:
+                            ti["road_m"] = rt["road_m"]
+                            ti["via"] = rt["via"]
+                g_obj["to_intel"] = ti
+            maneuverable.append(g_obj)
 
         return {
             "sites": sites_view,

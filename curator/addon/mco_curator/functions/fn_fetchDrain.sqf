@@ -3,18 +3,6 @@ if (mco_fetch_draining) exitWith {};
 
 mco_fetch_draining = true;
 
-private _notify = {
-    params ["_msg", "_targetOwner"];
-    diag_log _msg;
-    if (_targetOwner > 0) then {
-        [_msg] remoteExec ["systemChat", _targetOwner];
-    } else {
-        if (hasInterface) then {
-            systemChat _msg;
-        };
-    };
-};
-
 private _shortName = {
     params ["_url"];
     private _noQuery = (_url splitString "?") param [0, _url];
@@ -42,7 +30,7 @@ while { mco_fetch_queue isNotEqualTo [] } do {
 
     if (_rc != 0) then {
         "mco_curator" callExtension ["free", [_reqId]];
-        [format ["[mco_fetch] ERROR (%1): %2", _name, _metaStr], _owner] call _notify;
+        [format ["[mco_fetch] ERROR (%1): %2", _name, _metaStr], _owner] call mco_fetch_notify;
     } else {
         private _parts = _metaStr splitString "|";
         private _chunkCnt = parseNumber (_parts param [0, "0"]);
@@ -63,15 +51,15 @@ while { mco_fetch_queue isNotEqualTo [] } do {
         "mco_curator" callExtension ["free", [_reqId]];
 
         if (!_readOk) then {
-            [format ["[mco_fetch] ERROR (%1): Failed reading script chunks.", _name], _owner] call _notify;
+            [format ["[mco_fetch] ERROR (%1): Failed reading script chunks.", _name], _owner] call mco_fetch_notify;
         } else {
             private _code = _chunks joinString "";
             if (_code isEqualTo "") then {
-                [format ["[mco_fetch] WARNING (%1): Script is empty after comment stripping.", _name], _owner] call _notify;
+                [format ["[mco_fetch] WARNING (%1): Script is empty after comment stripping.", _name], _owner] call mco_fetch_notify;
             } else {
                 private _origKb = (round (_origBytes / 102.4)) / 10;
                 private _cleanKb = (round (_cleanBytes / 102.4)) / 10;
-                [format ["[mco_fetch] Running %1 (%2 KB -> %3 KB, %4 chunks, %5 ms)", _name, _origKb, _cleanKb, _chunkCnt, _elapsedMs], _owner] call _notify;
+                [format ["[mco_fetch] Running %1 (%2 KB -> %3 KB, %4 chunks, %5 ms)", _name, _origKb, _cleanKb, _chunkCnt, _elapsedMs], _owner] call mco_fetch_notify;
 
                 private _compiled = compile _code;
                 if (_mode isEqualTo "spawn") then {

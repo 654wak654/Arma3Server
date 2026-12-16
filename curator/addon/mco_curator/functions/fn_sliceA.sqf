@@ -20,7 +20,10 @@ private _arr = [];
     _arr pushBack (createHashMapFromArray [
         ["uid", getPlayerUID _u],
         ["n", name _u],
+        ["grp", groupId (group _u)],
+        ["tm", assignedTeam _u],
         ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
+        ["dir", round (getDir (if (_inVeh) then { _v } else { _u }))],
         ["a", alive _u],
         ["u", _u getVariable ["ACE_isUnconscious", false]],
         ["ca", _u getVariable ["ace_medical_inCardiacArrest", false]],
@@ -33,6 +36,7 @@ private _arr = [];
         ["md", _u getVariable ["ace_medical_medicClass", 0]],
         ["sp", round ((getSuppression _u) * 100) / 100],
         ["vh", if (_inVeh) then { typeOf _v } else { "" }],
+        ["vid", if (_inVeh) then { netId _v } else { "" }],
         ["vd", _vDmg],
         ["vf", _vFuel]
     ]);

@@ -1,28 +1,180 @@
-"""Mission-time-stamped .jsonl recorder capturing raw inputs, derived state, prompts, and ratings."""
+"""Mission-time-stamped .jsonl recorder capturing raw inputs, derived state, prompts, and ratings.
+
+When R2 credentials (S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY) are
+present in the environment, each completed recording (>= CURATOR_R2_MIN_BYTES)
+is gzipped and uploaded asynchronously to <prefix>/<filename>.jsonl.gz as soon
+as the recording closes (on op rotation or server shutdown).
+"""
 
 from __future__ import annotations
 
+import datetime as dt
+import gzip
+import hashlib
+import hmac
 import json
+import os
+import sys
+import threading
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
 
 CURATOR_ROOT = Path(__file__).resolve().parent.parent
 RECORDINGS_DIR = CURATOR_ROOT / "recordings"
+DEFAULT_R2_PREFIX = "curator-recordings"
+DEFAULT_R2_MIN_BYTES = 8192
+
+
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _sigv4_put(
+    *,
+    endpoint: str,
+    bucket: str,
+    access_key: str,
+    secret_key: str,
+    key: str,
+    body: bytes,
+    content_type: str = "application/gzip",
+    region: str = "auto",
+    timeout_s: float = 30.0,
+) -> None:
+    parsed = urllib.parse.urlsplit(endpoint.rstrip("/"))
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Invalid S3_ENDPOINT: {endpoint!r}")
+
+    now = dt.datetime.now(dt.timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+
+    base_path = parsed.path.rstrip("/")
+    raw_path = f"{base_path}/{bucket.strip('/')}/{key.lstrip('/')}"
+    canonical_uri = urllib.parse.quote(raw_path, safe="/-_.~")
+    payload_hash = hashlib.sha256(body).hexdigest()
+
+    headers = {
+        "content-type": content_type,
+        "host": parsed.netloc,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    sorted_keys = sorted(headers.keys())
+    canonical_headers = "".join(f"{k}:{headers[k]}\n" for k in sorted_keys)
+    signed_headers = ";".join(sorted_keys)
+    canonical_request = "\n".join(
+        ["PUT", canonical_uri, "", canonical_headers, signed_headers, payload_hash]
+    )
+    credential_scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            credential_scope,
+            hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+        ]
+    )
+    k_date = _hmac_sha256(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, "s3")
+    signing_key = _hmac_sha256(k_service, "aws4_request")
+    signature = hmac.new(signing_key, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    req_headers = {k: v for k, v in headers.items() if k != "host"}
+    req_headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, "
+        f"SignedHeaders={signed_headers}, Signature={signature}"
+    )
+    req_headers["Content-Length"] = str(len(body))
+    req_headers["User-Agent"] = "MCo-CuratorRecorder/1.0"
+
+    url = f"{parsed.scheme}://{parsed.netloc}{canonical_uri}"
+    req = urllib.request.Request(url, data=body, headers=req_headers, method="PUT")
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        resp.read()
+
+
+def r2_config_from_env() -> dict[str, Any] | None:
+    endpoint = os.environ.get("S3_ENDPOINT", "").strip()
+    bucket = os.environ.get("S3_BUCKET", "").strip()
+    access_key = os.environ.get("S3_ACCESS_KEY", "").strip()
+    secret_key = os.environ.get("S3_SECRET_KEY", "").strip()
+    if not (endpoint and bucket and access_key and secret_key):
+        return None
+    prefix = os.environ.get("CURATOR_R2_PREFIX", DEFAULT_R2_PREFIX).strip().strip("/")
+    min_bytes = int(os.environ.get("CURATOR_R2_MIN_BYTES", str(DEFAULT_R2_MIN_BYTES)))
+    return {
+        "endpoint": endpoint,
+        "bucket": bucket,
+        "access_key": access_key,
+        "secret_key": secret_key,
+        "prefix": prefix or DEFAULT_R2_PREFIX,
+        "min_bytes": max(0, min_bytes),
+    }
+
+
+def upload_recording_to_r2(path: Path, cfg: dict[str, Any], *, retries: int = 2) -> bool:
+    """Gzip a finished .jsonl recording and upload to R2; writes .uploaded sidecar marker on success."""
+    marker = Path(str(path) + ".uploaded")
+    if marker.exists() or not path.is_file():
+        return False
+    size = path.stat().st_size
+    if size < int(cfg.get("min_bytes", DEFAULT_R2_MIN_BYTES)):
+        return False
+
+    gz_bytes = gzip.compress(path.read_bytes(), compresslevel=6)
+    key = f"{cfg['prefix'].strip('/')}/{path.name}.gz"
+    last_err: Exception | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            _sigv4_put(
+                endpoint=cfg["endpoint"],
+                bucket=cfg["bucket"],
+                access_key=cfg["access_key"],
+                secret_key=cfg["secret_key"],
+                key=key,
+                body=gz_bytes,
+                content_type="application/gzip",
+            )
+            marker.write_text(f"{key}\n", encoding="utf-8")
+            print(
+                f"[MCO CURATOR] Uploaded {key} ({len(gz_bytes) / 1024:.1f} KB gz from {size / 1024:.1f} KB)",
+                flush=True,
+            )
+            return True
+        except Exception as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(3.0)
+    print(f"[MCO CURATOR] Failed to upload recording {path.name} to R2: {last_err}", file=sys.stderr, flush=True)
+    return False
 
 
 class OpRecorder:
-    def __init__(self, out_dir: Path | None = None, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        out_dir: Path | None = None,
+        enabled: bool = True,
+        r2_cfg: dict[str, Any] | None = None,
+        auto_upload: bool | None = None,
+    ) -> None:
         self.out_dir = out_dir or RECORDINGS_DIR
         self.enabled = enabled
         self.path: Path | None = None
         self.epoch: str = ""
         self.seed: int = 0
         self._fp = None
+        self._r2_cfg = r2_cfg if r2_cfg is not None else r2_config_from_env()
+        self.auto_upload = (self._r2_cfg is not None) if auto_upload is None else (auto_upload and self._r2_cfg is not None)
+        self._upload_threads: list[threading.Thread] = []
 
     def start_new(self, world: str, op_name: str = "", epoch: str = "", seed: int = 0) -> Path | None:
-        self.close()
+        self.close(wait_upload=False)
         self.epoch = epoch
         self.seed = seed
         if not self.enabled:
@@ -57,9 +209,35 @@ class OpRecorder:
         )
         self._fp.write(line + "\n")
 
-    def close(self) -> None:
+    def _schedule_upload(self, finished_path: Path) -> None:
+        if not (self.auto_upload and self._r2_cfg):
+            return
+        self._upload_threads = [t for t in self._upload_threads if t.is_alive()]
+        cfg = dict(self._r2_cfg)
+        t = threading.Thread(
+            target=upload_recording_to_r2,
+            args=(finished_path, cfg),
+            daemon=True,
+            name=f"r2-upload-{finished_path.name[:24]}",
+        )
+        self._upload_threads.append(t)
+        t.start()
+
+    def close(self, wait_upload: bool = False, wait_timeout_s: float = 20.0) -> None:
+        finished: Path | None = None
         if self._fp is not None:
+            finished = self.path
             try:
                 self._fp.close()
             finally:
                 self._fp = None
+                self.path = None
+        if finished is not None:
+            self._schedule_upload(finished)
+        if wait_upload:
+            deadline = time.monotonic() + wait_timeout_s
+            for t in list(self._upload_threads):
+                rem = max(0.0, deadline - time.monotonic())
+                if rem > 0:
+                    t.join(timeout=rem)
+            self._upload_threads = [t for t in self._upload_threads if t.is_alive()]

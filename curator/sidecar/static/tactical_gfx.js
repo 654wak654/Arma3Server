@@ -1,0 +1,815 @@
+/* MCo Tactical Map Graphics Library — shared by Debrief Studio & AI Curator Dashboard.
+ * Provides NATO/vehicle silhouettes, mounted crew collapse, fireteam coloring,
+ * facing wedges, suppression halos, timed Arma map markers, ordnance FX,
+ * dynamic scale bar, and interactive Ruler with 2D terrain LOS profile.
+ */
+(function (root) {
+  "use strict";
+
+  const TEAM_STYLES = {
+    MAIN: { pip: "#93c5fd", trail: "59, 130, 246", label: "" },
+    RED: { pip: "#f87171", trail: "248, 113, 113", label: "R" },
+    BLUE: { pip: "#38bdf8", trail: "56, 189, 248", label: "B" },
+    GREEN: { pip: "#4ade80", trail: "74, 222, 128", label: "G" },
+    YELLOW: { pip: "#facc15", trail: "250, 204, 21", label: "Y" },
+  };
+
+  const ARMA_COLOR_MAP = {
+    ColorBlack: [0.05, 0.05, 0.05, 1],
+    ColorGrey: [0.5, 0.5, 0.5, 1],
+    ColorRed: [0.9, 0.15, 0.15, 1],
+    ColorBrown: [0.55, 0.3, 0.12, 1],
+    ColorOrange: [0.92, 0.48, 0.08, 1],
+    ColorYellow: [0.95, 0.85, 0.15, 1],
+    ColorKhaki: [0.55, 0.65, 0.45, 1],
+    ColorGreen: [0.15, 0.78, 0.25, 1],
+    ColorBlue: [0.15, 0.52, 0.95, 1],
+    ColorPink: [0.95, 0.45, 0.72, 1],
+    ColorWhite: [0.95, 0.96, 0.98, 1],
+    ColorWEST: [0.18, 0.52, 0.95, 1],
+    ColorBLUFOR: [0.18, 0.52, 0.95, 1],
+    ColorEAST: [0.88, 0.18, 0.18, 1],
+    ColorOPFOR: [0.88, 0.18, 0.18, 1],
+    ColorGUER: [0.18, 0.78, 0.28, 1],
+    ColorIndependent: [0.18, 0.78, 0.28, 1],
+    ColorCIV: [0.68, 0.34, 0.92, 1],
+    ColorCivilian: [0.68, 0.34, 0.92, 1],
+    ColorUNKNOWN: [0.85, 0.75, 0.2, 1],
+    Default: [0.9, 0.92, 0.95, 1],
+  };
+
+  const ORD_RGB = {
+    white: "226, 232, 240",
+    red: "239, 68, 68",
+    green: "34, 197, 94",
+    blue: "56, 189, 248",
+    yellow: "250, 204, 21",
+    purple: "192, 132, 252",
+    orange: "249, 115, 22",
+  };
+
+  function teamStyle(tm) {
+    return TEAM_STYLES[String(tm || "MAIN").toUpperCase()] || TEAM_STYLES.MAIN;
+  }
+
+  function classifyVehicle(cls, modpack) {
+    if (!cls) return "";
+    const low = String(cls).toLowerCase();
+    const cat = (modpack && modpack.vehicles && modpack.vehicles[cls]) ? modpack.vehicles[cls] : "";
+    const isWheeled = /hilux|offroad|uaz|ural|kamaz|tigr|hmmwv|m1151|m1025|m1038|m1165|m1240|m1245|m1277|mrap|datsun|lr_|truck|van|suv|pickup|lsv|jeep|dingo|fennek|rg31|maxxpro|jackal|coyote/i.test(low);
+    if (cat === "UAV_SENSOR" || /uav|mq9|pchela|drone/i.test(low)) return "UAV";
+    if (cat === "STATIC_MORTAR" || (!isWheeled && /mortar|2b14|m252|podnos|m82/i.test(low))) return "MORTAR";
+    if (cat === "STATIC_MG" || cat === "STATIC_AA" || (!isWheeled && /static|tripod|dshkm|kord|spg9|zu23|igla|kornet|metis|tow_tripod|mk19_tripod/i.test(low))) return "STATIC";
+    if (/boat|sdv|rhib|ship|zodiac|rubber/i.test(low)) return "BOAT";
+    if (/plane|f35|su25|su34|a10|c130|cessna|jas39|l39|av8|gr9|vtol|mv22|an2|b737|c47|p8|fighter|cas_01/i.test(low)) return "PLANE";
+    if (cat === "AIR_SENSOR" || /heli|uh1|uh60|ch47|ch53|mi8|mi17|mi24|mi35|mi6|ka5|ka6|ah1|ah6|mh6|mh47|mh60|wildcat|merlin|puma|aw159|412|huey/i.test(low)) return "HELI";
+    if (cat === "ARMORED_LR" || /tank|mbt|t55|t72|t90|t34|leopard|m1a1|m1a2|m60|challenger|bmp|bradley|btr|lav25|apc|m113|m112|boxer|fv432|fv510|mtlb|brdm|zsu|2s6|aav|mcv80|m163|mastiff|ridgback|wolfhound/i.test(low)) return "ARMOR";
+    if (cat === "ARMED_TECH" || /armed|hmg|gmg|m2|mk19|m134|m240|dshkm|pk_|kord|at_|tow|spg9|ags30|zu23|mlrs|ub32/i.test(low)) return "ARMED_VEH";
+    return "VEH";
+  }
+
+  function shortVehicleLabel(cls, kind) {
+    const low = String(cls || "").toLowerCase();
+    if (/uh60|mh60/.test(low)) return "UH-60";
+    if (/ch47|mh47/.test(low)) return "CH-47";
+    if (/mh6|ah6|heli_light_01/.test(low)) return "MH-6";
+    if (/heli_transport_01/.test(low)) return "UH-80";
+    if (/uh1|huey/.test(low)) return "UH-1";
+    if (/mi8|mi17/.test(low)) return "Mi-8";
+    if (/mi24|mi35/.test(low)) return "Mi-24";
+    if (/ah1/.test(low)) return "AH-1";
+    if (/ka5/.test(low)) return "Ka-52";
+    if (/merlin/.test(low)) return "Merlin";
+    if (/wildcat|aw159/.test(low)) return "Wildcat";
+    if (/m1a1|m1a2/.test(low)) return "Abrams";
+    if (/leopard/.test(low)) return "Leopard";
+    if (/t90/.test(low)) return "T-90";
+    if (/t72/.test(low)) return "T-72";
+    if (/t55/.test(low)) return "T-55";
+    if (/bradley/.test(low)) return "Bradley";
+    if (/bmp/.test(low)) return "BMP";
+    if (/btr/.test(low)) return "BTR";
+    if (/brdm/.test(low)) return "BRDM";
+    if (/m113/.test(low)) return "M113";
+    if (/hmmwv|m1025|m1151|m1038|m1165/.test(low)) return "HMMWV";
+    if (/m1240|m1245|m1277|mrap|maxxpro|rg31/.test(low)) return "MRAP";
+    if (/hilux/.test(low)) return "Hilux";
+    if (/offroad/.test(low)) return "Tech";
+    if (/tigr/.test(low)) return "Tigr";
+    if (/uaz/.test(low)) return "UAZ";
+    if (/ural|kamaz|mtvr|truck/.test(low)) return "Truck";
+    return ({
+      HELI: "HELI",
+      PLANE: "AIR",
+      UAV: "UAV",
+      ARMOR: "ARMOR",
+      ARMED_VEH: "TECH",
+      VEH: "VEH",
+      MORTAR: "MTR",
+      STATIC: "STAT",
+      BOAT: "BOAT",
+    })[kind] || "VEH";
+  }
+
+  function drawVehicleIcon(ctx, kind, sx, sy, dirDeg, size, fillCol, strokeCol) {
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(((dirDeg || 0) * Math.PI) / 180);
+    ctx.fillStyle = fillCol;
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1.6;
+    ctx.lineJoin = "round";
+
+    const s = size;
+    if (kind === "HELI") {
+      // Fuselage + tail boom + tailplane
+      ctx.beginPath();
+      ctx.ellipse(0, -s * 0.15, s * 0.42, s * 0.62, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, s * 0.42);
+      ctx.lineTo(0, s * 1.15);
+      ctx.moveTo(-s * 0.38, s * 1.05);
+      ctx.lineTo(s * 0.38, s * 1.05);
+      ctx.stroke();
+      // 4-blade rotor cross
+      const r = s * 1.05;
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.72, -s * 0.15 - r * 0.72);
+      ctx.lineTo(r * 0.72, -s * 0.15 + r * 0.72);
+      ctx.moveTo(r * 0.72, -s * 0.15 - r * 0.72);
+      ctx.lineTo(-r * 0.72, -s * 0.15 + r * 0.72);
+      ctx.stroke();
+    } else if (kind === "PLANE") {
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 1.2);
+      ctx.lineTo(s * 0.25, -s * 0.3);
+      ctx.lineTo(s * 1.15, s * 0.15);
+      ctx.lineTo(s * 1.15, s * 0.42);
+      ctx.lineTo(s * 0.22, s * 0.28);
+      ctx.lineTo(s * 0.18, s * 0.85);
+      ctx.lineTo(s * 0.55, s * 1.05);
+      ctx.lineTo(s * 0.55, s * 1.2);
+      ctx.lineTo(0, s * 1.02);
+      ctx.lineTo(-s * 0.55, s * 1.2);
+      ctx.lineTo(-s * 0.55, s * 1.05);
+      ctx.lineTo(-s * 0.18, s * 0.85);
+      ctx.lineTo(-s * 0.22, s * 0.28);
+      ctx.lineTo(-s * 1.15, s * 0.42);
+      ctx.lineTo(-s * 1.15, s * 0.15);
+      ctx.lineTo(-s * 0.25, -s * 0.3);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (kind === "UAV") {
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 0.9);
+      ctx.lineTo(s * 1.0, s * 0.55);
+      ctx.lineTo(0, s * 0.18);
+      ctx.lineTo(-s * 1.0, s * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (kind === "ARMOR") {
+      // Heavy tracked boxy hull + turret + cannon barrel
+      ctx.fillRect(-s * 0.72, -s * 0.88, s * 1.44, s * 1.76);
+      ctx.strokeRect(-s * 0.72, -s * 0.88, s * 1.44, s * 1.76);
+      ctx.beginPath();
+      ctx.arc(0, 0, s * 0.42, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 0.42);
+      ctx.lineTo(0, -s * 1.38);
+      ctx.stroke();
+    } else if (kind === "ARMED_VEH") {
+      // Boxy chassis + weapon mount pip
+      ctx.fillRect(-s * 0.58, -s * 0.82, s * 1.16, s * 1.64);
+      ctx.strokeRect(-s * 0.58, -s * 0.82, s * 1.16, s * 1.64);
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 0.15);
+      ctx.lineTo(0, -s * 1.15);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, -s * 0.12, s * 0.24, 0, Math.PI * 2);
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fill();
+    } else if (kind === "MORTAR") {
+      ctx.beginPath();
+      ctx.arc(0, s * 0.25, s * 0.52, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(0, s * 0.25);
+      ctx.lineTo(0, -s * 0.95);
+      ctx.stroke();
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.4, -s * 0.45);
+      ctx.lineTo(0, -s * 0.95);
+      ctx.lineTo(s * 0.4, -s * 0.45);
+      ctx.stroke();
+    } else if (kind === "STATIC") {
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 0.95);
+      ctx.lineTo(0, s * 0.2);
+      ctx.moveTo(0, s * 0.2);
+      ctx.lineTo(-s * 0.65, s * 0.78);
+      ctx.moveTo(0, s * 0.2);
+      ctx.lineTo(s * 0.65, s * 0.78);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, s * 0.1, s * 0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else if (kind === "BOAT") {
+      ctx.beginPath();
+      ctx.moveTo(0, -s * 1.05);
+      ctx.lineTo(s * 0.55, -s * 0.2);
+      ctx.lineTo(s * 0.46, s * 0.88);
+      ctx.lineTo(-s * 0.46, s * 0.88);
+      ctx.lineTo(-s * 0.55, -s * 0.2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      // Standard boxy wheeled vehicle / truck
+      ctx.fillRect(-s * 0.56, -s * 0.82, s * 1.12, s * 1.64);
+      ctx.strokeRect(-s * 0.56, -s * 0.82, s * 1.12, s * 1.64);
+      ctx.beginPath();
+      ctx.moveTo(-s * 0.56, -s * 0.25);
+      ctx.lineTo(s * 0.56, -s * 0.25);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function groupMountedPlayers(entries) {
+    // entries: [{ uid, name, isMedic, x, y, dir, a, u, ca, bl, sp, vh, vid, vd, vf, tm }]
+    const dismounted = [];
+    const vehById = new Map();
+    const legacyVehs = [];
+
+    for (const e of entries) {
+      if (!e.vh) {
+        dismounted.push(e);
+        continue;
+      }
+      if (e.vid) {
+        let g = vehById.get(e.vid);
+        if (!g) {
+          g = { vehCls: e.vh, vehId: e.vid, x: e.x, y: e.y, dir: e.dir, vd: e.vd || 0, vf: e.vf ?? 1, crew: [] };
+          vehById.set(e.vid, g);
+        }
+        g.crew.push(e);
+      } else {
+        // Legacy recording fallback: collapse players within 24m in identical vehicle class
+        let matched = null;
+        for (const g of legacyVehs) {
+          if (g.vehCls === e.vh && Math.hypot(g.x - e.x, g.y - e.y) <= 24) {
+            matched = g;
+            break;
+          }
+        }
+        if (!matched) {
+          matched = { vehCls: e.vh, vehId: "", x: e.x, y: e.y, dir: e.dir, vd: e.vd || 0, vf: e.vf ?? 1, crew: [] };
+          legacyVehs.push(matched);
+        }
+        matched.crew.push(e);
+      }
+    }
+
+    const vehicles = [...vehById.values(), ...legacyVehs].map((g) => {
+      let sx = 0, sy = 0;
+      for (const c of g.crew) { sx += c.x; sy += c.y; }
+      g.x = sx / g.crew.length;
+      g.y = sy / g.crew.length;
+      if (g.dir == null) {
+        const dEntry = g.crew.find((c) => c.dir != null);
+        g.dir = dEntry ? dEntry.dir : 0;
+      }
+      return g;
+    });
+    return { dismounted, vehicles };
+  }
+
+  function drawFacingWedge(ctx, sx, sy, dirDeg, radius, rgba) {
+    if (dirDeg == null || Number.isNaN(dirDeg)) return;
+    const rad = ((dirDeg - 90) * Math.PI) / 180;
+    const spread = 0.42;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(sx, sy);
+    ctx.arc(sx, sy, radius, rad - spread, rad + spread);
+    ctx.closePath();
+    ctx.fillStyle = rgba;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawSuppressionHalo(ctx, sx, sy, rad, sp, nowMs) {
+    if (!sp || sp < 0.35) return;
+    const pulse = 0.55 + 0.45 * Math.sin((nowMs || performance.now()) * 0.012);
+    const alpha = Math.min(0.9, (sp - 0.25) * 1.1) * pulse;
+    ctx.save();
+    ctx.strokeStyle = sp >= 0.7 ? `rgba(239, 68, 68, ${alpha})` : `rgba(250, 204, 21, ${alpha})`;
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.arc(sx, sy, rad + 6.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawEnemyDiamond(ctx, sx, sy, r, fillCol, combatRing) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(sx, sy - r);
+    ctx.lineTo(sx + r, sy);
+    ctx.lineTo(sx, sy + r);
+    ctx.lineTo(sx - r, sy);
+    ctx.closePath();
+    ctx.fillStyle = fillCol;
+    ctx.fill();
+    ctx.strokeStyle = combatRing ? "#fde047" : "rgba(15, 23, 34, 0.9)";
+    ctx.lineWidth = combatRing ? 1.8 : 1.1;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawEnemySoldier(ctx, sx, sy, dirDeg, st, role, fillCol, scale, presenterMode) {
+    const r = presenterMode ? 4.8 : 4.0;
+    if (st === 0 && dirDeg != null) {
+      drawFacingWedge(ctx, sx, sy, dirDeg, presenterMode ? 18 : 14, "rgba(239, 68, 68, 0.22)");
+    }
+    ctx.save();
+    ctx.translate(sx, sy);
+    if (dirDeg != null) ctx.rotate((dirDeg * Math.PI) / 180);
+    ctx.beginPath();
+    ctx.moveTo(0, -r * 1.25);
+    ctx.lineTo(r * 0.9, r * 0.95);
+    ctx.lineTo(0, r * 0.5);
+    ctx.lineTo(-r * 0.9, r * 0.95);
+    ctx.closePath();
+    ctx.fillStyle = st === 1 ? "#f97316" : st === 2 ? "#38bdf8" : fillCol;
+    ctx.fill();
+    ctx.strokeStyle = role === "L" ? "#fde047" : "rgba(10, 14, 20, 0.85)";
+    ctx.lineWidth = role === "L" ? 1.5 : 1.0;
+    ctx.stroke();
+    ctx.restore();
+
+    if (role && role !== "V" && scale > 0.24) {
+      const tag = role === "L" ? "★" : role === "A" ? "AT" : role === "G" ? "MG" : role === "M" ? "+" : "";
+      if (tag) {
+        ctx.save();
+        ctx.font = "bold 9px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.fillStyle = role === "L" ? "#fde047" : "#fecaca";
+        ctx.fillText(tag, sx, sy - r - 3);
+        ctx.restore();
+      }
+    }
+  }
+
+  function normalizeMarker(m) {
+    if (!m) return null;
+    if (Array.isArray(m)) {
+      const [id, sh, tp, br, cn, txt, pos, sz] = m;
+      const col = ARMA_COLOR_MAP[cn] || ARMA_COLOR_MAP.Default;
+      return { id, sh, tp, br, cn, col, txt, pos, sz, dir: 0, al: 1, ch: -1, by: "", perm: true };
+    }
+    const col = Array.isArray(m.col) && m.col.length >= 3
+      ? m.col
+      : (ARMA_COLOR_MAP[m.cn] || ARMA_COLOR_MAP.Default);
+    return {
+      id: String(m.id || ""),
+      sh: String(m.sh || "ICON"),
+      tp: String(m.tp || ""),
+      br: String(m.br || "Solid"),
+      cn: String(m.cn || "Default"),
+      col,
+      txt: String(m.txt || ""),
+      pos: m.pos || [0, 0],
+      sz: m.sz || [1, 1],
+      dir: Number(m.dir || 0),
+      al: m.al != null ? Number(m.al) : 1,
+      ch: m.ch != null ? Number(m.ch) : -1,
+      by: String(m.by || ""),
+      perm: Boolean(m.perm),
+    };
+  }
+
+  function rgbaStr(col, alphaMul = 1) {
+    const r = Math.round(Math.max(0, Math.min(1, col[0] ?? 0.9)) * 255);
+    const g = Math.round(Math.max(0, Math.min(1, col[1] ?? 0.9)) * 255);
+    const b = Math.round(Math.max(0, Math.min(1, col[2] ?? 0.9)) * 255);
+    const a = Math.max(0, Math.min(1, (col[3] ?? 1) * alphaMul));
+    return `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+  }
+
+  function drawMarkerGlyph(ctx, tp, sz) {
+    const low = String(tp || "").toLowerCase();
+    if (low.includes("objective") || low.includes("circle")) {
+      ctx.beginPath(); ctx.arc(0, 0, sz, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(0, 0, sz * 0.35, 0, Math.PI * 2); ctx.fill();
+    } else if (low.includes("destroy")) {
+      ctx.beginPath();
+      ctx.moveTo(-sz, -sz); ctx.lineTo(sz, sz);
+      ctx.moveTo(sz, -sz); ctx.lineTo(-sz, sz);
+      ctx.stroke();
+    } else if (low.includes("arrow") || low.includes("ambush")) {
+      ctx.beginPath();
+      ctx.moveTo(0, -sz * 1.3);
+      ctx.lineTo(sz * 0.85, sz * 0.4);
+      ctx.lineTo(sz * 0.32, sz * 0.4);
+      ctx.lineTo(sz * 0.32, sz * 1.2);
+      ctx.lineTo(-sz * 0.32, sz * 1.2);
+      ctx.lineTo(-sz * 0.32, sz * 0.4);
+      ctx.lineTo(-sz * 0.85, sz * 0.4);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (low.includes("warning") || low.includes("triangle")) {
+      ctx.beginPath();
+      ctx.moveTo(0, -sz * 1.15);
+      ctx.lineTo(sz * 1.05, sz * 0.9);
+      ctx.lineTo(-sz * 1.05, sz * 0.9);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -sz * 0.45); ctx.lineTo(0, sz * 0.3);
+      ctx.stroke();
+    } else if (low.includes("flag")) {
+      ctx.beginPath();
+      ctx.moveTo(-sz * 0.45, sz * 1.1);
+      ctx.lineTo(-sz * 0.45, -sz * 1.05);
+      ctx.lineTo(sz * 0.95, -sz * 0.55);
+      ctx.lineTo(-sz * 0.45, 0);
+      ctx.fill();
+      ctx.stroke();
+    } else if (low.includes("pickup") || low.includes("start") || low.includes("end") || low.includes("box") || low.startsWith("b_")) {
+      ctx.strokeRect(-sz, -sz * 0.72, sz * 2, sz * 1.44);
+      if (low.includes("inf")) {
+        ctx.beginPath();
+        ctx.moveTo(-sz, -sz * 0.72); ctx.lineTo(sz, sz * 0.72);
+        ctx.moveTo(sz, -sz * 0.72); ctx.lineTo(-sz, sz * 0.72);
+        ctx.stroke();
+      }
+    } else if (low.startsWith("o_") || low.includes("unknown")) {
+      ctx.beginPath();
+      ctx.moveTo(0, -sz * 1.1); ctx.lineTo(sz * 1.1, 0); ctx.lineTo(0, sz * 1.1); ctx.lineTo(-sz * 1.1, 0);
+      ctx.closePath();
+      ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(0, 0, sz * 0.6, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  function drawMapMarker(ctx, rawMk, worldToScreen, scale) {
+    const mk = normalizeMarker(rawMk);
+    if (!mk || !mk.pos || mk.pos.length < 2 || mk.al <= 0.01) return;
+    if (mk.sh === "ICON" && (mk.tp === "Empty" || mk.tp === "") && !mk.txt) return;
+    const [sx, sy] = worldToScreen(mk.pos[0], mk.pos[1]);
+    const dirRad = (mk.dir * Math.PI) / 180;
+
+    ctx.save();
+    if (mk.sh === "ELLIPSE" || mk.sh === "RECTANGLE") {
+      const rx = (mk.sz[0] || 0) * scale;
+      const ry = (mk.sz[1] || 0) * scale;
+      if (rx < 1 && ry < 1) { ctx.restore(); return; }
+      ctx.translate(sx, sy);
+      if (dirRad !== 0) ctx.rotate(dirRad);
+      const isBorderOnly = mk.br === "Border";
+      const fillAlpha = isBorderOnly ? 0 : (mk.br === "SolidFull" ? 0.42 : 0.16) * mk.al;
+      ctx.strokeStyle = rgbaStr(mk.col, 0.85 * mk.al);
+      ctx.fillStyle = rgbaStr(mk.col, fillAlpha);
+      ctx.lineWidth = 1.6;
+      if (mk.br && mk.br !== "Solid" && mk.br !== "SolidFull" && mk.br !== "Border" && mk.br !== "SolidBorder") {
+        ctx.setLineDash([5, 4]);
+      }
+      ctx.beginPath();
+      if (mk.sh === "ELLIPSE") ctx.ellipse(0, 0, rx, ry, 0, 0, Math.PI * 2);
+      else ctx.rect(-rx, -ry, rx * 2, ry * 2);
+      if (!isBorderOnly) ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      if (mk.txt) {
+        ctx.rotate(-dirRad);
+        ctx.font = "600 11px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.strokeStyle = "rgba(8, 13, 20, 0.85)";
+        ctx.lineWidth = 3;
+        ctx.strokeText(mk.txt, 0, -ry - 5);
+        ctx.fillStyle = rgbaStr(mk.col, 0.95);
+        ctx.fillText(mk.txt, 0, -ry - 5);
+      }
+    } else if (mk.sh === "ICON") {
+      const sz = Math.max(5.5, Math.min(11, 7 * Math.max(mk.sz[0] || 1, mk.sz[1] || 1)));
+      ctx.translate(sx, sy);
+      if (dirRad !== 0) ctx.rotate(dirRad);
+      ctx.strokeStyle = rgbaStr(mk.col, 0.95 * mk.al);
+      ctx.fillStyle = rgbaStr(mk.col, 0.85 * mk.al);
+      ctx.lineWidth = 2;
+      if (mk.tp && mk.tp !== "Empty") drawMarkerGlyph(ctx, mk.tp, sz);
+      if (dirRad !== 0) ctx.rotate(-dirRad);
+      if (mk.txt) {
+        ctx.font = "600 11px 'IBM Plex Sans', sans-serif";
+        ctx.textAlign = "left";
+        ctx.strokeStyle = "rgba(8, 13, 20, 0.9)";
+        ctx.lineWidth = 3;
+        ctx.strokeText(mk.txt, sz + 5, 4);
+        ctx.fillStyle = rgbaStr(mk.col, 0.98 * mk.al);
+        ctx.fillText(mk.txt, sz + 5, 4);
+      }
+      if (mk.by && scale > 0.14) {
+        ctx.font = "10px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "left";
+        ctx.fillStyle = "rgba(180, 198, 218, 0.78)";
+        ctx.fillText(`(${mk.by})`, sz + 5, 16);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawOrdnanceFx(ctx, ord, ageS, worldToScreen, scale) {
+    if (!ord || !ord.pos || ord.pos.length < 2 || ageS < 0) return;
+    const k = ord.k || ord.kind || "smoke";
+    const [sx, sy] = worldToScreen(ord.pos[0], ord.pos[1]);
+    const rgb = ORD_RGB[ord.col || "white"] || ORD_RGB.white;
+
+    ctx.save();
+    if (k === "smoke" && ageS <= 52) {
+      const fade = ageS < 3 ? (ageS / 3) : Math.max(0, 1 - (ageS - 3) / 49);
+      const baseR = Math.max(10, Math.min(44, (14 + ageS * 0.45) * Math.max(0.35, scale * 3.5)));
+      const puffs = [[0, 0, 1], [0.42, -0.25, 0.72], [-0.38, 0.22, 0.75], [0.18, 0.38, 0.65]];
+      for (const [ox, oy, rm] of puffs) {
+        ctx.beginPath();
+        ctx.arc(sx + ox * baseR, sy + oy * baseR, baseR * rm, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(${rgb}, ${(0.28 * fade).toFixed(3)})`;
+        ctx.fill();
+      }
+      ctx.strokeStyle = `rgba(${rgb}, ${(0.65 * fade).toFixed(3)})`;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.arc(sx, sy, baseR * 0.9, 0, Math.PI * 2);
+      ctx.stroke();
+      if (ageS < 18) {
+        ctx.setLineDash([]);
+        ctx.font = "600 9px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.fillStyle = `rgba(${rgb}, ${(0.95 * fade).toFixed(3)})`;
+        ctx.fillText(`SMOKE (${ord.col || "white"})`, sx, sy - baseR - 3);
+      }
+    } else if (k === "flare" && ageS <= 38) {
+      const fade = Math.max(0, 1 - ageS / 38);
+      const rad = Math.max(16, Math.min(54, 85 * scale));
+      const grad = ctx.createRadialGradient(sx, sy, 2, sx, sy, rad);
+      grad.addColorStop(0, `rgba(${rgb}, ${(0.7 * fade).toFixed(3)})`);
+      grad.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = `rgba(255, 255, 255, ${(0.95 * fade).toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(sx, sy, 3.2, 0, Math.PI * 2); ctx.fill();
+    } else if (k === "rocket" && ageS <= 10) {
+      const fade = Math.max(0, 1 - ageS / 10);
+      const radAng = (((ord.dir || 0) - 90) * Math.PI) / 180;
+      const len = 26 + ageS * 4;
+      const ex = sx + Math.cos(radAng) * len;
+      const ey = sy + Math.sin(radAng) * len;
+      ctx.strokeStyle = `rgba(249, 115, 22, ${fade.toFixed(3)})`;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
+      ctx.fillStyle = `rgba(253, 224, 71, ${fade.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(ex, ey, 3.2, 0, Math.PI * 2); ctx.fill();
+      if (ageS < 5) {
+        ctx.font = "bold 10px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("AT/RPG", ex, ey - 7);
+      }
+    } else if (k === "mortar" && ageS <= 14) {
+      const fade = Math.max(0, 1 - ageS / 14);
+      const r = 8 + ageS * 2.2;
+      ctx.strokeStyle = `rgba(250, 204, 21, ${fade.toFixed(3)})`;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(sx, sy, r * 0.55, 0, Math.PI * 2); ctx.stroke();
+      if (ageS < 6) {
+        ctx.fillStyle = `rgba(254, 240, 138, ${fade.toFixed(3)})`;
+        ctx.font = "bold 10px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.fillText("MORTAR", sx, sy - r - 4);
+      }
+    } else if (k === "grenade" && ageS <= 8) {
+      const fade = Math.max(0, 1 - ageS / 8);
+      const r = 5 + ageS * 2.5;
+      ctx.strokeStyle = `rgba(251, 146, 60, ${fade.toFixed(3)})`;
+      ctx.fillStyle = `rgba(251, 146, 60, ${(0.25 * fade).toFixed(3)})`;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawScaleBar(ctx, canvas, scale) {
+    if (!scale || scale <= 0) return;
+    const steps = [25, 50, 100, 250, 500, 1000, 2000, 5000, 10000];
+    let meters = 500;
+    for (const st of steps) {
+      const px = st * scale;
+      if (px >= 72 && px <= 190) { meters = st; break; }
+      if (px < 72) meters = st;
+    }
+    const pxW = Math.max(36, Math.min(220, meters * scale));
+    const x1 = canvas.width - 14;
+    const x0 = x1 - pxW;
+    const y = canvas.height - 18;
+
+    ctx.save();
+    ctx.fillStyle = "rgba(10, 16, 24, 0.84)";
+    ctx.strokeStyle = "rgba(35, 51, 72, 0.9)";
+    ctx.lineWidth = 1;
+    ctx.fillRect(x0 - 8, y - 20, pxW + 16, 28);
+    ctx.strokeRect(x0 - 8, y - 20, pxW + 16, 28);
+
+    ctx.strokeStyle = "#cbd5e1";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x0, y - 5); ctx.lineTo(x0, y);
+    ctx.lineTo(x1, y); ctx.lineTo(x1, y - 5);
+    ctx.moveTo((x0 + x1) / 2, y - 3); ctx.lineTo((x0 + x1) / 2, y);
+    ctx.stroke();
+
+    ctx.fillStyle = "#e2ebf5";
+    ctx.font = "600 10px 'IBM Plex Mono', monospace";
+    ctx.textAlign = "center";
+    const lbl = meters >= 1000 ? `${meters / 1000} km` : `${meters} m`;
+    ctx.fillText(lbl, (x0 + x1) / 2, y - 8);
+    ctx.restore();
+  }
+
+  function sampleElev(atlas, wx, wy) {
+    if (!atlas || !atlas._elev || !atlas.grid) return 0;
+    const g = atlas.grid;
+    const ix = Math.max(0, Math.min(g.nx - 1, Math.round(wx / g.step)));
+    const iy = Math.max(0, Math.min(g.ny - 1, Math.round(wy / g.step)));
+    return atlas._elev[iy * g.nx + ix];
+  }
+
+  function drawRulerAndLosProfile(ctx, canvas, ruler, worldToScreen, atlas) {
+    if (!ruler || !ruler.a || !ruler.b) return;
+    const [ax, ay] = ruler.a;
+    const [bx, by] = ruler.b;
+    const dist = Math.hypot(bx - ax, by - ay);
+    if (dist < 1) return;
+
+    const [sax, say] = worldToScreen(ax, ay);
+    const [sbx, sby] = worldToScreen(bx, by);
+    const az = ((Math.atan2(bx - ax, by - ay) * 180) / Math.PI + 360) % 360;
+    const hasElev = Boolean(atlas && atlas._elev);
+    const eA = hasElev ? sampleElev(atlas, ax, ay) : 0;
+    const eB = hasElev ? sampleElev(atlas, bx, by) : 0;
+    const dElev = Math.round(eB - eA);
+
+    // Sample 64 terrain points along segment for LOS check (+2m eye height)
+    const N = 64;
+    const prof = [];
+    let blockedIdx = -1;
+    let maxBlockDiff = 0;
+    let minE = Math.min(eA, eB);
+    let maxE = Math.max(eA, eB);
+    if (hasElev) {
+      for (let i = 0; i <= N; i++) {
+        const f = i / N;
+        const wx = ax + (bx - ax) * f;
+        const wy = ay + (by - ay) * f;
+        const th = sampleElev(atlas, wx, wy);
+        const losH = (eA + 2) + ((eB + 2) - (eA + 2)) * f;
+        prof.push({ f, th, losH });
+        if (th < minE) minE = th;
+        if (th > maxE) maxE = th;
+        if (i > 1 && i < N - 1 && th > losH + 1.5) {
+          const over = th - losH;
+          if (over > maxBlockDiff) {
+            maxBlockDiff = over;
+            blockedIdx = i;
+          }
+        }
+      }
+    }
+
+    const clear = blockedIdx < 0;
+    const lineCol = hasElev ? (clear ? "#22c55e" : "#ef4444") : "#38bdf8";
+
+    ctx.save();
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 2.2;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(sax, say); ctx.lineTo(sbx, sby); ctx.stroke();
+    ctx.setLineDash([]);
+
+    for (const [px, py] of [[sax, say], [sbx, sby]]) {
+      ctx.fillStyle = lineCol;
+      ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2); ctx.fill();
+    }
+
+    if (!clear && blockedIdx > 0) {
+      const bf = blockedIdx / N;
+      const [mx, my] = worldToScreen(ax + (bx - ax) * bf, ay + (by - ay) * bf);
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(mx - 5, my - 5); ctx.lineTo(mx + 5, my + 5);
+      ctx.moveTo(mx + 5, my - 5); ctx.lineTo(mx - 5, my + 5);
+      ctx.stroke();
+    }
+
+    const dTxt = dist >= 1000 ? `${(dist / 1000).toFixed(2)} km` : `${Math.round(dist)} m`;
+    const eTxt = hasElev ? ` · Δ${dElev >= 0 ? "+" : ""}${dElev}m` : "";
+    const tag = `${dTxt} · ${String(Math.round(az)).padStart(3, "0")}°${eTxt}`;
+    const midX = (sax + sbx) / 2;
+    const midY = (say + sby) / 2 - 12;
+    ctx.font = "600 11px 'IBM Plex Mono', monospace";
+    const tw = ctx.measureText(tag).width;
+    ctx.fillStyle = "rgba(8, 13, 20, 0.9)";
+    ctx.fillRect(midX - tw / 2 - 6, midY - 11, tw + 12, 18);
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(midX - tw / 2 - 6, midY - 11, tw + 12, 18);
+    ctx.fillStyle = "#e2ebf5";
+    ctx.textAlign = "center";
+    ctx.fillText(tag, midX, midY + 2);
+
+    // 2D Terrain Elevation & LOS Profile Panel (top-right)
+    if (hasElev && prof.length > 2) {
+      const pw = 248, ph = 92;
+      const bx0 = canvas.width - pw - 14;
+      const by0 = 56;
+      ctx.fillStyle = "rgba(9, 15, 23, 0.92)";
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(bx0, by0, pw, ph);
+      ctx.strokeRect(bx0, by0, pw, ph);
+
+      ctx.font = "600 10px 'IBM Plex Mono', monospace";
+      ctx.textAlign = "left";
+      ctx.fillStyle = clear ? "#86efac" : "#fca5a5";
+      const losLbl = clear ? "LOS CLEAR (+2m eye)" : `BLOCKED @ ${Math.round((blockedIdx / N) * dist)}m`;
+      ctx.fillText(losLbl, bx0 + 8, by0 + 14);
+      ctx.textAlign = "right";
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(`${Math.round(eA)}m -> ${Math.round(eB)}m`, bx0 + pw - 8, by0 + 14);
+
+      const gx0 = bx0 + 8, gy0 = by0 + 22, gw = pw - 16, gh = ph - 30;
+      const spanE = Math.max(20, (maxE + 6) - (minE - 4));
+      const yFor = (h) => gy0 + gh - ((h - (minE - 4)) / spanE) * gh;
+
+      // Terrain polygon
+      ctx.beginPath();
+      ctx.moveTo(gx0, gy0 + gh);
+      for (const pt of prof) {
+        ctx.lineTo(gx0 + pt.f * gw, yFor(pt.th));
+      }
+      ctx.lineTo(gx0 + gw, gy0 + gh);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(74, 130, 88, 0.42)";
+      ctx.fill();
+      ctx.strokeStyle = "#86efac";
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+
+      // Sightline
+      ctx.beginPath();
+      ctx.moveTo(gx0, yFor(eA + 2));
+      ctx.lineTo(gx0 + gw, yFor(eB + 2));
+      ctx.strokeStyle = lineCol;
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
+  root.MCoTacticalGfx = {
+    TEAM_STYLES,
+    teamStyle,
+    classifyVehicle,
+    shortVehicleLabel,
+    drawVehicleIcon,
+    groupMountedPlayers,
+    drawFacingWedge,
+    drawSuppressionHalo,
+    drawEnemyDiamond,
+    drawEnemySoldier,
+    normalizeMarker,
+    drawMapMarker,
+    drawOrdnanceFx,
+    drawScaleBar,
+    drawRulerAndLosProfile,
+  };
+})(typeof window !== "undefined" ? window : globalThis);

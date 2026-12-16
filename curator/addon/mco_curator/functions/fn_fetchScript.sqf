@@ -1,27 +1,16 @@
 private _owner = remoteExecutedOwner;
-
-private _notify = {
-    params ["_msg", "_targetOwner"];
-    diag_log _msg;
-    if (_targetOwner > 0) then {
-        [_msg] remoteExec ["systemChat", _targetOwner];
-    } else {
-        if (hasInterface) then {
-            systemChat _msg;
-        };
-    };
-};
+[] call mco_fnc_fetchInit;
 
 if (!isServer) exitWith {
-    ["[mco_fetch] Run on SERVER EXEC (not Local).", _owner] call _notify;
+    private _msg = "[mco_fetch] Run on SERVER EXEC (not Local).";
+    diag_log _msg;
+    if (hasInterface) then { systemChat _msg; };
     false
 };
 
-[] call mco_fnc_fetchInit;
-
 private _ver = ("mco_curator" callExtension ["version", []]) param [0, ""];
 if (_ver isEqualTo "") exitWith {
-    ["[mco_fetch] ERROR: Native extension mco_curator_x64 (.dll/.so) is not loaded.", _owner] call _notify;
+    ["[mco_fetch] ERROR: Native extension mco_curator_x64 (.dll/.so) is not loaded.", _owner] call mco_fetch_notify;
     false
 };
 
@@ -56,7 +45,7 @@ if (_this isEqualType "") then {
 };
 
 if (_requests isEqualTo []) exitWith {
-    ["[mco_fetch] ERROR: Expected URL string, [url, args, mode], or [url1, url2, ...].", _owner] call _notify;
+    ["[mco_fetch] ERROR: Expected URL string, [url, args, mode], or [url1, url2, ...].", _owner] call mco_fetch_notify;
     false
 };
 
@@ -71,7 +60,7 @@ private _ok = true;
     _res params [["_out", "", [""]], ["_rc", -1, [0]]];
 
     if (_rc != 0) exitWith {
-        [format ["[mco_fetch] ERROR (%1): %2", _url, _out], _owner] call _notify;
+        [format ["[mco_fetch] ERROR (%1): %2", _url, _out], _owner] call mco_fetch_notify;
         _ok = false;
     };
 

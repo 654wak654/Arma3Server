@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from c2_engine import C2Engine, CommanderIntelItem
 from commander_picture import CommanderPicture
-from world_model import WorldModel, is_fresh_visual
+from world_model import ENEMY_SIDES, WorldModel, is_fresh_visual, sector_leash_m
 
 
 def _safe_int(val: Any, default: int = -1) -> int:
@@ -94,7 +94,6 @@ class CuratorFSM:
         self.last_hat_b_call: float = -999.0
         self._civ_react_zones: list[tuple[float, float, float, str]] = []
         self.proposals: list[ProposalRecord] = []
-        self.executed_history: list[dict[str, Any]] = []
         self.bookmarks: list[dict[str, Any]] = []
         self.director_notes: list[dict[str, Any]] = []
         self._prop_seq: int = 0
@@ -111,14 +110,20 @@ class CuratorFSM:
         self.last_hat_b_call = -999.0
         self._civ_react_zones.clear()
         self.proposals.clear()
-        self.executed_history.clear()
         self.bookmarks.clear()
         self.director_notes.clear()
         self._prop_seq = 0
         self._battered_sites_reported.clear()
         self._action_meta.clear()
 
-    def record_dispatched(self, action_id: str, act: dict[str, Any], now: float) -> None:
+    def record_dispatched(
+        self,
+        action_id: str,
+        act: dict[str, Any],
+        now: float,
+        pic_snap: dict[str, Any] | None = None,
+        used_ambient: bool = False,
+    ) -> None:
         gid = _safe_int(act.get("group_id"), -1)
         prev_order_t: float | None = None
         used_maneuver = False
@@ -129,29 +134,22 @@ class CuratorFSM:
             if g is not None:
                 prev_order_t = g.last_order_time
                 g.last_order_time = now
-        self.executed_history.append({
-            "action_id": action_id,
-            "t": int(now),
-            "kind": act.get("kind"),
-            "gid": gid if gid >= 0 else None,
-        })
-        if len(self.executed_history) > 80:
-            self.executed_history = self.executed_history[-80:]
         self._action_meta[action_id] = {
             "t": now,
             "gid": gid,
             "prev_order_t": prev_order_t,
             "used_maneuver": used_maneuver,
+            "pic_snap": pic_snap,
+            "used_ambient": used_ambient,
         }
         if len(self._action_meta) > 120:
             oldest = list(self._action_meta.keys())[:-80]
             for k in oldest:
                 self._action_meta.pop(k, None)
 
-    def rollback_dispatched(self, action_id: str) -> None:
+    def rollback_dispatched(self, action_id: str, picture: CommanderPicture | None = None) -> None:
         if not action_id:
             return
-        self.executed_history = [h for h in self.executed_history if h.get("action_id") != action_id]
         meta = self._action_meta.pop(action_id, None)
         if not meta:
             return
@@ -167,6 +165,10 @@ class CuratorFSM:
             g = self.wm.groups.get(gid)
             if g is not None and g.last_order_time == meta["t"]:
                 g.last_order_time = prev_t
+        if picture is not None and meta.get("pic_snap"):
+            picture.rollback_order(meta["pic_snap"])
+        if meta.get("used_ambient") and self.wm.ambient_spawns_used > 0:
+            self.wm.ambient_spawns_used -= 1
 
     def next_proposal_id(self) -> str:
         self._prop_seq += 1
@@ -198,7 +200,7 @@ class CuratorFSM:
             and self.c2.group_can_reach_command(g)
             and any(p["knows"] >= 2.0 and is_fresh_visual(p, self.wm.mission_time, 60.0) for p in g.perceptions)
             for g in self.wm.groups.values()
-            if g.side in ("EAST", "GUER", "INDEP")
+            if g.side in ENEMY_SIDES
         ):
             target = "ACTIVE_CONTACT"
             self.last_contact_time = self.wm.mission_time
@@ -402,7 +404,7 @@ class CuratorFSM:
             g = self.wm.groups.get(gid)
             if g is None or g.combat_effective <= 0:
                 return False, f"group_dead_or_missing:{gid}"
-            if g.side not in ("EAST", "GUER", "INDEP"):
+            if g.side not in ENEMY_SIDES:
                 return False, f"invalid_target_side:{g.side}"
             if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
                 return False, f"group_protected:{g.role}"
@@ -411,14 +413,23 @@ class CuratorFSM:
                 return False, "order_no_comms"
             # Never interrupt a group already actively engaged in a firefight with a probe order
             if kind == "dispatch_investigate":
+                mode = str(action.get("mode") or "cautious_probe").lower()
+                action["mode"] = "scout_pair" if mode == "scout_pair" else "cautious_probe"
                 active_lambs = g.lambs_tactic in ("Contact!", "Holding!", "Flanking", "Suppressing")
                 fresh_vis = any(p["knows"] >= 1.5 and is_fresh_visual(p, now, 30.0) for p in g.perceptions)
                 if g.behaviour == "COMBAT" or active_lambs or fresh_vis:
                     return False, "group_already_in_combat"
+            if kind == "task_maneuver_group":
+                order = str(action.get("order") or "patrol_shift")
+                if order not in ("patrol_shift", "creep_flank", "hunt_area", "cqb_clear", "assault_pos", "defend_garrison"):
+                    return False, f"unknown_order:{order}"
+                action["order"] = order
             # Sector leash: keep squads/vehicles anchored to their own objective/sector
             if kind in ("dispatch_investigate", "task_maneuver_group"):
+                if g.veh_cls and (not g.veh_can_move) and g.count <= 3:
+                    return False, "vehicle_immobilized"
                 is_mobile_veh = bool(g.veh_cls) and g.veh_cat not in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG")
-                max_leash = (2500.0 if g.tier == "LOW" else 3500.0) if is_mobile_veh else 2000.0
+                max_leash = sector_leash_m(g.tier, is_mobile_veh)
                 dist_cur = math.hypot(pos[0] - g.pos[0], pos[1] - g.pos[1])
                 dist_home = math.hypot(pos[0] - g.start_pos[0], pos[1] - g.start_pos[1])
                 leash_dist = max(dist_cur, dist_home)
@@ -454,7 +465,7 @@ class CuratorFSM:
             tg = self.wm.groups.get(tg_id)
             if fg is None or tg is None or fg.combat_effective <= 0 or tg.combat_effective <= 0:
                 return False, "relay_group_dead"
-            if fg.side not in ("EAST", "GUER", "INDEP") or tg.side not in ("EAST", "GUER", "INDEP"):
+            if fg.side not in ENEMY_SIDES or tg.side not in ENEMY_SIDES:
                 return False, "relay_invalid_side"
             if tg.locked or tg.role in ("LOCKED", "CIVILIAN"):
                 return False, f"relay_target_protected:{tg.role}"
@@ -463,14 +474,26 @@ class CuratorFSM:
             ok, reason = self.c2.can_communicate(fg, tg)
             if not ok:
                 return False, f"relay_no_comms:{reason}"
+            # Initial spotter->HQ delay already elapsed; clamp rebroadcast hop to 5..25s by tier
+            tier_default = {"LOW": 18.0, "NORM": 12.0, "HIGH": 8.0, "SUPER": 5.0}.get(fg.tier, 12.0)
+            raw_delay = action.get("delay_s")
+            try:
+                d_val = float(raw_delay) if (raw_delay is not None and not isinstance(raw_delay, bool)) else tier_default
+            except (TypeError, ValueError):
+                d_val = tier_default
+            if not math.isfinite(d_val) or d_val <= 0.0:
+                d_val = tier_default
+            action["delay_s"] = round(max(5.0, min(25.0, d_val)), 1)
 
         elif kind == "fire_signal_flare":
             pos = _safe_pos2(action.get("pos"), self.wm.world_size)
             if pos is None:
                 return False, "bad_pos"
             action["pos"] = pos
+            col = str(action.get("color") or "red").lower()
+            action["color"] = col if col in ("red", "white", "green", "yellow") else "red"
             near = any(
-                g.side in ("EAST", "GUER", "INDEP")
+                g.side in ENEMY_SIDES
                 and g.combat_effective > 0
                 and self.c2.can_receive_order(g)
                 and math.hypot(g.pos[0] - pos[0], g.pos[1] - pos[1]) <= 350.0
@@ -481,24 +504,65 @@ class CuratorFSM:
 
         elif kind == "modulate_mortar":
             m_act = str(action.get("action") or "pause").lower()
+            if m_act not in ("illum", "smoke", "suppress", "pause"):
+                return False, f"invalid_mortar_action:{m_act}"
             action["action"] = m_act
             if m_act != "pause":
                 pos = _safe_pos2(action.get("pos"), self.wm.world_size)
                 if pos is None:
                     return False, "bad_pos"
                 action["pos"] = pos
-            has_mortar = any(
-                g.veh_cat == "STATIC_MORTAR" and g.combat_effective > 0 and self.c2.can_receive_order(g)
-                for g in self.wm.groups.values()
-            )
-            if not has_mortar:
-                return False, "no_live_mortar"
+            mgid = _safe_int(action.get("group_id"), -1)
+            picked_mortar = None
+            if mgid >= 0:
+                mg = self.wm.groups.get(mgid)
+                if mg is None or mg.veh_cat != "STATIC_MORTAR" or mg.combat_effective <= 0:
+                    return False, f"invalid_mortar_group:{mgid}"
+                if not self.c2.can_receive_order(mg):
+                    return False, "order_no_comms"
+                action["group_id"] = mgid
+                picked_mortar = mg
+            else:
+                live_mortars = [
+                    g for g in self.wm.groups.values()
+                    if g.veh_cat == "STATIC_MORTAR" and g.combat_effective > 0 and self.c2.can_receive_order(g)
+                ]
+                if not live_mortars:
+                    return False, "no_live_mortar"
+                if m_act != "pause":
+                    ready = [g for g in live_mortars if g.veh_can_fire and g.mortar_ammo != 0]
+                    if not ready:
+                        return False, "mortar_out_of_ammo" if any(g.veh_can_fire for g in live_mortars) else "mortar_disabled"
+                    in_rng = []
+                    for g in ready:
+                        mr = self.wm.catalog.vehicle_trait(g.veh_cls).get("mortar_range")
+                        if not mr or len(mr) != 2 or (float(mr[0]) <= math.hypot(pos[0] - g.pos[0], pos[1] - g.pos[1]) <= float(mr[1])):
+                            in_rng.append(g)
+                    if not in_rng:
+                        return False, "mortar_out_of_range"
+                    picked_mortar = in_rng[0]
+                    action["group_id"] = picked_mortar.gid
+                elif len(live_mortars) == 1:
+                    picked_mortar = live_mortars[0]
+                    action["group_id"] = picked_mortar.gid
+            if m_act != "pause" and picked_mortar is not None:
+                if not picked_mortar.veh_can_fire:
+                    return False, "mortar_disabled"
+                if picked_mortar.mortar_ammo == 0:
+                    return False, "mortar_out_of_ammo"
+                m_rng = self.wm.catalog.vehicle_trait(picked_mortar.veh_cls).get("mortar_range")
+                if m_rng and len(m_rng) == 2:
+                    d_m = math.hypot(pos[0] - picked_mortar.pos[0], pos[1] - picked_mortar.pos[1])
+                    if d_m < float(m_rng[0]) or d_m > float(m_rng[1]):
+                        return False, f"mortar_out_of_range:{int(d_m)}m"
 
         elif kind == "civ_react_area":
             pos = _safe_pos2(action.get("center_pos") or action.get("pos"), self.wm.world_size)
             if pos is None:
                 return False, "bad_pos"
             action["center_pos"] = pos
+            mood = str(action.get("mood") or "shelter_indoors").lower()
+            action["mood"] = mood if mood in ("shelter_indoors", "flee_away", "resume_calm") else "shelter_indoors"
 
         elif kind == "civ_divert_traffic":
             pos = _safe_pos2(action.get("avoid_pos") or action.get("pos"), self.wm.world_size)
@@ -507,7 +571,9 @@ class CuratorFSM:
             action["avoid_pos"] = pos
 
         elif kind == "spawn_ambient_world":
-            skind = str(action.get("spawn_kind") or "civ_vehicle")
+            skind = str(action.get("spawn_kind") or "civ_vehicle").lower()
+            if skind not in ("civ_vehicle", "enemy_scout_pair", "enemy_road_patrol"):
+                return False, f"invalid_spawn_kind:{skind}"
             from_pos = _safe_pos2(action.get("from_pos"), self.wm.world_size)
             to_pos = _safe_pos2(action.get("to_pos"), self.wm.world_size)
             if from_pos is None or to_pos is None:
@@ -538,6 +604,10 @@ class CuratorFSM:
 
     def score_zeus_agreement(self) -> dict[str, Any]:
         """Simple v1 time/space matcher: same gid OR target within 250m and +-90s."""
+        tactical_zeus = [
+            za for za in self.wm.zeus_actions
+            if (za["tactical"] if "tactical" in za else self.wm._is_tactical_zeus_edit(za))
+        ]
         matched_zeus_indices: set[int] = set()
         agreed = 0
         diverged = 0
@@ -554,7 +624,12 @@ class CuratorFSM:
             pgid = pr.action.get("group_id") or pr.action.get("to_group")
             ppos = pr.action.get("pos") or pr.action.get("target_pos") or pr.action.get("center_pos") or pr.action.get("from_pos")
             near_zeus = []
-            for zi, za in enumerate(self.wm.zeus_actions):
+            for zi, za in enumerate(tactical_zeus):
+                zside = za.get("side", "")
+                if pr.hat == "A" and zside == "CIV":
+                    continue
+                if pr.hat == "B" and zside in ENEMY_SIDES:
+                    continue
                 if abs(za["t"] - pr.t) <= 90.0:
                     same_gid = pgid is not None and za.get("gid") == pgid
                     near_pos = False
@@ -576,7 +651,7 @@ class CuratorFSM:
                 pr.zeus_match = "CURATOR_ONLY"
                 curator_only += 1
 
-        zeus_only = max(0, len(self.wm.zeus_actions) - len(matched_zeus_indices))
+        zeus_only = max(0, len(tactical_zeus) - len(matched_zeus_indices))
         active_props = agreed + diverged + curator_only
         return {
             "total_proposals": len(self.proposals),

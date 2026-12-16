@@ -54,8 +54,43 @@ std::string winErrStr(const char *prefix, DWORD err) {
     return std::string(prefix) + " (WinHTTP error " + std::to_string(err) + ")";
 }
 
-bool isRedirectStatus(DWORD code) {
-    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+bool readWinHttpBody(
+    HINTERNET req,
+    size_t maxBytes,
+    size_t chunkBytes,
+    const char *limitErr,
+    std::string &outBody,
+    std::string &outErr
+) {
+    std::vector<char> buf(chunkBytes);
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req, &avail)) {
+            outErr = winErrStr("WinHttpQueryDataAvailable failed", GetLastError());
+            return false;
+        }
+        if (avail == 0) {
+            return true;
+        }
+        while (avail > 0) {
+            DWORD toRead = avail < buf.size() ? avail : static_cast<DWORD>(buf.size());
+            DWORD got = 0;
+            if (!WinHttpReadData(req, buf.data(), toRead, &got)) {
+                outErr = winErrStr("WinHttpReadData failed", GetLastError());
+                return false;
+            }
+            if (got == 0) {
+                avail = 0;
+                break;
+            }
+            if (outBody.size() + got > maxBytes) {
+                outErr = limitErr;
+                return false;
+            }
+            outBody.append(buf.data(), got);
+            avail = got <= avail ? (avail - got) : 0;
+        }
+    }
 }
 
 struct ScopedWinHttp {
@@ -167,34 +202,8 @@ HttpResponse httpPostJson(
     }
 
     std::string body;
-    std::vector<char> buf(8192);
-    for (;;) {
-        DWORD avail = 0;
-        if (!WinHttpQueryDataAvailable(req.h, &avail)) {
-            res.error = winErrStr("WinHttpQueryDataAvailable failed", GetLastError());
-            return res;
-        }
-        if (avail == 0) {
-            break;
-        }
-        while (avail > 0) {
-            DWORD toRead = avail < buf.size() ? avail : static_cast<DWORD>(buf.size());
-            DWORD got = 0;
-            if (!WinHttpReadData(req.h, buf.data(), toRead, &got)) {
-                res.error = winErrStr("WinHttpReadData failed", GetLastError());
-                return res;
-            }
-            if (got == 0) {
-                avail = 0;
-                break;
-            }
-            if (body.size() + got > kMaxSidecarResponseBytes) {
-                res.error = "Response exceeded limit";
-                return res;
-            }
-            body.append(buf.data(), got);
-            avail = got <= avail ? (avail - got) : 0;
-        }
+    if (!readWinHttpBody(req.h, kMaxSidecarResponseBytes, 8192, "Response exceeded limit", body, res.error)) {
+        return res;
     }
 
     res.statusCode = static_cast<long>(statusCode);
@@ -352,34 +361,8 @@ HttpResponse httpFetchGet(const std::string &initialUrl) {
         }
 
         std::string body;
-        std::vector<char> buf(16384);
-        for (;;) {
-            DWORD avail = 0;
-            if (!WinHttpQueryDataAvailable(req.h, &avail)) {
-                res.error = winErrStr("WinHttpQueryDataAvailable failed", GetLastError());
-                return res;
-            }
-            if (avail == 0) {
-                break;
-            }
-            while (avail > 0) {
-                DWORD toRead = avail < buf.size() ? avail : static_cast<DWORD>(buf.size());
-                DWORD got = 0;
-                if (!WinHttpReadData(req.h, buf.data(), toRead, &got)) {
-                    res.error = winErrStr("WinHttpReadData failed", GetLastError());
-                    return res;
-                }
-                if (got == 0) {
-                    avail = 0;
-                    break;
-                }
-                if (body.size() + got > kMaxFetchResponseBytes) {
-                    res.error = "Response exceeded 2 MB limit";
-                    return res;
-                }
-                body.append(buf.data(), got);
-                avail = got <= avail ? (avail - got) : 0;
-            }
+        if (!readWinHttpBody(req.h, kMaxFetchResponseBytes, 16384, "Response exceeded 2 MB limit", body, res.error)) {
+            return res;
         }
 
         res.ok = true;

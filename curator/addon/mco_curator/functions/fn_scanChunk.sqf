@@ -7,21 +7,11 @@ switch (_step) do {
         private _opState = missionNamespace getVariable ["MCO_OP_State", createHashMap];
         private _opName = if (_opState isEqualType createHashMap) then { _opState getOrDefault ["opName", missionName] } else { missionName };
 
-        // Markers (NAI circles, objectives, base respawn)
+        // Markers (NAI circles, objectives, base respawn, player tactical markers)
         private _mkrs = [];
         {
-            private _mp = getMarkerPos _x;
-            private _ms = getMarkerSize _x;
-            _mkrs pushBack [
-                _x,
-                markerShape _x,
-                markerType _x,
-                markerBrush _x,
-                markerColor _x,
-                markerText _x,
-                [round (_mp select 0), round (_mp select 1)],
-                [round (_ms select 0), round (_ms select 1)]
-            ];
+            private _sm = [_x, -1, "", true] call MCO_CURATOR_SerializeMarker;
+            if (!isNil "_sm") then { _mkrs pushBack _sm; };
         } forEach allMapMarkers;
 
         // Tasks
@@ -70,59 +60,8 @@ switch (_step) do {
         // _arg = array of up to 5 groups
         private _out = [];
         {
-            if (isNull _x) then { continue };
-            private _sd = side _x;
-            if !(_sd in [east, independent, civilian]) then { continue };
-            private _alive = (units _x) select { alive _x };
-            if (_alive isEqualTo []) then { continue };
-            private _gid = [_x, true] call mco_curator_fnc_assignGid;
-            if (_gid < 0) then { continue };
-            private _ldr = leader _x;
-            private _pos = getPosASL _ldr;
-            private _v = vehicle _ldr;
-            private _inVeh = _v isNotEqualTo _ldr;
-            private _isGarrison =
-                (_x getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
-                || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
-            private _locked =
-                (_x getVariable ["mco_curator_locked", false])
-                || { _x getVariable ["lambs_danger_disableGroupAI", false] }
-                || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } };
-            private _eff = _alive select {
-                !(_x getVariable ["ACE_isUnconscious", false])
-                && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
-            };
-            private _hasLrPack = ({
-                (_x getVariable ["lambs_danger_dangerRadio", false])
-                || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
-                || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
-            } count _eff) > 0;
-            private _hasSrRadio = ({
-                (((assignedItems _x) + (items _x)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0
-            } count _eff) > 0;
-            private _hasVehRadio = _inVeh && { !isNil "TFAR_fnc_hasVehicleRadio" } && { _v call TFAR_fnc_hasVehicleRadio };
-            private _hasNvg = ({ (hmd _x) != "" } count _alive) > 0;
-            private _fac = faction _ldr;
-            private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
-            private _fCoef = if (!isNull _coefNs) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
-
-            _out pushBack (createHashMapFromArray [
-                ["gid", _gid],
-                ["sd", str _sd],
-                ["fac", _fac],
-                ["fcoef", _fCoef],
-                ["n", count _alive],
-                ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
-                ["lk", _locked],
-                ["vc", if (_inVeh) then { typeOf _v } else { "" }],
-                ["lrp", _hasLrPack],
-                ["srr", _hasSrRadio],
-                ["vr", _hasVehRadio],
-                ["nvg", _hasNvg],
-                ["ldr", typeOf _ldr],
-                ["lt", _x getVariable ["lambs_main_currentTactic", ""]],
-                ["wp", count (waypoints _x)]
-            ]);
+            private _row = [_x, true, [], false] call mco_curator_fnc_serializeGroup;
+            if (!isNil "_row") then { _out pushBack _row; };
         } forEach _arg;
 
         if !(_out isEqualTo []) then {

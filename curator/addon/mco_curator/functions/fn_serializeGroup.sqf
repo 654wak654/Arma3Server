@@ -1,0 +1,169 @@
+params ["_grp", ["_isInitial", false], ["_west", []], ["_includePercep", false]];
+if (!isServer || { isNull _grp }) exitWith { nil };
+
+private _sd = side _grp;
+if !(_sd in [east, independent, civilian]) exitWith { nil };
+
+private _alive = (units _grp) select { alive _x };
+private _gid = [_grp, _isInitial] call mco_curator_fnc_assignGid;
+if (_gid < 0) exitWith { nil };
+
+if (_alive isEqualTo []) exitWith {
+    if (_isInitial || { _grp getVariable ["mco_curator_deadSent", false] }) exitWith { nil };
+    _grp setVariable ["mco_curator_deadSent", true];
+    createHashMapFromArray [
+        ["gid", _gid],
+        ["sd", str _sd],
+        ["n", 0]
+    ]
+};
+
+if (_grp getVariable ["mco_curator_deadSent", false]) then {
+    _grp setVariable ["mco_curator_deadSent", false];
+};
+
+private _ldr = leader _grp;
+private _pos = getPosASL _ldr;
+private _uncon = { _x getVariable ["ACE_isUnconscious", false] } count _alive;
+private _cap = { _x getVariable ["ace_captives_isHandcuffed", false] } count _alive;
+
+private _isGarrison =
+    (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
+    || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
+private _locked =
+    (_grp getVariable ["mco_curator_locked", false])
+    || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
+    || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
+    || { _cap == count _alive };
+
+private _v = vehicle _ldr;
+private _inVeh = _v isNotEqualTo _ldr;
+private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
+
+private _qrfTransit = _grp getVariable ["mco_curator_qrf_transit", false];
+if (!_isInitial && { _qrfTransit }) then {
+    private _qrfAge = CBA_missionTime - (_grp getVariable ["mco_curator_qrf_since", CBA_missionTime]);
+    private _dismounted = !_inVeh;
+    private _groundArrived = (!(_v isKindOf "Air")) && { (behaviour _ldr == "COMBAT") || { (_qrfAge > 45) && { count (waypoints _grp) <= 1 } && { abs (speed _v) <= 3 } } };
+    if (_dismounted || { _groundArrived }) then {
+        _grp setVariable ["mco_curator_qrf_transit", false];
+        _qrfTransit = false;
+    };
+};
+
+private _eff = _alive select {
+    !(_x getVariable ["ACE_isUnconscious", false])
+    && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+};
+private _hasLrPack = false;
+private _hasSrRadio = false;
+{
+    if (!_hasLrPack && { [_x] call MCO_CURATOR_HasLrPack }) then { _hasLrPack = true; };
+    if (!_hasSrRadio && { [_x] call MCO_CURATOR_HasSrRadio }) then { _hasSrRadio = true; };
+    if (_hasLrPack && _hasSrRadio) exitWith {};
+} forEach _eff;
+
+private _hasVehRadio = _inVeh && { !isNil "TFAR_fnc_hasVehicleRadio" } && { _v call TFAR_fnc_hasVehicleRadio };
+private _hasNvg = ({ (hmd _x) != "" } count _eff) > 0;
+private _hasAt = ({ (secondaryWeapon _x) != "" } count _eff) > 0;
+private _vehMob = if (_inVeh) then { canMove _v } else { true };
+private _vehGun = if (_inVeh) then { canFire _v } else { true };
+private _mortarAmmo = -1;
+if (_inVeh && { _v isKindOf "StaticMortar" }) then {
+    _mortarAmmo = 0;
+    { _mortarAmmo = _mortarAmmo + (_x select 1); } forEach (magazinesAmmo _v);
+};
+
+private _fac = faction _ldr;
+private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
+private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
+
+private _unitsArr = [];
+private _uCap = (count _alive) min 24;
+for "_ui" from 0 to (_uCap - 1) do {
+    private _eu = _alive select _ui;
+    private _ep = getPosASL _eu;
+    private _eSt = if (_eu getVariable ["ace_captives_isHandcuffed", false]) then { 2 } else { if (_eu getVariable ["ACE_isUnconscious", false]) then { 1 } else { 0 } };
+    private _eRole = "";
+    if (_eu isEqualTo _ldr) then {
+        _eRole = "L";
+    } else {
+        if ((vehicle _eu) isNotEqualTo _eu) then {
+            _eRole = "V";
+        } else {
+            if ((secondaryWeapon _eu) != "") then {
+                _eRole = "A";
+            } else {
+                if ((_eu getUnitTrait "medic") || { (_eu getVariable ["ace_medical_medicClass", 0]) > 0 }) then {
+                    _eRole = "M";
+                } else {
+                    private _pw = toLowerANSI (primaryWeapon _eu);
+                    if ("lmg" in _pw || { "mmg" in _pw } || { "m249" in _pw } || { "m240" in _pw } || { "pkm" in _pw } || { "pkp" in _pw } || { "rpk" in _pw } || { "mg3" in _pw }) then {
+                        _eRole = "G";
+                    };
+                };
+            };
+        };
+    };
+    _unitsArr pushBack [round (_ep select 0), round (_ep select 1), round (getDir _eu), _eSt, _eRole];
+};
+
+private _row = createHashMapFromArray [
+    ["gid", _gid],
+    ["sd", str _sd],
+    ["fac", _fac],
+    ["fcoef", _fCoef],
+    ["n", count _alive],
+    ["uc", _uncon],
+    ["cap", _cap],
+    ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
+    ["dir", round (getDir (if (_inVeh) then { _v } else { _ldr }))],
+    ["u", _unitsArr],
+    ["b", behaviour _ldr],
+    ["lk", _locked],
+    ["lt", _grp getVariable ["lambs_main_currentTactic", ""]],
+    ["ut", _ldr getVariable ["lambs_main_currentTask", ""]],
+    ["vc", _vehCls],
+    ["lrp", _hasLrPack],
+    ["srr", _hasSrRadio],
+    ["vr", _hasVehRadio],
+    ["nvg", _hasNvg],
+    ["at", _hasAt],
+    ["vmob", _vehMob],
+    ["vgun", _vehGun],
+    ["ma", _mortarAmmo],
+    ["ldr", typeOf _ldr],
+    ["rnk", rank _ldr],
+    ["wp", count (waypoints _grp)],
+    ["qt", _qrfTransit],
+    ["orig", _grp getVariable ["mco_curator_origin", "mission"]]
+];
+
+if (_includePercep && { _sd in [east, independent] }) then {
+    private _percep = [];
+    {
+        private _ka = _grp knowsAbout _x;
+        if (_ka >= 0.5) then {
+            private _tk = _ldr targetKnowledge _x;
+            private _tp = _tk select 6;
+            private _tSeen = _tk select 2;
+            private _pErr = _tk select 5;
+            private _seenAge = if (_tSeen > 0) then { round ((time - _tSeen) * 10) / 10 } else { -1 };
+            private _pv = vehicle _x;
+            private _pVeh = if (_pv isNotEqualTo _x && { _ka >= 2.2 } && { _pErr < 20 }) then { typeOf _pv } else { "" };
+            _percep pushBack [
+                name _x,
+                round (_ka * 100) / 100,
+                _tk select 0,
+                round (_tSeen * 10) / 10,
+                round (_pErr * 10) / 10,
+                [round (_tp select 0), round (_tp select 1), round (_tp select 2)],
+                _seenAge,
+                _pVeh
+            ];
+        };
+    } forEach _west;
+    _row set ["k", _percep];
+};
+
+_row

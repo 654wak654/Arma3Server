@@ -9,15 +9,7 @@ private _cmdEp = _cmd getOrDefault ["ep", ""];
 private _curEp = missionNamespace getVariable ["MCO_CURATOR_OpEpoch", ""];
 if (_op != "resync" && { _cmdEp != "" } && { _curEp != "" } && { _cmdEp isNotEqualTo _curEp }) exitWith {
     if (_op == "action") then {
-        [createHashMapFromArray [
-            ["k", "action_audit"],
-            ["t", CBA_missionTime],
-            ["action_id", _cmd getOrDefault ["action_id", ""]],
-            ["snapshot_id", _cmd getOrDefault ["snapshot_id", -1]],
-            ["kind", _cmd getOrDefault ["kind", ""]],
-            ["ok", false],
-            ["reason", "stale_epoch"]
-        ]] call mco_curator_fnc_sendPacket;
+        [_cmd getOrDefault ["action_id", ""], _cmd getOrDefault ["snapshot_id", -1], _cmd getOrDefault ["kind", ""], false, "stale_epoch"] call MCO_CURATOR_SendAudit;
     };
 };
 
@@ -41,5 +33,19 @@ switch (_op) do {
 
     case "action": {
         [_cmd] call mco_curator_fnc_executeAction;
+    };
+
+    case "zeus_notice": {
+        if !(missionNamespace getVariable ["MCO_CURATOR_ZeusChat", true]) exitWith {};
+        private _msg = _cmd getOrDefault ["msg", ""];
+        if (_msg == "") exitWith {};
+        private _sent = [];
+        {
+            private _u = getAssignedCuratorUnit _x;
+            if (!isNull _u && { isPlayer _u } && { !(_u in _sent) }) then {
+                _sent pushBack _u;
+                _msg remoteExec ["systemChat", _u];
+            };
+        } forEach allCurators;
     };
 };

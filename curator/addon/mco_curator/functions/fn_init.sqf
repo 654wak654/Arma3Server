@@ -31,6 +31,169 @@ MCO_CURATOR_NextEventFlush = CBA_missionTime + 2;
 MCO_CURATOR_ActiveSliceB = [];
 MCO_CURATOR_ActiveSweepId = 0;
 
+// Shared server-side helpers (single source of truth across scan, slice, assignGid, and actions)
+MCO_CURATOR_HasLrPack = {
+    params ["_u"];
+    (_u getVariable ["lambs_danger_dangerRadio", false])
+    || { "b_radiobag_01_" in (toLowerANSI (backpack _u)) }
+    || { getNumber (configFile >> "CfgVehicles" >> backpack _u >> "tf_hasLRradio") == 1 }
+};
+
+MCO_CURATOR_HasSrRadio = {
+    params ["_u"];
+    (((assignedItems _u) + (items _u)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0
+};
+
+MCO_CURATOR_SendAudit = {
+    params ["_aid", "_snapId", "_kind", "_ok", "_reason"];
+    [createHashMapFromArray [
+        ["k", "action_audit"],
+        ["t", CBA_missionTime],
+        ["action_id", _aid],
+        ["snapshot_id", _snapId],
+        ["kind", _kind],
+        ["ok", _ok],
+        ["reason", _reason]
+    ]] call mco_curator_fnc_sendPacket;
+};
+
+MCO_CURATOR_EmitShot = {
+    params ["_unit", "_weapon", "_muzzle", "_ammo", "_veh", "_isPlayerShot"];
+    if (_weapon in ["Throw", "Put"]) exitWith {};
+    private _g = group _unit;
+    private _gid = if (_isPlayerShot) then { -1 } else { _g getVariable ["mco_curator_gid", -1] };
+    private _key = if (_isPlayerShot) then { str _g } else { format ["g_%1", _gid] };
+    private _now = CBA_missionTime;
+    if ((_now - (MCO_CURATOR_ShotThrottle getOrDefault [_key, -99])) < 5) exitWith {};
+    MCO_CURATOR_ShotThrottle set [_key, _now];
+
+    private _inVeh = !isNull _veh;
+    private _m0 = if (!_inVeh && { _muzzle == _weapon }) then { (_unit weaponAccessories _weapon) param [0, ""] } else { "" };
+    private _sup = false;
+    if (_m0 != "") then {
+        private _ii = configFile >> "CfgWeapons" >> _m0 >> "ItemInfo";
+        _sup = (getNumber (_ii >> "soundTypeIndex") == 1) || { isNumber (_ii >> "AmmoCoef" >> "audibleFire") && { getNumber (_ii >> "AmmoCoef" >> "audibleFire") < 0.7 } };
+    };
+    private _heavy = _inVeh || { _weapon == secondaryWeapon _unit } || { _ammo isKindOf "RocketCore" } || { _ammo isKindOf "MissileCore" } || { _ammo isKindOf "ShellCore" };
+    private _pos = getPosASL _unit;
+    private _data = createHashMapFromArray [
+        ["player", _isPlayerShot],
+        ["sup", _sup],
+        ["heavy", _heavy],
+        ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
+    ];
+    if (!_isPlayerShot) then {
+        _data set ["gid", _gid];
+        _data set ["side", str (side _g)];
+    };
+    ["shot", _data] call mco_curator_fnc_enqueueEvent;
+};
+
+MCO_CURATOR_MarkerThrottle = createHashMap;
+
+MCO_CURATOR_SerializeMarker = {
+    params ["_m", ["_ch", -1], ["_by", ""], ["_perm", false]];
+    if (_m == "") exitWith { nil };
+    private _sh = markerShape _m;
+    if (_sh == "" || { _sh == "POLYLINE" }) exitWith { nil };
+    private _tp = markerType _m;
+    private _txt = markerText _m;
+    private _al = markerAlpha _m;
+    if (_al <= 0.01 || { _sh == "ICON" && { _tp == "Empty" || { _tp == "" } } && { _txt == "" } }) exitWith { nil };
+
+    private _mp = getMarkerPos _m;
+    private _ms = getMarkerSize _m;
+    private _cn = markerColor _m;
+    private _rawCol = getArray (configFile >> "CfgMarkerColors" >> _cn >> "color");
+    if (_rawCol isEqualTo [] && { _sh == "ICON" } && { _tp != "" }) then {
+        _rawCol = getArray (configFile >> "CfgMarkers" >> _tp >> "color");
+    };
+    private _col = [];
+    {
+        private _v = if (_x isEqualType "") then { call compile _x } else { _x };
+        if (_v isEqualType 0) then { _col pushBack ((round (_v * 100)) / 100); };
+    } forEach _rawCol;
+    if (count _col < 3) then { _col = [0.9, 0.9, 0.9, 1]; };
+    if (count _col == 3) then { _col pushBack 1; };
+
+    createHashMapFromArray [
+        ["id", _m],
+        ["sh", _sh],
+        ["tp", _tp],
+        ["br", markerBrush _m],
+        ["cn", _cn],
+        ["col", _col],
+        ["txt", _txt],
+        ["pos", [round (_mp select 0), round (_mp select 1)]],
+        ["sz", [round ((_ms select 0) * 10) / 10, round ((_ms select 1) * 10) / 10]],
+        ["dir", round (markerDir _m)],
+        ["al", round (_al * 100) / 100],
+        ["ch", _ch],
+        ["by", _by],
+        ["perm", _perm]
+    ]
+};
+
+MCO_CURATOR_EmitOrdnance = {
+    params ["_unit", "_ammo", "_proj"];
+    if (_ammo == "") exitWith {};
+    private _isSmoke = _ammo isKindOf "SmokeShell";
+    private _isFlare = (_ammo isKindOf "FlareCore") || { _ammo isKindOf "Chemlight_base" };
+    private _isRocket = (_ammo isKindOf "RocketCore") || { _ammo isKindOf "MissileCore" };
+    private _isMortar = (_ammo isKindOf "ShellBase") || { _ammo isKindOf "SubmunitionBase" };
+    private _isGren = (!_isSmoke && { !_isFlare }) && { (_ammo isKindOf "Grenade") || { _ammo isKindOf "GrenadeCore" } };
+    if !(_isSmoke || { _isFlare } || { _isRocket } || { _isMortar } || { _isGren }) exitWith {};
+
+    private _kind = if (_isSmoke) then { "smoke" } else {
+        if (_isFlare) then { "flare" } else {
+            if (_isRocket) then { "rocket" } else {
+                if (_isMortar) then { "mortar" } else { "grenade" }
+            }
+        }
+    };
+    private _al = toLowerANSI _ammo;
+    private _col = "white";
+    if ("red" in _al) then { _col = "red"; } else {
+        if ("green" in _al) then { _col = "green"; } else {
+            if ("blue" in _al) then { _col = "blue"; } else {
+                if ("yellow" in _al) then { _col = "yellow"; } else {
+                    if ("purple" in _al) then { _col = "purple"; } else {
+                        if ("orange" in _al) then { _col = "orange"; };
+                    };
+                };
+            };
+        };
+    };
+
+    private _p0 = getPosASL _unit;
+    private _dir = round (getDir _unit);
+    private _g = group _unit;
+    private _by = if (isPlayer _unit) then { name _unit } else { format ["G%1", _g getVariable ["mco_curator_gid", -1]] };
+    private _meta = createHashMapFromArray [
+        ["k", _kind],
+        ["col", _col],
+        ["cls", _ammo],
+        ["side", str (side _g)],
+        ["player", isPlayer _unit],
+        ["by", _by],
+        ["dir", _dir],
+        ["pos", [round (_p0 select 0), round (_p0 select 1), round (_p0 select 2)]]
+    ];
+
+    if ((_isSmoke || { _isFlare } || { _isGren }) && { !isNull _proj }) then {
+        [{
+            params ["_pr", "_m"];
+            if (!isNull _pr) then {
+                private _lp = getPosASL _pr;
+                _m set ["pos", [round (_lp select 0), round (_lp select 1), round (_lp select 2)]];
+            };
+            ["ordnance", _m] call mco_curator_fnc_enqueueEvent;
+        }, [_proj, _meta], 2.2] call CBA_fnc_waitAndExecute;
+    } else {
+        ["ordnance", _meta] call mco_curator_fnc_enqueueEvent;
+    };
+};
+
 // Helper: Queue chunked explosion observer LOS sweep (3.5 km ground, 6 km air)
 MCO_CURATOR_QueueBlastLos = {
     params ["_blastId", "_blastPosASL"];
@@ -129,9 +292,18 @@ addMissionEventHandler ["EntityKilled", {
         private _uSide = str (side _g);
         private _isCiv = (_uSide == "CIV");
         private _aceInst = _unit getVariable ["ace_medical_lastInstigator", objNull];
+        private _killerUnit = if (!isNull _aceInst) then { _aceInst } else { _realKiller };
         if (!isNull _aceInst) then {
             _kPlayer = isPlayer _aceInst;
             _kSide = str (side group _aceInst);
+        };
+        private _kName = if (!isNull _killerUnit) then { name _killerUnit } else { "" };
+        private _kUid = if (!isNull _killerUnit && { isPlayer _killerUnit }) then { getPlayerUID _killerUnit } else { "" };
+        private _kPos = if (!isNull _killerUnit) then { private _kp = getPosASL _killerUnit; [round (_kp select 0), round (_kp select 1), round (_kp select 2)] } else { [] };
+        private _kWep = "";
+        if (!isNull _killerUnit) then {
+            private _kv = vehicle _killerUnit;
+            _kWep = if (_kv isNotEqualTo _killerUnit) then { format ["%1 (%2)", typeOf _kv, currentWeapon _kv] } else { currentWeapon _killerUnit };
         };
         [if (_isCiv) then { "civ_killed" } else { "unit_killed" }, createHashMapFromArray [
             ["gid", _gid],
@@ -140,6 +312,10 @@ addMissionEventHandler ["EntityKilled", {
             ["name", name _unit],
             ["k_side", _kSide],
             ["k_player", _kPlayer],
+            ["k_name", _kName],
+            ["k_uid", _kUid],
+            ["k_pos", _kPos],
+            ["wep", _kWep],
             ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
         ]] call mco_curator_fnc_enqueueEvent;
     } else {
@@ -186,31 +362,42 @@ addMissionEventHandler ["EntityKilled", {
     ]] call mco_curator_fnc_enqueueEvent;
 }] call CBA_fnc_addEventHandler;
 
-// 2b. Throttled player gunfire acoustic event (1 / 5s per player group -> enemy hearing + Hat B civ reactions)
+// 2b. Throttled player gunfire + low-volume special ordnance FX (smokes, flares, grenades, rockets, mortars)
 ["CAManBase", "FiredMan", {
-    params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "", "_veh"];
-    if (!isServer || {!isPlayer _unit}) exitWith {};
-    if (_weapon in ["Throw", "Put"]) exitWith {};
-    private _gk = str (group _unit);
-    private _now = CBA_missionTime;
-    if ((_now - (MCO_CURATOR_ShotThrottle getOrDefault [_gk, -99])) < 5) exitWith {};
-    MCO_CURATOR_ShotThrottle set [_gk, _now];
-    private _pos = getPosASL _unit;
-    private _inVeh = !isNull _veh;
-    private _m0 = if (!_inVeh && { _muzzle == _weapon }) then { (_unit weaponAccessories _weapon) param [0, ""] } else { "" };
-    private _sup = false;
-    if (_m0 != "") then {
-        private _ii = configFile >> "CfgWeapons" >> _m0 >> "ItemInfo";
-        _sup = (getNumber (_ii >> "soundTypeIndex") == 1) || { isNumber (_ii >> "AmmoCoef" >> "audibleFire") && { getNumber (_ii >> "AmmoCoef" >> "audibleFire") < 0.7 } };
+    params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "_proj", "_veh"];
+    if (!isServer || { isNull _unit }) exitWith {};
+    if (isPlayer _unit) then {
+        [_unit, _weapon, _muzzle, _ammo, _veh, true] call MCO_CURATOR_EmitShot;
     };
-    private _heavy = _inVeh || { _weapon == secondaryWeapon _unit } || { _ammo isKindOf "RocketCore" } || { _ammo isKindOf "MissileCore" } || { _ammo isKindOf "ShellCore" };
-    ["shot", createHashMapFromArray [
-        ["player", true],
-        ["sup", _sup],
-        ["heavy", _heavy],
-        ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
-    ]] call mco_curator_fnc_enqueueEvent;
+    [_unit, _ammo, _proj] call MCO_CURATOR_EmitOrdnance;
 }] call CBA_fnc_addClassEventHandler;
+
+// 2c. Live timed map markers (player-placed & dynamic mission markers with RGBA, direction, author)
+addMissionEventHandler ["MarkerCreated", {
+    params ["_marker", "_channelNumber", "_owner", "_local"];
+    private _by = if (!isNull _owner) then { name _owner } else { "" };
+    private _sm = [_marker, _channelNumber, _by, false] call MCO_CURATOR_SerializeMarker;
+    if (!isNil "_sm") then {
+        ["marker_set", _sm] call mco_curator_fnc_enqueueEvent;
+    };
+}];
+
+addMissionEventHandler ["MarkerUpdated", {
+    params ["_marker", "_local"];
+    private _now = CBA_missionTime;
+    if ((_now - (MCO_CURATOR_MarkerThrottle getOrDefault [_marker, -99])) < 0.5) exitWith {};
+    MCO_CURATOR_MarkerThrottle set [_marker, _now];
+    private _sm = [_marker, -1, "", false] call MCO_CURATOR_SerializeMarker;
+    if (!isNil "_sm") then {
+        ["marker_set", _sm] call mco_curator_fnc_enqueueEvent;
+    };
+}];
+
+addMissionEventHandler ["MarkerDeleted", {
+    params ["_marker", "_local"];
+    MCO_CURATOR_MarkerThrottle deleteAt _marker;
+    ["marker_del", createHashMapFromArray [["id", _marker]]] call mco_curator_fnc_enqueueEvent;
+}];
 
 // 3. Human Zeus curator edit EHs (client-side JIP watcher -> CBA serverEvent -> ZEUS_YIELD & labels)
 ["mco_curator_zeus_ev", {
@@ -363,7 +550,9 @@ addMissionEventHandler ["ExtensionCallback", {
         MCO_CURATOR_ActiveSliceB = [];
         MCO_CURATOR_Events = [];
         MCO_CURATOR_ShotThrottle = createHashMap;
+        MCO_CURATOR_MarkerThrottle = createHashMap;
         MCO_CURATOR_ZeusThrottle = createHashMap;
+        MCO_CURATOR_MortarPauseUntil = -1;
         [{ [false] call MCO_CURATOR_QueueFullScan; }, [], 6] call CBA_fnc_waitAndExecute;
     };
 
@@ -407,9 +596,9 @@ addMissionEventHandler ["ExtensionCallback", {
         [_chunk, MCO_CURATOR_ActiveSweepId, _isFinal] call mco_curator_fnc_sliceB;
     };
 
-    // Slot priority 5: Schedule Slice A (every 18s)
+    // Slot priority 5: Schedule Slice A (every 8s)
     if (_now >= MCO_CURATOR_NextSliceA) exitWith {
-        MCO_CURATOR_NextSliceA = _now + 18;
+        MCO_CURATOR_NextSliceA = _now + 8;
         call mco_curator_fnc_sliceA;
     };
 
@@ -420,7 +609,7 @@ addMissionEventHandler ["ExtensionCallback", {
         MCO_CURATOR_ActiveSweepId = MCO_CURATOR_SweepId;
         MCO_CURATOR_ActiveSliceB = allGroups select {
             (side _x in [east, independent, civilian])
-            && { (count units _x > 0) || { (_x getVariable ["mco_curator_gid", -1]) >= 0 } }
+            && { (count units _x > 0) || { ((_x getVariable ["mco_curator_gid", -1]) >= 0) && { !(_x getVariable ["mco_curator_deadSent", false]) } } }
         };
     };
 

@@ -52,6 +52,7 @@ struct CurlApi {
     CURLcode (*easy_setopt)(CURL *, CURLoption, ...) = nullptr;
     CURLcode (*easy_perform)(CURL *) = nullptr;
     CURLcode (*easy_getinfo)(CURL *, CURLINFO, ...) = nullptr;
+    void (*easy_reset)(CURL *) = nullptr;
     void (*easy_cleanup)(CURL *) = nullptr;
     const char *(*easy_strerror)(CURLcode) = nullptr;
     curl_slist *(*slist_append)(curl_slist *, const char *) = nullptr;
@@ -90,6 +91,7 @@ const CurlApi &getCurlApi() {
             loadSym(g_curl.handle, "curl_easy_setopt", g_curl.easy_setopt) &&
             loadSym(g_curl.handle, "curl_easy_perform", g_curl.easy_perform) &&
             loadSym(g_curl.handle, "curl_easy_getinfo", g_curl.easy_getinfo) &&
+            loadSym(g_curl.handle, "curl_easy_reset", g_curl.easy_reset) &&
             loadSym(g_curl.handle, "curl_easy_cleanup", g_curl.easy_cleanup) &&
             loadSym(g_curl.handle, "curl_easy_strerror", g_curl.easy_strerror) &&
             loadSym(g_curl.handle, "curl_slist_append", g_curl.slist_append) &&
@@ -132,18 +134,6 @@ size_t writeCallback(char *ptr, size_t size, size_t nmemb, void *userdata) {
     return total;
 }
 
-std::string trimAscii(const std::string &s) {
-    size_t a = 0;
-    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) {
-        ++a;
-    }
-    size_t b = s.size();
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) {
-        --b;
-    }
-    return s.substr(a, b - a);
-}
-
 size_t headerCallback(char *ptr, size_t size, size_t nmemb, void *userdata) {
     size_t total = size * nmemb;
     auto *ctx = static_cast<HeaderCtx *>(userdata);
@@ -164,9 +154,9 @@ size_t headerCallback(char *ptr, size_t size, size_t nmemb, void *userdata) {
     return total;
 }
 
-bool isRedirectStatus(long code) {
-    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
-}
+// Persistent CURL handle reused on workerLoop for HTTP/1.1 keep-alive to loopback sidecar
+std::mutex g_sidecarCurlMu;
+CURL *g_sidecarCurl = nullptr;
 
 }  // namespace
 
@@ -184,11 +174,17 @@ HttpResponse httpPostJson(
         return res;
     }
 
-    CURL *curl = api.easy_init();
-    if (!curl) {
-        res.error = "curl_easy_init failed";
-        return res;
+    std::lock_guard<std::mutex> lk(g_sidecarCurlMu);
+    if (!g_sidecarCurl) {
+        g_sidecarCurl = api.easy_init();
+        if (!g_sidecarCurl) {
+            res.error = "curl_easy_init failed";
+            return res;
+        }
+    } else {
+        api.easy_reset(g_sidecarCurl);
     }
+    CURL *curl = g_sidecarCurl;
 
     std::string url = "http://" + cfg.host + ":" + std::to_string(cfg.port) + path;
     std::string body;
@@ -225,14 +221,17 @@ HttpResponse httpPostJson(
     api.easy_getinfo(curl, kInfoResponseCode, &httpCode);
 
     api.slist_free_all(headers);
-    api.easy_cleanup(curl);
 
     if (wctx.tooLarge) {
+        api.easy_cleanup(g_sidecarCurl);
+        g_sidecarCurl = nullptr;
         res.error = "Response exceeded limit";
         return res;
     }
     if (rc != kCurleOk) {
         const char *msg = api.easy_strerror(rc);
+        api.easy_cleanup(g_sidecarCurl);
+        g_sidecarCurl = nullptr;
         res.error = msg ? msg : "curl error";
         return res;
     }

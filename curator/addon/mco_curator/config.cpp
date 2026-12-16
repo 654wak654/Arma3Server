@@ -22,6 +22,7 @@ class CfgFunctions {
             class enqueueEvent {};
             class sendPacket {};
             class scanChunk {};
+            class serializeGroup {};
             class sliceA {};
             class sliceB {};
             class sliceC {};

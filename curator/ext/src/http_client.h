@@ -40,6 +40,11 @@ struct HttpResponse {
     std::string error;
 };
 
+inline bool isRedirectStatus(long code) {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+
+std::string trimAscii(const std::string &s);
 ParsedUrl parseAllowedUrl(const std::string &url);
 std::string resolveRedirectUrl(const ParsedUrl &base, const std::string &location);
 

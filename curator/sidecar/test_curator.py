@@ -18,9 +18,7 @@ import copy
 import http.client
 import json
 import sys
-import tempfile
 import threading
-import time
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -711,6 +709,320 @@ class TestCuratorRemediation(unittest.TestCase):
         crash_intel = [it for it in res["new_intel"] if it.kind == "blast"]
         self.assertEqual(len(crash_intel), 1)
         self.assertIn("Downed aircraft/helicopter crash", crash_intel[0].distorted_text)
+
+    def test_13_spatial_context_and_cross_system_parity(self) -> None:
+        """Verify fire_support in Hat A payload, Atlas road/intel geometry, Two-Way C2 alignment, rollbacks, and Zeus metrics."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=131, mode="AUTO")
+        pipe.reset_for_epoch("ep_par13", world="Altis", seed=131)
+
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_par13", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "Par13",
+            "run_id": 13, "has_mco_op": True, "base_pos": [20793, 7249],
+            "lambs_radio_disabled": False, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_par13", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [["t1", "ASSIGNED", "Clear Syrta", "Detailed task brief", [8620, 18260]]],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_par13",
+            "g": [
+                # G501: LR squad at Syrta (NVG=False); G502: NONE patrol 35m away; G503: LR mortar at Galati; G504: LR squad at Galati
+                {"gid": 501, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 6, "p": [8620, 18260, 180], "lk": False, "vc": "", "lrp": True, "srr": True, "vr": False, "nvg": False, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "lt": "", "wp": 1},
+                {"gid": 502, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [8650, 18275, 180], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "nvg": False, "ldr": "I_G_Soldier_F", "lt": "taskPatrol", "wp": 4},
+                {"gid": 503, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 2, "p": [10238, 19064, 127], "lk": False, "vc": "I_G_Mortar_01_F", "lrp": True, "srr": True, "vr": False, "nvg": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 504, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 5, "p": [10250, 19080, 127], "lk": False, "vc": "", "lrp": True, "srr": True, "vr": False, "nvg": True, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_par13", "resync": False}, llm)
+
+        # 1. Two-Way C2 parity: NONE-radio G502 35m from G501 can shout outbound, CANNOT be directly radio-ordered!
+        self.assertTrue(pipe.c2.group_can_reach_command(pipe.wm.groups[502]))
+        self.assertFalse(pipe.c2.can_receive_order(pipe.wm.groups[502]))
+        self.assertTrue(pipe.c2.can_receive_order(pipe.wm.groups[501]))
+
+        # 2. slice_c preserves task description, and Hat A payload includes fire_support + road/neighbors + NVG at night!
+        pipe.step({"k": "slice_c", "t": 120.0, "ep": "ep_par13", "fps": 50, "ai": 17, "sun": 0.2, "tasks": [["t1", "ASSIGNED", "Clear Syrta", [8620, 18260]]]}, llm)
+        self.assertEqual(pipe.wm.tasks[0]["desc"], "Detailed task brief")
+
+        # Deliver visual intel from G501 so to_intel populates
+        pipe.step({
+            "k": "slice_b", "t": 140.0, "ep": "ep_par13", "sw": 1, "fin": True,
+            "g": [{"gid": 501, "sd": "GUER", "fac": "IND_G_F", "n": 6, "p": [8620, 18260, 180], "b": "COMBAT", "srr": True, "k": [["Ozan", 3.5, True, 138.0, 3.0, [8800, 18300, 180], 2.0]]}],
+        }, llm)
+        res_deliv = pipe.step({"k": "slice_c", "t": 250.0, "ep": "ep_par13", "fps": 50, "ai": 17, "sun": 0.2}, llm)
+        self.assertGreaterEqual(len(res_deliv["new_intel"]), 1)
+        intel_id = res_deliv["new_intel"][0].intel_id
+
+        payload = pipe.build_hat_a_payload(llm)
+        self.assertIn("fire_support", payload)
+        self.assertEqual([f["gid"] for f in payload["fire_support"]], [503])
+        sites_by_id = {s["site_id"]: s for s in payload["sites"]}
+        self.assertTrue(any("road" in s and "neighbors" in s for s in sites_by_id.values()))
+        g504_view = next(g for g in payload["available_groups"] if g["gid"] == 504)
+        self.assertTrue(g504_view["nvg"])
+        self.assertIn("to_intel", g504_view)
+        self.assertIn("road_m", g504_view["to_intel"])
+
+        # 3. relay_radio_intel clamps delay_s to [5, 25], dispatch_investigate normalizes mode, modulate_mortar validates group_id
+        rel_act = {"kind": "relay_radio_intel", "from_group": 501, "to_group": 504, "intel_id": intel_id, "delay_s": 85}
+        ok_r, _ = pipe.fsm.validate_action("A", rel_act, 2)
+        self.assertTrue(ok_r)
+        self.assertEqual(rel_act["delay_s"], 25.0)
+
+        inv_act = {"kind": "dispatch_investigate", "group_id": 504, "pos": [8800, 18300], "mode": "scout_pair"}
+        ok_i, _ = pipe.fsm.validate_action("A", inv_act, 2)
+        self.assertTrue(ok_i)
+        self.assertEqual(inv_act["mode"], "scout_pair")
+
+        ok_m_bad, rsn_m_bad = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "group_id": 504, "action": "illum", "pos": [8800, 18300]}, 2)
+        self.assertFalse(ok_m_bad)
+        self.assertIn("invalid_mortar_group", rsn_m_bad)
+        ok_m_good, _ = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "group_id": 503, "action": "illum", "pos": [8800, 18300]}, 2)
+        self.assertTrue(ok_m_good)
+
+        # 4. Curator-origin scout_split & ambient_spawn MUST NOT inflate scripted_qrf_waves_seen!
+        qrf_before = pipe.wm.scripted_qrf_waves_seen
+        pipe.step({
+            "k": "slice_b", "t": 260.0, "ep": "ep_par13", "sw": 2, "fin": True,
+            "g": [{"gid": 505, "sd": "GUER", "fac": "IND_G_F", "n": 2, "p": [9500, 18600, 140], "b": "AWARE", "srr": False, "orig": "scout_split", "k": []}],
+        }, llm)
+        self.assertEqual(pipe.wm.scripted_qrf_waves_seen, qrf_before)
+        self.assertNotEqual(pipe.wm.groups[505].role, "SCRIPTED_QRF")
+
+        # 5. zeus_touched_gids expires after 900s, and score_zeus_agreement ignores base admin edits!
+        pipe.step({
+            "k": "events", "t": 270.0, "ep": "ep_par13",
+            "ev": [
+                {"t": 270.0, "e": "zeus_edit", "d": {"act": "object_placed", "cls": "zen_modules_moduleTeleportPlayers", "pos": [20790, 7250, 30], "gid": -1}},
+                {"t": 271.0, "e": "ace_captive", "d": {"gid": 502, "state": True, "pos": [8650, 18275, 180]}},
+            ],
+        }, llm)
+        self.assertEqual(pipe.fsm.score_zeus_agreement()["zeus_only_misses"], 0)
+        self.assertTrue(any(e["cat"] == "ACE" and "handcuffed" in e["text"] for e in pipe.event_log))
+        pipe.wm.zeus_touched_gids[501] = 270.0
+        pipe.wm.groups[501].in_combat_episode = True
+        pipe.wm.groups[501].last_combat_activity = 200.0
+        pipe.wm.groups[501].perceptions = []
+        pipe.wm.mission_time = 700.0
+        self.assertEqual(pipe.wm.collect_due_stand_downs(), [])  # still within 900s window
+        pipe.wm.mission_time = 1300.0
+        self.assertEqual(len(pipe.wm.collect_due_stand_downs()), 1)  # expired -> allowed to stand down
+
+    def test_14_rollback_atlas_guard_and_replay_frames(self) -> None:
+        """Verify SQF rejection rolls back CommanderPicture & ambient budget, /api/atlas rejects uncached worlds, and replay builds map frames."""
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        for pkt in _make_base_packets("ep_rb14"):
+            app.handle_ingest(pkt)
+
+        # 1. Dispatch maneuver on G2 -> believed_pos stays intact, ordered_pos set, then SQF rejects -> full rollback!
+        orig_pos = list(app.picture.groups[2].believed_pos)
+        aid = app._dispatch_action_locked({"kind": "dispatch_investigate", "group_id": 2, "pos": [7300, 16500], "mode": "cautious_probe"}, 1, 150.0)
+        self.assertEqual(app.picture.groups[2].believed_pos, orig_pos)
+        self.assertEqual(app.picture.groups[2].ordered_pos, [7300, 16500])
+        app.handle_ingest({"k": "action_audit", "t": 152.0, "ep": "ep_rb14", "action_id": aid, "kind": "dispatch_investigate", "ok": False, "reason": "already_in_combat"})
+        self.assertIsNone(app.picture.groups[2].ordered_pos)
+        self.assertLess(app.picture.groups[2].last_order_time, 0.0)
+
+        # Ambient spawn rollback
+        amb_aid = app._dispatch_action_locked({"kind": "spawn_ambient_world", "spawn_kind": "enemy_scout_pair", "from_pos": [9000, 14000], "to_pos": [10000, 14000]}, 1, 155.0)
+        self.assertEqual(app.wm.ambient_spawns_used, 1)
+        app.handle_ingest({"k": "action_audit", "t": 156.0, "ep": "ep_rb14", "action_id": amb_aid, "kind": "spawn_ambient_world", "ok": False, "reason": "spawn_in_player_los"})
+        self.assertEqual(app.wm.ambient_spawns_used, 0)
+
+        # 2. /api/atlas MUST return 404 on uncached world (never serve Altis under Tanoa!)
+        ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, role="ui"))
+        ui_port = ui_srv.server_address[1]
+        threading.Thread(target=ui_srv.serve_forever, daemon=True).start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=3)
+            conn.request("GET", "/api/atlas?world=Tanoa")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404)
+            conn.close()
+        finally:
+            ui_srv.shutdown()
+            ui_srv.server_close()
+
+        # 3. build_replay_frames reconstructs actual player/group positions
+        rec = SIDECAR_DIR.parent / "recordings" / "20261215_023834_altis_Briarwood_II.jsonl"
+        if rec.is_file():
+            from server import build_replay_frames
+            rep = build_replay_frames(rec, self.catalog)
+            self.assertGreater(len(rep["frames"]), 0)
+            self.assertTrue(any(len(f["groups"]) > 0 for f in rep["frames"]))
+
+    def test_15_atlas_v2_traits_readiness_and_threat_class(self) -> None:
+        """Verify observed player vehicle class, group readiness (AT/vmob/vgun/mortar ammo), vehicle_traits, landmarks, slope/crest, and wm.assets."""
+        cat = copy.deepcopy(self.catalog)
+        cat.vehicle_traits["I_G_Mortar_01_F"] = {"mortar_range": [120, 3800]}
+        cat.vehicle_traits["I_G_Offroad_01_armed_F"] = {"aa": True, "ti": True, "seats": 2}
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(cat, seed=151, mode="AUTO")
+        pipe.reset_for_epoch("ep_v2_15", world="Altis", seed=151)
+
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_v2_15", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "V2Test",
+            "run_id": 15, "has_mco_op": True, "base_pos": [20793, 7249],
+            "meta": {"epoch": "ep_v2_15", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        # Inject synthetic schema-2 landmarks onto loaded Altis atlas (restore via addCleanup to keep cache clean)
+        assert pipe.wm.atlas is not None
+        orig_landmarks = pipe.wm.atlas.landmarks
+        self.addCleanup(setattr, pipe.wm.atlas, "landmarks", orig_landmarks)
+        pipe.wm.atlas.landmarks = [["watchtower", 8660, 18350, 195], ["radio_tower", 8720, 18240, 190]]
+        pipe.step({
+            "k": "scan_assets", "t": 100.5, "ep": "ep_v2_15",
+            "a": [
+                ["I_G_Offroad_01_F", [8635, 18270, 180], 0, 0, 0.0],
+                ["B_Truck_01_ammo_F", [8630, 18265, 180], 0, 0, 0.0],  # WEST asset excluded
+            ],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_v2_15",
+            "g": [
+                {"gid": 601, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [8620, 18260, 180], "lk": False, "vc": "", "lrp": True, "srr": True, "vr": False, "at": True, "vmob": True, "vgun": True, "ma": -1, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "lt": "", "wp": 1},
+                {"gid": 602, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 2, "p": [8640, 18280, 180], "lk": False, "vc": "I_G_Offroad_01_armed_F", "lrp": True, "srr": True, "vr": True, "at": False, "vmob": False, "vgun": True, "ma": -1, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 603, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 2, "p": [8680, 18290, 180], "lk": False, "vc": "I_G_Mortar_01_F", "lrp": True, "srr": True, "vr": False, "at": False, "vmob": True, "vgun": True, "ma": 8, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_v2_15", "resync": False}, llm)
+
+        # 1. Observed player helicopter in targetKnowledge flows into C2 visual report text
+        pipe.step({
+            "k": "slice_b", "t": 140.0, "ep": "ep_v2_15", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 601, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [8620, 18260, 180], "b": "COMBAT", "lrp": True, "srr": True, "at": True,
+                 "k": [["Ozan", 3.6, True, 138.0, 4.0, [9400, 18600, 260], 2.0, "MCo_Heli_Transport_01_DAP_F"]]},
+            ],
+        }, llm)
+        res = pipe.step({"k": "slice_c", "t": 250.0, "ep": "ep_v2_15", "fps": 50, "ai": 8}, llm)
+        self.assertGreaterEqual(len(res["new_intel"]), 1)
+        self.assertIn("helicopter/aircraft", res["new_intel"][0].distorted_text)
+
+        # 2. Hat A payload surfaces landmarks, high_ground, assets, AT, veh_immobile, veh_traits, and mortar ammo/in_range
+        pl = pipe.build_hat_a_payload(llm)
+        site = pl["sites"][0]
+        self.assertTrue(any("watchtower" in lm for lm in site.get("landmarks", [])))
+        self.assertIn("high_ground", site)
+        self.assertEqual(site.get("assets"), ["1x empty TRANSPORT"])
+        g601 = next(g for g in pl["available_groups"] if g["gid"] == 601)
+        g602 = next(g for g in pl["available_groups"] if g["gid"] == 602)
+        g603 = next(f for f in pl["fire_support"] if f["gid"] == 603)
+        self.assertTrue(g601.get("at"))
+        self.assertTrue(g602.get("veh_immobile"))
+        self.assertEqual(g602.get("veh_traits"), ["AA", "TI", "seats:2"])
+        self.assertEqual(g603.get("ammo"), 8)
+        self.assertEqual(g603.get("mortar_range"), [120, 3800])
+        self.assertTrue(g603.get("in_range"))
+
+        # 3. Guardrails: immobilized vehicle crew blocked; mortar range & ammo enforced!
+        ok_imm, rsn_imm = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 602, "order": "patrol_shift", "pos": [9200, 18500]}, 2)
+        self.assertFalse(ok_imm)
+        self.assertEqual(rsn_imm, "vehicle_immobilized")
+
+        ok_far, rsn_far = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "group_id": 603, "action": "suppress", "pos": [15000, 18290]}, 2)
+        self.assertFalse(ok_far)
+        self.assertTrue(rsn_far.startswith("mortar_out_of_range"))
+
+        pipe.wm.groups[603].mortar_ammo = 0
+        ok_dry, rsn_dry = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "group_id": 603, "action": "suppress", "pos": [9400, 18600]}, 2)
+        self.assertFalse(ok_dry)
+        self.assertEqual(rsn_dry, "mortar_out_of_ammo")
+
+    def test_16_aar_telemetry_and_immediate_r2_upload(self) -> None:
+        """Verify slice_a grp/dir/vid parsing and immediate gzipped R2 upload on recording close."""
+        import gzip
+        import tempfile
+        from unittest import mock
+        import recorder
+
+        pipe = CuratorPipeline(self.catalog, mode="SHADOW", seed=16)
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe.step({
+            "k": "slice_a", "t": 20.0, "ep": "ep_aar_16",
+            "p": [{"uid": "u1", "n": "Ozan", "grp": "Alpha 1-1", "dir": 135, "p": [8600, 18200, 180], "a": True, "vh": "MCo_Heli_Transport_01_DAP_F", "vid": "2:42"}],
+        }, llm)
+        pl = pipe.wm.players["u1"]
+        self.assertEqual(pl.group_id, "Alpha 1-1")
+        self.assertEqual(pl.direction, 135)
+        self.assertEqual(pl.veh_id, "2:42")
+
+        uploaded: list[tuple[str, bytes]] = []
+
+        def fake_put(**kwargs: object) -> None:
+            uploaded.append((str(kwargs["key"]), bytes(kwargs["body"])))  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {
+                "endpoint": "https://acct.r2.cloudflarestorage.com",
+                "bucket": "mts2",
+                "access_key": "ak",
+                "secret_key": "sk",
+                "prefix": "curator-recordings",
+                "min_bytes": 256,
+            }
+            with mock.patch.object(recorder, "_sigv4_put", side_effect=fake_put):
+                rec = recorder.OpRecorder(out_dir=Path(td), enabled=True, r2_cfg=cfg, auto_upload=True)
+                p1 = rec.start_new("Altis", "Op_One", epoch="ep1", seed=1)
+                assert p1 is not None
+                for i in range(10):
+                    rec.write("raw_packet", float(i), {"k": "slice_a", "t": i, "pad": "x" * 40})
+                # Rotating to Op_Two closes Op_One and immediately uploads Op_One.jsonl.gz!
+                p2 = rec.start_new("Altis", "Op_Two", epoch="ep2", seed=2)
+                assert p2 is not None
+                # Leave Op_Two tiny (< 256 bytes) -> should NOT upload stub!
+                rec.close(wait_upload=True)
+
+            self.assertEqual(len(uploaded), 1)
+            self.assertTrue(uploaded[0][0].startswith("curator-recordings/"))
+            self.assertTrue(uploaded[0][0].endswith("_altis_Op_One.jsonl.gz"))
+            self.assertIn("Op_One", gzip.decompress(uploaded[0][1]).decode("utf-8"))
+            self.assertTrue(Path(str(p1) + ".uploaded").is_file())
+            self.assertFalse(Path(str(p2) + ".uploaded").is_file())
+
+    def test_17_tactical_gfx_telemetry_markers_units_ordnance(self) -> None:
+        """Verify fireteam tm, zoomed enemy units/dir, timed markers, and special ordnance events."""
+        pipe = CuratorPipeline(self.catalog, mode="SHADOW", seed=17)
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe.step({
+            "k": "scan_meta", "t": 10.0, "ep": "ep_gfx_17", "world": "Altis", "worldSize": 30720,
+            "markers": [{"id": "m_perm", "sh": "ELLIPSE", "tp": "", "br": "Border", "col": [0.9, 0.5, 0.1, 1], "txt": "NAI 1", "pos": [8600, 18200], "sz": [200, 200], "dir": 0, "al": 1, "perm": True}],
+        }, llm)
+        pipe.step({
+            "k": "slice_a", "t": 20.0, "ep": "ep_gfx_17",
+            "p": [{"uid": "u1", "n": "Ozan", "tm": "RED", "dir": 120, "p": [8600, 18200, 180], "a": True, "vh": "", "vid": ""}],
+        }, llm)
+        pipe.step({
+            "k": "slice_b", "t": 22.0, "ep": "ep_gfx_17", "fin": True,
+            "g": [{"gid": 701, "sd": "GUER", "fac": "IND_G_F", "n": 2, "p": [8800, 18300, 185], "dir": 270, "u": [[8800, 18300, 270, 0, "L"], [8812, 18308, 255, 0, "A"]], "b": "AWARE"}],
+        }, llm)
+        pipe.step({
+            "k": "events", "t": 25.0, "ep": "ep_gfx_17",
+            "ev": [
+                {"e": "marker_set", "t": 24.0, "d": {"id": "m_sl1", "sh": "ICON", "tp": "mil_ambush", "col": [0.9, 0.1, 0.1, 1], "txt": "MG", "pos": [8750, 18260], "sz": [1, 1], "dir": 45, "al": 1, "by": "Ozan", "ch": 1, "perm": False}},
+                {"e": "marker_set", "t": 24.5, "d": {"id": "m_sl1", "sh": "ICON", "tp": "mil_ambush", "col": [0.9, 0.1, 0.1, 1], "txt": "MG NEST", "pos": [8760, 18265], "sz": [1, 1], "dir": 90, "al": 1, "by": "", "ch": -1, "perm": False}},
+                {"e": "ordnance", "t": 25.0, "d": {"k": "smoke", "col": "green", "cls": "SmokeShellGreen", "side": "WEST", "player": True, "by": "Ozan", "dir": 120, "pos": [8620, 18210, 180]}},
+            ],
+        }, llm)
+        snap = pipe.ui_snapshot(health={})
+        self.assertEqual(snap["players"][0]["team"], "RED")
+        self.assertEqual(snap["groups"][0]["dir"], 270)
+        self.assertEqual(len(snap["groups"][0]["units"]), 2)
+        m_sl1 = next(m for m in snap["markers"] if isinstance(m, dict) and m["id"] == "m_sl1")
+        self.assertEqual(m_sl1["txt"], "MG NEST")
+        self.assertEqual(m_sl1["by"], "Ozan")
+        self.assertEqual(len(snap["ordnance"]), 1)
+        self.assertEqual(snap["ordnance"][0]["col"], "green")
+
+        # Deleting m_sl1 removes it while permanent m_perm remains
+        pipe.step({"k": "events", "t": 30.0, "ep": "ep_gfx_17", "ev": [{"e": "marker_del", "t": 30.0, "d": {"id": "m_sl1"}}]}, llm)
+        ids = [m["id"] for m in pipe.wm.markers if isinstance(m, dict)]
+        self.assertEqual(ids, ["m_perm"])
 
 
 if __name__ == "__main__":

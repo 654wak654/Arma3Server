@@ -17,28 +17,155 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
-import hashlib
 import hmac
 import json
 import os
 import queue
 import secrets
+import signal
 import sys
 import threading
 import time
 import traceback
 from dataclasses import asdict
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from atlas import IslandAtlas, ModpackCatalog
-from gemini_client import GeminiCuratorClient
+from fsm import ProposalRecord
+from gemini_client import GeminiCuratorClient, estimate_usage_cost
 from pipeline import CuratorPipeline
 from recorder import OpRecorder, RECORDINGS_DIR
-from world_model import derive_epoch_seed
+
+
+def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500) -> dict[str, Any]:
+    """Reconstruct map-ready UI keyframes from a recorded .jsonl stream."""
+    pipe = CuratorPipeline(catalog, seed=1337, mode="REPLAY")
+    llm = GeminiCuratorClient(dry_mock=True)
+    frames: list[dict[str, Any]] = []
+    recorded_seed: int | None = None
+    world = "Altis"
+    op_name = fp.stem
+    last_periodic_t = -999.0
+    rep_lats: list[int] = []
+    rep_cost = 0.0
+    rep_calls = 0
+
+    def snapshot() -> dict[str, Any]:
+        s_lats = sorted(rep_lats)
+        p50 = s_lats[len(s_lats) // 2] if s_lats else 0
+        p95 = s_lats[min(len(s_lats) - 1, int(len(s_lats) * 0.95))] if s_lats else 0
+        return pipe.ui_snapshot(
+            health={
+                "arma_connected": False,
+                "status_badge": "REPLAY",
+                "fps": pipe.wm.fps,
+                "ai": pipe.wm.total_ai,
+                "llm_busy": False,
+                "llm": {
+                    "calls": rep_calls,
+                    "latency_p50_ms": p50,
+                    "latency_p95_ms": p95,
+                    "est_cost_usd": round(rep_cost, 4),
+                },
+            },
+            mode_override="REPLAY",
+            op_name_fallback=op_name,
+            recording_file=fp.name,
+        )
+
+    with open(fp, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            entry = json.loads(line)
+            rtype = entry.get("rec", "")
+            data = entry.get("data", {})
+            if rtype == "session_header":
+                world = str(data.get("world", world))
+                op_name = str(data.get("op_name", op_name))
+                hdr_seed = data.get("seed")
+                if isinstance(hdr_seed, int) and hdr_seed > 0:
+                    recorded_seed = hdr_seed
+                pipe.reset_for_epoch(epoch=str(data.get("epoch", "")), world=world, seed=recorded_seed)
+            elif rtype == "raw_packet":
+                kind = data.get("k", "")
+                if kind == "action_audit":
+                    continue
+                pipe.sync_epoch_for_packet(data, seed=recorded_seed)
+                res = pipe.step(data, llm, llm_busy=True, allow_stand_downs=True)
+                important = (
+                    kind == "scan_done"
+                    or bool(res["transitions"])
+                    or bool(res["new_intel"])
+                    or bool(res["stand_downs"])
+                )
+                periodic = (kind in ("slice_a", "slice_b")) and ((pipe.wm.mission_time - last_periodic_t) >= 20.0)
+                if important or periodic:
+                    if periodic:
+                        last_periodic_t = pipe.wm.mission_time
+                    frames.append(snapshot())
+            elif rtype == "proposal":
+                pr_raw = data.get("proposal", data)
+                if isinstance(pr_raw, dict) and pr_raw.get("proposal_id"):
+                    fields = {k: pr_raw[k] for k in ProposalRecord.__dataclass_fields__ if k in pr_raw}
+                    pipe.fsm.proposals.append(ProposalRecord(**fields))
+                    if len(pipe.fsm.proposals) > 120:
+                        pipe.fsm.proposals.pop(0)
+                    rep_calls += 1
+                    lat_v = int(pr_raw.get("latency_ms", 0) or 0)
+                    if lat_v > 0:
+                        rep_lats.append(lat_v)
+                    usage = data.get("usage") or {}
+                    if isinstance(usage, dict) and usage.get("input"):
+                        rep_cost += estimate_usage_cost(str(pr_raw.get("model", "")), usage)
+                    frames.append(snapshot())
+            elif rtype == "proposal_rating":
+                pid = str(data.get("proposal_id", ""))
+                for pr in pipe.fsm.proposals:
+                    if pr.proposal_id == pid:
+                        pr.rating = int(data.get("rating", 0))
+                        break
+            elif rtype == "action_audit":
+                aid = str(data.get("action_id", ""))
+                ok_f = bool(data.get("ok", False))
+                rsn = str(data.get("reason", ""))
+                for pr in pipe.fsm.proposals:
+                    if aid and pr.action_id == aid:
+                        pr.sqf_audit = f"{'ok' if ok_f else 'err'}:{rsn}"
+                        pr.status = "executed" if ok_f else "rejected"
+                        break
+                pipe.log_event("AUDIT", f"SQF {'OK' if ok_f else 'REJ'} {data.get('kind', '')} ({rsn})", t=entry.get("t"))
+            elif rtype == "bookmark":
+                pipe.fsm.bookmarks.append(data)
+                frames.append(snapshot())
+            elif rtype == "director_note":
+                pipe.fsm.director_notes.append(data)
+                pipe.log_event("ZEUS", f"Note ({data.get('author', 'zeus')}): {data.get('text', '')}", t=entry.get("t"))
+                frames.append(snapshot())
+
+    if len(frames) > max_frames:
+        # Thin evenly while keeping first, last, and any frame where proposals changed
+        kept = [frames[0]]
+        last_p = len(frames[0]["proposals"])
+        stride = max(2, len(frames) // max_frames)
+        for idx in range(1, len(frames) - 1):
+            cur_p = len(frames[idx]["proposals"])
+            if cur_p != last_p or (idx % stride == 0):
+                kept.append(frames[idx])
+                last_p = cur_p
+        kept.append(frames[-1])
+        frames = kept
+
+    return {
+        "name": fp.name,
+        "world": pipe.wm.world,
+        "world_size": pipe.wm.world_size,
+        "frames": frames,
+    }
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -82,13 +209,8 @@ class CuratorApp:
         self._llm_busy = False
         self._resync_requested_on_boot = False
         self._action_seq: int = 0
-
-    def _reset_op_state_locked(self, epoch: str, world: str, op_name: str) -> None:
-        seed = self.pipeline.reset_for_epoch(epoch=epoch, world=world)
-        self.command_queue.clear()
-        self._inflight_cmds.clear()
-        self._action_seq = 0
-        self.recorder.start_new(world, op_name, epoch=epoch, seed=seed)
+        self._last_health_key: str = ""
+        self._last_health_push: float = 0.0
 
     def _enqueue_cmd_locked(self, cmd: dict[str, Any]) -> None:
         if self.wm.epoch and cmd.get("op") != "resync" and "ep" not in cmd:
@@ -157,6 +279,8 @@ class CuratorApp:
         return "\n".join(lines) + ("\n" if lines else "")
 
     def handle_heartbeat(self, body: dict[str, Any], ack_cseq: int | None = None) -> str:
+        push_health = False
+        health_payload: dict[str, Any] = {}
         with self.lock:
             now_w = time.time()
             was_disc = not self.arma_connected
@@ -168,7 +292,14 @@ class CuratorApp:
             if was_disc and not self.wm.scan_completed and not self._resync_requested_on_boot:
                 self._resync_requested_on_boot = True
                 self._enqueue_cmd_locked({"op": "resync"})
-        self.broadcast_sse("health", self.health_summary())
+            health_payload = self.health_summary()
+            hkey = json.dumps(health_payload, sort_keys=True, separators=(",", ":"))
+            if hkey != self._last_health_key or (now_w - self._last_health_push) >= 15.0:
+                self._last_health_key = hkey
+                self._last_health_push = now_w
+                push_health = True
+        if push_health:
+            self.broadcast_sse("health", health_payload)
         return self.drain_commands_ndjson(ack_cseq=ack_cseq)
 
     def handle_ingest(
@@ -205,20 +336,18 @@ class CuratorApp:
                     self.log_event("GAP", f"Telemetry gap detected: missed {missed} packet(s) (seq {self._last_ext_seq + 1}..{ext_seq - 1})")
                 self._last_ext_seq = ext_seq
 
-            pkt_ep = str(pkt.get("ep") or ((pkt.get("meta") or {}).get("epoch") if kind == "scan_meta" else "") or "")
-            if kind == "scan_meta":
-                is_resync = bool(pkt.get("resync", False))
-                epoch_changed = bool(pkt_ep and self.wm.epoch and pkt_ep != self.wm.epoch)
-                if (not is_resync) or epoch_changed or self.recorder.path is None:
-                    self._reset_op_state_locked(
-                        epoch=pkt_ep or self.wm.epoch or f"op_{int(time.time())}",
-                        world=str(pkt.get("world", "altis")),
-                        op_name=str(pkt.get("opName", "op")),
-                    )
-                if is_resync and not epoch_changed:
-                    self.recorder.write("discontinuity", float(pkt.get("t", 0)), {"reason": "resync_scan"})
-            elif pkt_ep and self.wm.epoch and pkt_ep != self.wm.epoch:
-                self._reset_op_state_locked(epoch=pkt_ep, world=self.wm.world, op_name=self.wm.op_name or "op")
+            reset_done, same_resync, r_world, r_op = self.pipeline.sync_epoch_for_packet(
+                pkt,
+                force_reset=(kind == "scan_meta" and self.recorder.path is None),
+                fallback_epoch=f"op_{int(time.time())}",
+            )
+            if reset_done:
+                self.command_queue.clear()
+                self._inflight_cmds.clear()
+                self._action_seq = 0
+                self.recorder.start_new(r_world, r_op, epoch=self.wm.epoch, seed=self.pipeline.seed)
+            elif same_resync:
+                self.recorder.write("discontinuity", float(pkt.get("t", 0)), {"reason": "resync_scan"})
 
             self.recorder.write("raw_packet", float(pkt.get("t", self.wm.mission_time)), pkt)
             if kind == "action_audit":
@@ -226,8 +355,10 @@ class CuratorApp:
                 aid = str(pkt.get("action_id", ""))
                 ok_flag = bool(pkt.get("ok", False))
                 rsn = str(pkt.get("reason", ""))
+                akind = str(pkt.get("kind", ""))
                 if not ok_flag and aid:
-                    self.fsm.rollback_dispatched(aid)
+                    self.fsm.rollback_dispatched(aid, picture=self.picture)
+                self.log_event("AUDIT", f"SQF {'OK' if ok_flag else 'REJ'} {akind} ({rsn})", t=pkt.get("t"))
                 for pr in self.fsm.proposals:
                     if pr.action_id == aid and aid:
                         pr.sqf_audit = f"{'ok' if ok_flag else 'err'}:{rsn}"
@@ -268,7 +399,18 @@ class CuratorApp:
                 self._llm_busy = True
                 self.fsm.last_hat_b_call = self.wm.mission_time
 
-        self.broadcast_sse("state", self.ui_state())
+            should_push_state = (
+                kind in ("scan_done", "slice_a", "slice_c", "events")
+                or (kind == "slice_b" and bool(pkt.get("fin", False)))
+                or bool(res["transitions"])
+                or bool(res["new_intel"])
+                or bool(res["stand_downs"])
+                or wake_a
+                or wake_b
+            )
+
+        if should_push_state:
+            self.broadcast_sse("state", self.ui_state())
 
         if wake_a:
             threading.Thread(target=self._run_llm_turn, args=("A",), daemon=True).start()
@@ -322,6 +464,9 @@ class CuratorApp:
                 for pr in created:
                     if pr.status == "executed":
                         pr.action_id = self._dispatch_action_locked(pr.action, snap_id, t_snap)
+                        self._enqueue_zeus_notice_locked("AUTO", pr)
+                    elif pr.status == "pending":
+                        self._enqueue_zeus_notice_locked("PENDING", pr)
                     self.recorder.write(
                         "proposal",
                         t_snap,
@@ -331,6 +476,19 @@ class CuratorApp:
             with self.lock:
                 self._llm_busy = False
         self.broadcast_sse("state", self.ui_state())
+
+    def _enqueue_zeus_notice_locked(self, tag: str, pr: Any) -> None:
+        act = pr.action if isinstance(pr.action, dict) else {}
+        kind = str(act.get("kind") or "noop")
+        if kind == "noop":
+            return
+        gid = act.get("group_id")
+        target = f" G{gid}" if isinstance(gid, int) and gid >= 0 else ""
+        detail = act.get("order") or act.get("mode") or act.get("mood") or act.get("action") or act.get("spawn_kind") or ""
+        suffix = f" ({detail})" if detail else ""
+        hint = " — approve on curator.mcore.xyz" if tag == "PENDING" else ""
+        msg = f"[AI CURATOR {tag}] Hat {pr.hat}: {kind}{target}{suffix}{hint}"
+        self._enqueue_cmd_locked({"op": "zeus_notice", "msg": msg})
 
     def _dispatch_action_locked(self, act: dict[str, Any], snap_id: int, cmd_time: float, max_age: int | None = None) -> str:
         self._action_seq += 1
@@ -343,13 +501,15 @@ class CuratorApp:
             if fg is not None:
                 cmd["tier"] = fg.tier
         self._enqueue_cmd_locked(cmd)
-        self.fsm.record_dispatched(aid, act, self.wm.mission_time)
+        pic_snap = None
         if act.get("kind") in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
             ogid = act.get("group_id")
             if isinstance(ogid, int) and ogid >= 0:
-                self.picture.record_order_sent(ogid, str(act.get("kind")), act.get("pos"), self.wm.mission_time)
-        if act.get("kind") == "spawn_ambient_world" and act.get("spawn_kind") != "civ_vehicle":
+                pic_snap = self.picture.record_order_sent(ogid, str(act.get("kind")), act.get("pos"), self.wm.mission_time)
+        used_ambient = act.get("kind") == "spawn_ambient_world" and act.get("spawn_kind") != "civ_vehicle"
+        if used_ambient:
             self.wm.ambient_spawns_used += 1
+        self.fsm.record_dispatched(aid, act, self.wm.mission_time, pic_snap=pic_snap, used_ambient=used_ambient)
         return aid
 
     def add_director_note(self, text: str, author: str) -> None:
@@ -454,68 +614,10 @@ class CuratorApp:
 
     def ui_state(self) -> dict[str, Any]:
         with self.lock:
-            eval_m = self.fsm.score_zeus_agreement()
-            return {
-                "world": self.wm.world,
-                "op_name": self.wm.op_name or self.wm.mission,
-                "mission_time": round(self.wm.mission_time, 1),
-                "snapshot_id": self.wm.snapshot_id,
-                "fsm_state": self.fsm.state,
-                "mode": self.fsm.mode,
-                "zeus_yield": self.fsm.is_zeus_yielding(),
-                "sun": self.wm.sun,
-                "fog": self.wm.fog,
-                "health": self.health_summary(),
-                "ace_summary": self.wm.ace_medical_summary(),
-                "supplies": self.wm.supplies,
-                "players": [asdict(p) for p in self.wm.players.values()],
-                "spectators": self.wm.spectators,
-                "fobs": self.wm.fobs,
-                "rally_points": self.wm.rally_points,
-                "tasks": self.wm.tasks,
-                "markers": self.wm.markers,
-                "groups": [
-                    {
-                        "gid": g.gid,
-                        "side": g.side,
-                        "faction": g.faction,
-                        "tier": g.tier,
-                        "role": g.role,
-                        "radio": g.radio_tier,
-                        "count": g.count,
-                        "eff": g.combat_effective,
-                        "start": g.start_count,
-                        "pos": g.pos,
-                        "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
-                        "veh": g.veh_cat or g.veh_cls,
-                        "site": g.site_id,
-                        "knows_max": max((p["knows"] for p in g.perceptions), default=0.0),
-                    }
-                    for g in self.wm.groups.values()
-                    if g.count > 0
-                ],
-                "sites": [asdict(s) for s in self.wm.sites.values()],
-                "commander_picture": self.picture.ui_payload(self.wm.mission_time),
-                "comms_links": self.c2.comms_links,
-                "fow_intel": [asdict(it) for it in self.c2.commander_inbox[-20:]],
-                "pending_relays": [
-                    {
-                        "from_gid": r.from_gid,
-                        "faction": r.faction,
-                        "tier": r.tier,
-                        "kind": r.kind,
-                        "eta_s": max(0, int(round(r.deliver_at - self.wm.mission_time))),
-                    }
-                    for r in self.c2.pending_relays.values()
-                    if not r.cancelled and not r.delivered
-                ],
-                "event_log": list(self.event_log)[-80:],
-                "proposals": [asdict(pr) for pr in self.fsm.proposals[-40:]],
-                "bookmarks": self.fsm.bookmarks[-30:],
-                "director_notes": self.fsm.director_notes[-10:],
-                "eval": eval_m,
-                "recording_file": self.recorder.path.name if self.recorder.path else "",
-            }
+            return self.pipeline.ui_snapshot(
+                health=self.health_summary(),
+                recording_file=self.recorder.path.name if self.recorder.path else "",
+            )
 
 
 def _decode_jwt_payload(token: str) -> dict[str, Any] | None:
@@ -632,10 +734,17 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                 return
 
             if path == "/api/atlas":
+                qs = parse_qs(parsed.query)
+                req_world = (qs.get("world") or [""])[0].strip()
                 with app.lock:
-                    atlas = app.wm.atlas or IslandAtlas.load("Altis")
+                    target_world = req_world or app.wm.world or "Altis"
+                    if app.wm.atlas is not None and app.wm.atlas.world.lower() == target_world.lower():
+                        atlas = app.wm.atlas
+                    else:
+                        atlas = IslandAtlas.load(target_world)
+                    wsz = app.wm.world_size
                 if atlas is None:
-                    self._send_json(404, {"error": "atlas_not_found"})
+                    self._send_json(404, {"error": "atlas_not_found", "world": target_world, "world_size": wsz})
                 else:
                     self._send_json(200, atlas.ui_payload())
                 return
@@ -654,14 +763,16 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                 if not fp.is_file():
                     self._send_json(404, {"error": "not_found"})
                     return
-                # Return compact timeline frames for Replay Scrubber
-                frames = []
-                with open(fp, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            frames.append(json.loads(line))
-                self._send_json(200, {"name": fname, "events": frames})
+                if "raw=1" in (parsed.query or ""):
+                    frames = []
+                    with open(fp, "r", encoding="utf-8") as f:
+                        for line in f:
+                            line = line.strip()
+                            if line:
+                                frames.append(json.loads(line))
+                    self._send_json(200, {"name": fname, "events": frames})
+                    return
+                self._send_json(200, build_replay_frames(fp, app.catalog))
                 return
 
             if path == "/api/stream":
@@ -689,7 +800,7 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                             chunk = q.get(timeout=15.0)
                             send_chunk(chunk)
                         except queue.Empty:
-                            send_chunk(": keepalive\n\n")
+                            send_chunk("event: ping\ndata: {}\n\n")
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
                 finally:
@@ -873,6 +984,11 @@ def main() -> int:
         f"(mode={app.fsm.mode}, model={app.llm.model}/{app.llm.thinking_level})",
         flush=True,
     )
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        print("\n[MCO CURATOR] Received SIGTERM, shutting down...", flush=True)
+        threading.Thread(target=ui_srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         ui_srv.serve_forever()
     except KeyboardInterrupt:
@@ -880,7 +996,7 @@ def main() -> int:
     finally:
         ingest_srv.shutdown()
         ingest_srv.server_close()
-        app.recorder.close()
+        app.recorder.close(wait_upload=True)
         ui_srv.server_close()
     return 0
 

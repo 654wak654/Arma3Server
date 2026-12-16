@@ -191,18 +191,6 @@ std::string unquoteSqfArg(const char *raw) {
     return s;
 }
 
-std::string trimAscii(const std::string &s) {
-    size_t a = 0;
-    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) {
-        ++a;
-    }
-    size_t b = s.size();
-    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) {
-        --b;
-    }
-    return s.substr(a, b - a);
-}
-
 void trimTrailingHorizontalWs(std::string &out) {
     while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) {
         out.pop_back();
@@ -529,7 +517,7 @@ void workerLoop() {
         {
             std::unique_lock<std::mutex> lk(st.mu);
             if (st.outbox.empty()) {
-                st.cv.wait_for(lk, std::chrono::seconds(3), [&st]() {
+                st.cv.wait_for(lk, std::chrono::milliseconds(1500), [&st]() {
                     return !st.running.load() || !st.outbox.empty();
                 });
             }
@@ -614,6 +602,18 @@ void shutdownWorker() {
 }
 
 }  // namespace
+
+std::string trimAscii(const std::string &s) {
+    size_t a = 0;
+    while (a < s.size() && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) {
+        ++a;
+    }
+    size_t b = s.size();
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) {
+        --b;
+    }
+    return s.substr(a, b - a);
+}
 
 ParsedUrl parseAllowedUrl(const std::string &url) {
     ParsedUrl p;

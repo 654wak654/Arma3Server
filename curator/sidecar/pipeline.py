@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import collections
+from dataclasses import asdict
 import hashlib
 import json
 from typing import Any
@@ -12,7 +13,7 @@ from c2_engine import C2Engine
 from commander_picture import CommanderPicture
 from fsm import CuratorFSM, ProposalRecord
 from gemini_client import GeminiCuratorClient
-from world_model import WorldModel, derive_epoch_seed
+from world_model import ENEMY_SIDES, WorldModel, derive_epoch_seed
 
 
 class CuratorPipeline:
@@ -40,6 +41,111 @@ class CuratorPipeline:
         self.last_hat_a_digest = ""
         self.last_hat_a_digest_t = -999.0
         return s
+
+    def sync_epoch_for_packet(
+        self,
+        pkt: dict[str, Any],
+        *,
+        seed: int | None = None,
+        force_reset: bool = False,
+        fallback_epoch: str = "",
+    ) -> tuple[bool, bool, str, str]:
+        """Detect op epoch start/change for a raw packet. Returns (reset_done, same_epoch_resync, world, op_name)."""
+        kind = pkt.get("k", "")
+        pkt_ep = str(pkt.get("ep") or ((pkt.get("meta") or {}).get("epoch") if kind == "scan_meta" else "") or "")
+        if kind == "scan_meta":
+            is_resync = bool(pkt.get("resync", False))
+            epoch_changed = bool(pkt_ep and self.wm.epoch and pkt_ep != self.wm.epoch)
+            world = str(pkt.get("world", self.wm.world or "Altis"))
+            op_name = str(pkt.get("opName", "op"))
+            if (not is_resync) or epoch_changed or force_reset:
+                ep = pkt_ep or self.wm.epoch or fallback_epoch
+                self.reset_for_epoch(epoch=ep, world=world, seed=seed)
+                return True, False, world, op_name
+            return False, is_resync and not epoch_changed, world, op_name
+        if pkt_ep and self.wm.epoch and pkt_ep != self.wm.epoch:
+            world = self.wm.world or "Altis"
+            op_name = self.wm.op_name or "op"
+            self.reset_for_epoch(epoch=pkt_ep, world=world, seed=seed)
+            return True, False, world, op_name
+        return False, False, self.wm.world, self.wm.op_name
+
+    def ui_snapshot(
+        self,
+        *,
+        health: dict[str, Any],
+        mode_override: str | None = None,
+        op_name_fallback: str = "",
+        recording_file: str = "",
+    ) -> dict[str, Any]:
+        """Canonical UI state payload shared identically by live server.py and replay keyframes."""
+        return {
+            "world": self.wm.world,
+            "world_size": self.wm.world_size,
+            "op_name": self.wm.op_name or self.wm.mission or op_name_fallback,
+            "mission_time": round(self.wm.mission_time, 1),
+            "snapshot_id": self.wm.snapshot_id,
+            "fsm_state": self.fsm.state,
+            "mode": mode_override if mode_override is not None else self.fsm.mode,
+            "zeus_yield": self.fsm.is_zeus_yielding(),
+            "sun": self.wm.sun,
+            "fog": self.wm.fog,
+            "health": health,
+            "ace_summary": self.wm.ace_medical_summary(),
+            "supplies": dict(self.wm.supplies),
+            "players": [asdict(p) for p in self.wm.players.values()],
+            "spectators": list(self.wm.spectators),
+            "fobs": list(self.wm.fobs),
+            "rally_points": list(self.wm.rally_points),
+            "tasks": list(self.wm.tasks),
+            "markers": list(self.wm.markers),
+            "ordnance": [o for o in self.wm.recent_ordnance if (self.wm.mission_time - float(o.get("t", 0))) <= 90.0],
+            "recent_kills": [k for k in self.wm.recent_kills if (self.wm.mission_time - float(k.get("t", 0))) <= 60.0],
+            "groups": [
+                {
+                    "gid": g.gid,
+                    "side": g.side,
+                    "faction": g.faction,
+                    "tier": g.tier,
+                    "role": g.role,
+                    "radio": g.radio_tier,
+                    "count": g.count,
+                    "eff": g.combat_effective,
+                    "start": g.start_count,
+                    "pos": list(g.pos),
+                    "dir": g.direction,
+                    "units": list(g.units),
+                    "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
+                    "veh": g.veh_cat or g.veh_cls,
+                    "veh_cls": g.veh_cls,
+                    "site": g.site_id,
+                    "knows_max": max((p["knows"] for p in g.perceptions), default=0.0),
+                }
+                for g in self.wm.groups.values()
+                if g.count > 0
+            ],
+            "sites": [asdict(s) for s in self.wm.sites.values()],
+            "commander_picture": self.picture.ui_payload(self.wm.mission_time),
+            "comms_links": list(self.c2.comms_links),
+            "fow_intel": [asdict(it) for it in self.c2.commander_inbox[-20:]],
+            "pending_relays": [
+                {
+                    "from_gid": r.from_gid,
+                    "faction": r.faction,
+                    "tier": r.tier,
+                    "kind": r.kind,
+                    "eta_s": max(0, int(round(r.deliver_at - self.wm.mission_time))),
+                }
+                for r in self.c2.pending_relays.values()
+                if not r.cancelled and not r.delivered
+            ],
+            "event_log": list(self.event_log)[-80:],
+            "proposals": [asdict(pr) for pr in self.fsm.proposals[-40:]],
+            "bookmarks": list(self.fsm.bookmarks[-30:]),
+            "director_notes": list(self.fsm.director_notes[-10:]),
+            "eval": self.fsm.score_zeus_agreement(),
+            "recording_file": recording_file,
+        }
 
     def log_event(self, cat: str, text: str, pos: list[Any] | None = None, t: float | None = None) -> None:
         p2 = [round(float(pos[0])), round(float(pos[1]))] if (pos and len(pos) >= 2) else None
@@ -92,6 +198,7 @@ class CuratorPipeline:
                 {k: v for k, v in g.items() if k not in ("cd_s", "report_age_s")}
                 for g in payload.get("available_groups", [])
             ],
+            "fire_support": payload.get("fire_support", []),
             "intel_ids": [it.get("id") for it in payload.get("fog_of_war_intel", [])],
             "notes": payload.get("zeus_director_notes"),
         }
@@ -127,7 +234,7 @@ class CuratorPipeline:
             sd = sig.get("data") or {}
             spos = sd.get("pos")
             if st == "scan_done":
-                en = sum(1 for g in self.wm.groups.values() if g.side in ("EAST", "GUER", "INDEP") and g.combat_effective > 0)
+                en = sum(1 for g in self.wm.groups.values() if g.side in ENEMY_SIDES and g.combat_effective > 0)
                 cv = sum(1 for g in self.wm.groups.values() if g.side == "CIV" and g.count > 0)
                 self.log_event("SCAN", f"Scan complete: {en} enemy groups, {cv} civ groups, {len(self.wm.sites)} sites", t=sig.get("t"))
             elif st == "unit_killed":
@@ -152,11 +259,19 @@ class CuratorPipeline:
                     self.log_event("SHOT", f"G{gid} ({fac}) fired{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "ace_uncon":
                 self.log_event("ACE", f"{sd.get('name', 'Player')} {'unconscious' if sd.get('state') else 'conscious'}{self._place_suffix(spos)}", spos, sig.get("t"))
+            elif st == "ace_captive":
+                gid = sd.get("gid", -1)
+                who = f"G{gid} unit" if (gid is not None and int(gid) >= 0) else "Unit"
+                self.log_event("ACE", f"{who} {'handcuffed' if sd.get('state') else 'released'}{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "zeus_edit":
                 self.log_event("ZEUS", f"Zeus {sd.get('act', 'edit')} {sd.get('cls') or ('G' + str(sd.get('gid', '')))}{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "task_resolved":
                 tk = sig.get("task") or {}
                 self.log_event("TASK", f"Task {tk.get('state', '')}: {tk.get('title') or tk.get('id', '')}", tk.get("pos"), sig.get("t"))
+            elif st == "ordnance":
+                okind = str(sd.get("k", "ordnance"))
+                ocol = f" {sd.get('col')}" if okind in ("smoke", "flare") and sd.get("col") else ""
+                self.log_event("ORD", f"{sd.get('by', sd.get('side', 'Unit'))} deployed{ocol} {okind}{self._place_suffix(spos)}", spos, sig.get("t"))
 
         for clog in self.c2.last_step_logs:
             self.log_event(clog["cat"], clog["text"], clog.get("pos"), clog.get("t"))

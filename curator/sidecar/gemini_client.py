@@ -8,6 +8,7 @@ works out of the box even in a zero-pip environment.
 from __future__ import annotations
 
 import json
+import math
 import os
 import statistics
 import time
@@ -29,14 +30,32 @@ MODEL_PRICING_PER_M = {
     "gemini-3.5-flash-lite": {"in": 0.15, "cached": 0.0375, "out": 0.60},
 }
 
+
+def estimate_usage_cost(model: str, usage: dict[str, Any]) -> float:
+    m_base = str(model).split(" ", 1)[0]
+    rates = MODEL_PRICING_PER_M.get(m_base, MODEL_PRICING_PER_M["gemini-4-hydrogen"])
+    in_t = int(usage.get("input", 0) or 0)
+    cached_t = int(usage.get("cached", 0) or 0)
+    out_t = int(usage.get("output", 0) or 0)
+    th_t = int(usage.get("thought", 0) or 0)
+    uncached = max(0, in_t - cached_t)
+    return (
+        (uncached / 1e6) * rates["in"]
+        + (cached_t / 1e6) * rates["cached"]
+        + ((out_t + th_t) / 1e6) * rates["out"]
+    )
+
 HAT_A_SYSTEM = """You are the Enemy Operational Commander inside an Arma 3 semi-realism milsim operation (MCo unit, 5-12 players).
 You ONLY know what is inside `fog_of_war_intel` and your last-reported force status (`sites`, `available_groups`) — NEVER assume omniscient player positions or live strength of silent squads.
 Your job is subtle, human-like military coordination that preserves the mission's natural slope:
 - Prefer `noop` when existing squads + LAMBS Danger are already contesting well or no credible new intel arrived.
 - Respect faction tier psychology: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops follow road/compound doctrine; HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays.
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
-- For `relay_radio_intel`, ALWAYS pass `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report).
-- Never touch LOCKED, FIRE_SUPPORT, or in-transit SCRIPTED_QRF groups.
+- For `relay_radio_intel`, ALWAYS pass `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `delay_s` is only the short HQ-to-recipient rebroadcast lag (5-25s, since the initial spotter-to-HQ delay already elapsed).
+- For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle.
+- `fire_support` lists static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (optionally with mortar `group_id`) for live mortars (check `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
+- Use each group's pre-computed `to_intel` (`dist_m`, `brg`, `d_elev_m`, `los`, `steep`, `in_leash`, `road_m`), readiness (`at`, `veh_traits`, `veh_immobile`, `veh_no_gun`, `nvg`), and site `road`/`landmarks`/`high_ground`/`assets`/`neighbors` when planning routes and checking sector anchoring.
+- Never touch LOCKED, FIRE_SUPPORT (with maneuver orders), or in-transit SCRIPTED_QRF groups.
 - Sector anchoring: keep forces tied to their own objective/sector; do NOT pull patrols or vehicles >2 km away to chase a distant site blackout, especially LOW-tier militias.
 - Aircraft wrecks: do NOT pull a site's perimeter patrol off an active ground threat axis just to inspect a downed aircraft/helicopter crash unless no other ground contact is nearby.
 - When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile; let already-engaged squads finish their fight naturally.
@@ -169,19 +188,6 @@ class GeminiCuratorClient:
     def in_backoff(self) -> bool:
         return time.monotonic() < self.backoff_until_wall
 
-    def reset_metrics(self) -> None:
-        self.calls = 0
-        self.errors = 0
-        self.last_error = ""
-        self.latencies_ms.clear()
-        self.total_input_tokens = 0
-        self.total_cached_tokens = 0
-        self.total_output_tokens = 0
-        self.total_thought_tokens = 0
-        self.est_cost_usd = 0.0
-        self._consecutive_errors = 0
-        self.backoff_until_wall = 0.0
-
     def metrics(self) -> dict[str, Any]:
         p50 = int(statistics.median(self.latencies_ms)) if self.latencies_ms else 0
         if len(self.latencies_ms) >= 2:
@@ -222,7 +228,7 @@ class GeminiCuratorClient:
         fog: float,
     ) -> dict[str, Any]:
         """Strictly Fog-of-War filtered Enemy Commander view (accepts ONLY CommanderPicture, NEVER WorldModel)."""
-        sections = picture.to_hat_a_sections(mission_time)
+        sections = picture.to_hat_a_sections(mission_time, light_sun=light_sun)
         return {
             "snapshot_id": snapshot_id,
             "mission_time_s": round(mission_time, 1),
@@ -235,6 +241,7 @@ class GeminiCuratorClient:
             "scripted_qrf_waves_seen": sections["qrf_waves_reported"],
             "sites": sections["sites"],
             "available_groups": sections["available_groups"],
+            "fire_support": sections["fire_support"],
             "fog_of_war_intel": sections["fog_of_war_intel"],
             "recent_history": recent_history,
             "zeus_director_notes": director_notes,
@@ -249,19 +256,42 @@ class GeminiCuratorClient:
         sector_desc = wm.atlas.describe_pos(c[0], c[1]) if (c and wm.atlas) else ""
         sector_lc = wm.atlas.landcover_summary(c[0], c[1]) if (c and wm.atlas) else ""
 
-        civ_clusters = [
-            {"gid": g.gid, "n": g.count, "pos": [int(g.pos[0]), int(g.pos[1])], "veh": g.veh_cls}
-            for g in wm.groups.values()
-            if g.side == "CIV" and g.count > 0
-        ][:20]
-
         recent_combat_near_civs = [
             {"t": int(ev.get("t", 0)), "e": ev.get("e"), "pos": ev.get("d", {}).get("pos")}
-            for ev in wm.recent_events[-12:]
-            if ev.get("e") in ("civ_killed", "blast", "shot")
-        ]
+            for ev in wm.recent_events[-20:]
+            if ev.get("e") in ("civ_killed", "blast", "shot") and (now - float(ev.get("t", 0.0))) <= 600.0
+        ][-12:]
 
-        return {
+        anchor = None
+        for ev in reversed(recent_combat_near_civs):
+            ep = ev.get("pos")
+            if ep and len(ep) >= 2:
+                anchor = (float(ep[0]), float(ep[1]))
+                break
+        if anchor is None and c is not None:
+            anchor = (float(c[0]), float(c[1]))
+
+        civ_rows: list[tuple[float, dict[str, Any]]] = []
+        civ_vehicles_near = 0
+        for g in wm.groups.values():
+            if g.side != "CIV" or g.count <= 0:
+                continue
+            d_anc = math.hypot(g.pos[0] - anchor[0], g.pos[1] - anchor[1]) if anchor else 0.0
+            if g.veh_cls and anchor and d_anc <= 800.0:
+                civ_vehicles_near += 1
+            row: dict[str, Any] = {
+                "gid": g.gid,
+                "n": g.count,
+                "pos": [int(g.pos[0]), int(g.pos[1])],
+                "veh": g.veh_cls,
+            }
+            if anchor is not None:
+                row["dist_m"] = int(round(d_anc))
+            civ_rows.append((d_anc, row))
+        civ_rows.sort(key=lambda item: (item[0], item[1]["gid"]))
+        civ_clusters = [row for _, row in civ_rows[:20]]
+
+        payload: dict[str, Any] = {
             "snapshot_id": wm.snapshot_id,
             "mission_time_s": round(now, 1),
             "world": wm.world,
@@ -271,10 +301,16 @@ class GeminiCuratorClient:
             "min_dist_to_enemy_m": int(wm.min_dist_to_enemy_ai()),
             "isolation_minutes": round(wm.isolation_seconds / 60.0, 1),
             "ambient_enemy_spawns_used": wm.ambient_spawns_used,
+            "civ_vehicles_near": civ_vehicles_near,
             "civilian_groups": civ_clusters,
             "recent_local_events": recent_combat_near_civs,
             "zeus_director_notes": [n for n in fsm.director_notes[-3:] if (now - n["t"]) <= 600.0],
         }
+        if wm.isolation_seconds >= 600.0 and coarse_sector is not None and wm.atlas is not None:
+            corridors = wm.atlas.corridor_candidates(float(coarse_sector[0]), float(coarse_sector[1]))
+            if corridors:
+                payload["road_corridors"] = corridors
+        return payload
 
     def decide(self, hat: str, payload: dict[str, Any]) -> tuple[dict[str, Any], int, dict[str, Any]]:
         """Call Gemini (or explicit --dry-mock) and return (parsed_response, latency_ms, usage_dict)."""
@@ -419,21 +455,11 @@ class GeminiCuratorClient:
         return out_text, usage
 
     def _record_usage(self, usage: dict[str, int]) -> None:
-        in_t = usage.get("input", 0)
-        cached_t = usage.get("cached", 0)
-        out_t = usage.get("output", 0)
-        th_t = usage.get("thought", 0)
-        self.total_input_tokens += in_t
-        self.total_cached_tokens += cached_t
-        self.total_output_tokens += out_t
-        self.total_thought_tokens += th_t
-        rates = MODEL_PRICING_PER_M.get(self.model, MODEL_PRICING_PER_M["gemini-4-hydrogen"])
-        uncached = max(0, in_t - cached_t)
-        self.est_cost_usd += (
-            (uncached / 1e6) * rates["in"]
-            + (cached_t / 1e6) * rates["cached"]
-            + ((out_t + th_t) / 1e6) * rates["out"]
-        )
+        self.total_input_tokens += usage.get("input", 0)
+        self.total_cached_tokens += usage.get("cached", 0)
+        self.total_output_tokens += usage.get("output", 0)
+        self.total_thought_tokens += usage.get("thought", 0)
+        self.est_cost_usd += estimate_usage_cost(self.model, usage)
 
     def _mock_decide(self, hat: str, payload: dict[str, Any]) -> dict[str, Any]:
         if hat == "A":

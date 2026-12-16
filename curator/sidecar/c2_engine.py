@@ -15,12 +15,14 @@ from typing import Any
 
 from atlas import bearing_str
 from world_model import (
+    ENEMY_SIDES,
     GroupState,
-    SiteCluster,
+    JUMPINESS_DECAY_STEPS,
+    JUMPINESS_ORDER,
     TIER_CHECKIN_CALM,
     TIER_CHECKIN_JUMPY,
     WorldModel,
-    is_fresh_visual,
+    is_looter_faction,
     perception_seen_age,
 )
 
@@ -46,14 +48,13 @@ class PendingRelay:
     from_gid: int
     faction: str
     tier: str
-    started_at: float
     deliver_at: float
     raw_pos: list[float]
     engine_error: float
     target_count_true: int
     kind: str  # "visual_contact" | "blast_observed" | "acoustic_fire"
     origin: str = "mission"
-    los_req_id: str = ""
+    observed_vehs: list[str] = field(default_factory=list)
     cancelled: bool = False
     delivered: bool = False
 
@@ -77,6 +78,11 @@ class CommanderIntelItem:
     sender_radio: str = ""
     sender_tactic: str = ""
     sender_role: str = ""
+    sender_veh_cls: str | None = None
+    sender_at: bool | None = None
+    sender_veh_mob: bool | None = None
+    sender_veh_gun: bool | None = None
+    sender_mortar_ammo: int | None = None
 
 
 class C2Engine:
@@ -138,7 +144,7 @@ class C2Engine:
         if src.faction != dst.faction:
             if src.side != dst.side:
                 return False, "diff_side"
-            if "IND_L_F" in src.faction.upper() or "IND_L_F" in dst.faction.upper():
+            if is_looter_faction(src.faction) or is_looter_faction(dst.faction):
                 return False, "isolated_looters"
             # Allied irregulars on same side can only shout/word-of-mouth within live LAMBS shout range
             d = math.hypot(src.pos[0] - dst.pos[0], src.pos[1] - dst.pos[1])
@@ -162,20 +168,14 @@ class C2Engine:
 
     def group_can_reach_command(self, g: GroupState) -> bool:
         """BFS over comms graph: reaches LR node, or local SR cluster if faction has no LR."""
-        if g.combat_effective <= 0:
-            return False
-        fac_u = g.faction.upper()
-        if "IND_L_F" in fac_u or "LOOTER" in fac_u:
+        if g.combat_effective <= 0 or is_looter_faction(g.faction):
             return False
         if g.radio_tier == "LR":
             return True
 
         same_side = [
             o for o in self.wm.groups.values()
-            if o.side == g.side
-            and o.combat_effective > 0
-            and "IND_L_F" not in o.faction.upper()
-            and "LOOTER" not in o.faction.upper()
+            if o.side == g.side and o.combat_effective > 0 and not is_looter_faction(o.faction)
         ]
         has_same_fac_lr = any(o.radio_tier == "LR" and o.faction == g.faction for o in same_side)
 
@@ -199,8 +199,8 @@ class C2Engine:
         return (not has_same_fac_lr) and reached_radio_peer
 
     def can_receive_order(self, g: GroupState) -> bool:
-        """Two-way C2: a group can receive orders iff it is reachable on the live comms graph."""
-        return self.group_can_reach_command(g)
+        """Two-way C2: HQ can radio-order groups that hold an SR/LR radio and are reachable on the live comms graph."""
+        return g.radio_tier in ("SR", "LR") and self.group_can_reach_command(g)
 
     def get_intel_by_id(self, intel_id: str) -> CommanderIntelItem | None:
         if not intel_id:
@@ -212,7 +212,7 @@ class C2Engine:
 
     def rebuild_comms_graph(self) -> None:
         links = []
-        enemies = [g for g in self.wm.groups.values() if g.side in ("EAST", "GUER", "INDEP") and g.start_count > 0]
+        enemies = [g for g in self.wm.groups.values() if g.side in ENEMY_SIDES and g.start_count > 0]
         for i in range(len(enemies)):
             ga = enemies[i]
             for j in range(i + 1, len(enemies)):
@@ -301,7 +301,7 @@ class C2Engine:
 
         # 3. Advance randomly phased site check-in clocks (in World Model, independent of FSM!)
         for sid, sc in self.wm.sites.items():
-            if sc.start_strength <= 0 or not sc.had_comms or "IND_L_F" in sc.faction.upper():
+            if sc.start_strength <= 0 or not sc.had_comms or is_looter_faction(sc.faction):
                 continue
             if now >= sc.next_checkin:
                 iv = TIER_CHECKIN_JUMPY.get(sc.tier, 180.0) if sc.jumpiness in ("JUMPY", "COMBAT_ALERT") else TIER_CHECKIN_CALM.get(sc.tier, 480.0)
@@ -325,6 +325,11 @@ class C2Engine:
                                 "radio": g.radio_tier,
                                 "role": g.role,
                                 "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
+                                "veh_cls": g.veh_cls,
+                                "at": g.has_at,
+                                "vmob": g.veh_can_move,
+                                "vgun": g.veh_can_fire,
+                                "ma": g.mortar_ammo,
                             }
                             for g in alive_with_comms
                         ],
@@ -367,7 +372,7 @@ class C2Engine:
     def _scan_engine_perceptions(self, now: float) -> None:
         """Start faction-tiered relay timers when Arma engine reports knowsAbout >= 1.5."""
         for g in self.wm.groups.values():
-            if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
+            if g.side not in ENEMY_SIDES or g.combat_effective <= 0:
                 continue
             confirmed = []
             for p in g.perceptions:
@@ -421,7 +426,6 @@ class C2Engine:
             })
 
             # Request live dynamic SR ridge LOS from moving patrols/reserves so it's recorded for replay
-            los_req_id = ""
             if g.radio_tier == "SR":
                 pairs = []
                 for other in self.wm.groups.values():
@@ -429,13 +433,30 @@ class C2Engine:
                         if math.hypot(g.pos[0] - other.pos[0], g.pos[1] - other.pos[1]) <= 2600.0:
                             pairs.append([self._pair_key(g.gid, other.gid), [g.pos[0], g.pos[1], g.pos[2] + 1.8], [other.pos[0], other.pos[1], other.pos[2] + 1.8]])
                 if pairs:
-                    los_req_id = self._next_id("rel_los")
                     self.pending_los_commands.append({
                         "op": "los_batch",
-                        "req_id": los_req_id,
+                        "req_id": self._next_id("rel_los"),
                         "kind": "relay",
                         "pairs": pairs[:15],
                     })
+
+            obs_vehs: list[str] = []
+            for p in confirmed:
+                vc = p.get("veh_cls", "")
+                if not vc:
+                    continue
+                vcat = self.wm.catalog.vehicle_category(vc)
+                vlow = vc.lower()
+                if vcat in ("AIR_SENSOR", "UAV_SENSOR") or any(k in vlow for k in ("heli", "plane", "chopper", "uh60", "ah64", "ch47", "mi8", "mi24")):
+                    lbl = "helicopter/aircraft"
+                elif vcat == "ARMORED_LR":
+                    lbl = "armored vehicle"
+                elif vcat == "ARMED_TECH":
+                    lbl = "armed vehicle"
+                else:
+                    lbl = "vehicle"
+                if lbl not in obs_vehs:
+                    obs_vehs.append(lbl)
 
             rid = self._next_id("rel")
             self.pending_relays[rid] = PendingRelay(
@@ -443,14 +464,13 @@ class C2Engine:
                 from_gid=g.gid,
                 faction=g.faction,
                 tier=g.tier,
-                started_at=now,
                 deliver_at=now + delay,
                 raw_pos=list(best["pos_asl"]),
                 engine_error=float(best["pos_error"]),
                 target_count_true=len(confirmed),
                 kind="visual_contact",
                 origin=g.origin,
-                los_req_id=los_req_id,
+                observed_vehs=obs_vehs,
             )
 
     def _process_blast(self, bid: str, binfo: dict[str, Any], now: float) -> None:
@@ -470,7 +490,7 @@ class C2Engine:
         best_dist = 99999.0
 
         for g in self.wm.groups.values():
-            if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
+            if g.side not in ENEMY_SIDES or g.combat_effective <= 0:
                 continue
             if not self.group_can_reach_command(g):
                 continue
@@ -500,7 +520,6 @@ class C2Engine:
             from_gid=best_obs.gid,
             faction=best_obs.faction,
             tier=best_obs.tier,
-            started_at=now,
             deliver_at=now + delay,
             raw_pos=bpos,
             engine_error=max(80.0, best_dist * 0.12),
@@ -522,13 +541,14 @@ class C2Engine:
         spos = [float(v) for v in sdata.get("pos", [0, 0, 0])]
         sup = bool(sdata.get("sup", False))
         heavy = bool(sdata.get("heavy", False))
-        hear_r = 1200.0 if heavy else (160.0 if sup else 550.0)
+        base_hear_r = 1200.0 if heavy else (160.0 if sup else 550.0)
 
+        candidates: list[tuple[float, GroupState]] = []
         for g in self.wm.groups.values():
-            if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
+            if g.side not in ENEMY_SIDES or g.combat_effective <= 0:
                 continue
             d = math.hypot(g.pos[0] - spos[0], g.pos[1] - spos[1])
-            if d > hear_r:
+            if d > base_hear_r:
                 continue
             if not self.group_can_reach_command(g):
                 continue
@@ -536,30 +556,39 @@ class C2Engine:
             last_v = self._last_visual_relay_by_gid.get(g.gid, -999.0)
             if (now - last_a) < 60.0 or (now - last_v) < 30.0:
                 continue
-            self._last_acoustic_relay_by_gid[g.gid] = now
-            lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
-            delay = self.rng.uniform(lo, hi)
-            rid = self._next_id("acou")
-            self.pending_relays[rid] = PendingRelay(
-                relay_id=rid,
-                from_gid=g.gid,
-                faction=g.faction,
-                tier=g.tier,
-                started_at=now,
-                deliver_at=now + delay,
-                raw_pos=spos,
-                engine_error=max(150.0, d * 0.35),
-                target_count_true=0,
-                kind="acoustic_fire",
-                origin=g.origin,
-            )
-            self.last_step_logs.append({
-                "t": now,
-                "cat": "RELAY",
-                "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) heard gunfire ({int(d)}m) — calling HQ (ETA {int(delay)}s)",
-                "pos": [round(spos[0]), round(spos[1])],
-            })
-            break
+            eff_hear_r = base_hear_r
+            if self.wm.atlas is not None and d > 120.0:
+                if not self.wm.atlas.terrain_los_fallback(g.pos, spos):
+                    eff_hear_r = base_hear_r * 0.65
+            if d <= eff_hear_r:
+                candidates.append((d, g))
+
+        if not candidates:
+            return
+        candidates.sort(key=lambda item: (item[0], item[1].gid))
+        d, g = candidates[0]
+        self._last_acoustic_relay_by_gid[g.gid] = now
+        lo, hi = RELAY_DELAYS.get(g.tier, (25.0, 45.0))
+        delay = self.rng.uniform(lo, hi)
+        rid = self._next_id("acou")
+        self.pending_relays[rid] = PendingRelay(
+            relay_id=rid,
+            from_gid=g.gid,
+            faction=g.faction,
+            tier=g.tier,
+            deliver_at=now + delay,
+            raw_pos=spos,
+            engine_error=max(150.0, d * 0.35),
+            target_count_true=0,
+            kind="acoustic_fire",
+            origin=g.origin,
+        )
+        self.last_step_logs.append({
+            "t": now,
+            "cat": "RELAY",
+            "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) heard gunfire ({int(d)}m) — calling HQ (ETA {int(delay)}s)",
+            "pos": [round(spos[0]), round(spos[1])],
+        })
 
     def _materialize_intel(self, rel: PendingRelay, grp: GroupState, now: float) -> CommanderIntelItem:
         nlo, nhi = NOISE_RADIUS_M.get(rel.tier, (100.0, 150.0))
@@ -576,15 +605,17 @@ class C2Engine:
         dist = int(round(math.hypot(rx - grp.pos[0], ry - grp.pos[1]) / 50.0) * 50)
 
         if rel.kind == "visual_contact":
+            veh_tag = f" ({', '.join(rel.observed_vehs)})" if rel.observed_vehs else ""
             if rel.tier == "LOW":
                 est_cnt = max(2, int(round(rel.target_count_true * self.rng.uniform(1.2, 2.5))))
-                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: 'Hostiles spotted ~{dist}m {brg} near {place}! Looks like {est_cnt}+ fighters!'"
+                low_veh = f" with {', '.join(rel.observed_vehs)}" if rel.observed_vehs else ""
+                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: 'Hostiles{low_veh} spotted ~{dist}m {brg} near {place}! Looks like {est_cnt}+ fighters!'"
             elif rel.tier == "NORM":
                 est_cnt = max(1, rel.target_count_true + self.rng.randint(-1, 2))
-                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Contact ~{est_cnt} NATO infantry near {place} (±{int(noise_r)}m)."
+                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Contact ~{est_cnt} NATO{veh_tag} near {place} (±{int(noise_r)}m)."
             else:
-                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: SALUTE — {rel.target_count_true} hostile infantry at {place} ({int(rx)},{int(ry)} ±{int(noise_r)}m)."
-            truth = f"True visual contact by G{grp.gid} ({rel.target_count_true} WEST @ {int(rel.raw_pos[0])},{int(rel.raw_pos[1])}, engineErr={rel.engine_error:.1f}m)."
+                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: SALUTE — {rel.target_count_true} hostile{veh_tag} at {place} ({int(rx)},{int(ry)} ±{int(noise_r)}m)."
+            truth = f"True visual contact by G{grp.gid} ({rel.target_count_true} WEST{veh_tag} @ {int(rel.raw_pos[0])},{int(rel.raw_pos[1])}, engineErr={rel.engine_error:.1f}m)."
             kind = "contact"
         elif rel.kind.startswith("blast_air_crash"):
             how = rel.kind.split(":", 1)[1]
@@ -619,14 +650,18 @@ class C2Engine:
             sender_radio=grp.radio_tier,
             sender_tactic=grp.lambs_tactic or grp.lambs_task or grp.behaviour,
             sender_role=grp.role,
+            sender_veh_cls=grp.veh_cls,
+            sender_at=grp.has_at,
+            sender_veh_mob=grp.veh_can_move,
+            sender_veh_gun=grp.veh_can_fire,
+            sender_mortar_ammo=grp.mortar_ammo,
         )
 
     def _raise_site_jumpiness(self, site_id: str, level: str) -> None:
-        order = ["COMPLACENT", "WARY", "JUMPY", "COMBAT_ALERT"]
         sc = self.wm.sites.get(site_id)
         if sc is None:
             return
-        if order.index(level) > order.index(sc.jumpiness):
+        if JUMPINESS_ORDER.index(level) > JUMPINESS_ORDER.index(sc.jumpiness):
             sc.jumpiness = level
             # Tighten next check-in when becoming jumpy
             if level in ("JUMPY", "COMBAT_ALERT"):
@@ -636,15 +671,10 @@ class C2Engine:
 
     def _decay_site_jumpiness(self, now: float) -> None:
         """Gradually relax site jumpiness after prolonged quiet (scaled by site casualties)."""
-        decay_steps = {
-            "COMBAT_ALERT": ("JUMPY", 600.0),
-            "JUMPY": ("WARY", 900.0),
-            "WARY": ("COMPLACENT", 1200.0),
-        }
         for sc in self.wm.sites.values():
-            if sc.jumpiness not in decay_steps or sc.current_strength <= 0:
+            if sc.jumpiness not in JUMPINESS_DECAY_STEPS or sc.current_strength <= 0:
                 continue
-            next_lvl, base_wait = decay_steps[sc.jumpiness]
+            next_lvl, base_wait = JUMPINESS_DECAY_STEPS[sc.jumpiness]
             # Sites that took heavy losses stay tense up to 2x longer
             loss_frac = max(0.0, (sc.start_strength - sc.current_strength) / max(1, sc.start_strength))
             wait_s = base_wait * (1.0 + loss_frac)

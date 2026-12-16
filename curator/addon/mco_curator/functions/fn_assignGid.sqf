@@ -41,9 +41,7 @@ if !(str _gid in _roster) then {
         private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
         if (_fCoef < 0.95) then {
             private _hasExplicitHardware = ({
-                (_x getVariable ["lambs_danger_dangerRadio", false])
-                || { "b_radiobag_01_" in (toLowerANSI (backpack _x)) }
-                || { getNumber (configFile >> "CfgVehicles" >> backpack _x >> "tf_hasLRradio") == 1 }
+                ([_x] call MCO_CURATOR_HasLrPack)
                 || { (vehicle _x isNotEqualTo _x) && { !isNil "TFAR_fnc_hasVehicleRadio" } && { (vehicle _x) call TFAR_fnc_hasVehicleRadio } }
             } count _alive) > 0;
 
@@ -99,32 +97,8 @@ if !(str _gid in _roster) then {
         _x setVariable ["mco_curator_firedEh", true];
         _x addEventHandler ["FiredMan", {
             params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "", "_veh"];
-            if (isPlayer _unit || {_weapon in ["Throw", "Put"]}) exitWith {};
-            private _g = group _unit;
-            private _gid = _g getVariable ["mco_curator_gid", -1];
-            private _key = format ["g_%1", _gid];
-            private _lastMap = missionNamespace getVariable ["MCO_CURATOR_ShotThrottle", createHashMap];
-            private _lastT = _lastMap getOrDefault [_key, -99];
-            if ((CBA_missionTime - _lastT) < 5) exitWith {};
-            _lastMap set [_key, CBA_missionTime];
-
-            private _inVeh = !isNull _veh;
-            private _m0 = if (!_inVeh && { _muzzle == _weapon }) then { (_unit weaponAccessories _weapon) param [0, ""] } else { "" };
-            private _sup = false;
-            if (_m0 != "") then {
-                private _ii = configFile >> "CfgWeapons" >> _m0 >> "ItemInfo";
-                _sup = (getNumber (_ii >> "soundTypeIndex") == 1) || { isNumber (_ii >> "AmmoCoef" >> "audibleFire") && { getNumber (_ii >> "AmmoCoef" >> "audibleFire") < 0.7 } };
-            };
-            private _pos = getPosASL _unit;
-            private _isHeavy = _inVeh || { _weapon == secondaryWeapon _unit } || { _ammo isKindOf "RocketCore" } || { _ammo isKindOf "MissileCore" } || { _ammo isKindOf "ShellCore" };
-            ["shot", createHashMapFromArray [
-                ["gid", _gid],
-                ["side", str (side _g)],
-                ["player", false],
-                ["sup", _sup],
-                ["heavy", _isHeavy],
-                ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
-            ]] call mco_curator_fnc_enqueueEvent;
+            if (isPlayer _unit) exitWith {};
+            [_unit, _weapon, _muzzle, _ammo, _veh, false] call MCO_CURATOR_EmitShot;
         }];
     };
 } forEach (units _grp);
