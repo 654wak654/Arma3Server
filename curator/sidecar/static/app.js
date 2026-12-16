@@ -79,7 +79,7 @@
         osc.start(t0 + offset);
         osc.stop(t0 + offset + 0.13);
       }
-    } catch (_) {}
+    } catch { /* audio blocked or unavailable */ }
   }
 
   function notifyPendingProposals(st) {
@@ -1067,7 +1067,7 @@
     if (alertsEnabled) {
       playAlertChime();
       if ("Notification" in window && Notification.permission === "default") {
-        try { await Notification.requestPermission(); } catch (_) {}
+        try { await Notification.requestPermission(); } catch { /* permission prompt ignored */ }
       }
     }
   });
@@ -1259,7 +1259,7 @@
           state = await r.json();
           renderUI();
         }
-      } catch (_) {}
+      } catch { /* initial state fallback */ }
     }
 
     await pollState();

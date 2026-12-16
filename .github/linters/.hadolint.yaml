@@ -1,2 +1,4 @@
+---
 ignored:
   - DL3008 # Pinned apt versions
+  - DL3064 # Empty STEAM_BRANCH_PASSWORD env default in Arma3Server Dockerfile
