@@ -11,7 +11,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 - `ext/` — Dual-target C++17 native extension (`mco_curator_x64.so` on Linux via `dlopen(libcurl.so.4)`, `mco_curator_x64.dll` on Windows via WinHTTP) serving both Curator sidecar IPC and `mts2.mcore.xyz` script fetching.
 - `addon/mco_curator/` — Server-only SQF addon (`-serverMod=@mco_curator`) providing both the Curator single-slot frame budgeter (`MCO_CURATOR_Meta`, monotonic `mco_curator_gid`, Slices A/B/C, throttled event ring-buffer, batched `terrainIntersectASL`, 10 closed actions) and `mco_fnc_fetchScript`.
 - `sidecar/` — Python sidecar daemon (`server.py`, `pipeline.py`, `commander_picture.py`, `atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py`, `replay.py`, `test_curator.py`, and `static/` Dark Tactical Dashboard).
-- `tools/` — `extract_atlas.py` (pre-bakes new islands via `mco_dev_bridge`) and `pack_pbo.py` (pure-Python Arma 3 PBO packer).
+- `tools/` — `extract_atlas.py` + `capture_tiles.py` (pre-bakes new islands' machine atlas, modpack catalog, and native multi-scale in-game map tiles via `mco_dev_bridge`) and `pack_pbo.py` (pure-Python Arma 3 PBO packer).
 
 ## Quick Start (Local Windows Experimentation on `ozan-pc`)
 
@@ -39,6 +39,17 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    python3 replay.py ../recordings/<op>.jsonl --model gemini-4-hydrogen --thinking high --seed 42
    python3 replay.py ../recordings/<op>.jsonl --model gemini-4-neon --thinking high --seed 42 --out ../recordings/ab_neon.jsonl
    ```
+
+4. **Adding a New Map (Machine Atlas + Native In-Game Map Tiles):**
+   Load the new terrain in Arma 3 (Mission/Zeus preview or Eden Editor) with `@mco_dev_bridge` active, then run:
+   ```bash
+   python3 Arma3Server/curator/tools/extract_atlas.py
+   ```
+   This single command:
+   - Extracts the compact machine atlas (`maps/<world>.json.gz` — heightmap, roads, bridges, landmarks, rotated buildings, forest density) into `Arma3Server/curator/maps/`, syncs it to `taf/debrief/maps/`, and uploads `curator-maps/<world>.json.gz` to R2.
+   - Refreshes `data/modpack.json` (in Mission preview; skipped automatically in Eden Editor or with `--skip-modpack`).
+   - Captures native multi-scale in-game map tiles (`In-Game Topo` via fullscreen borderless `RscMapControl`, auto-selecting `maxZoom` for ~0.6–1.0 m/px and skipping open deep ocean), uploads `map-tiles/<world>/` to R2 (`mts2`), and cleans up temporary staging files.
+   *(Useful flags: `--skip-tiles`, `--tiles-only`, `--resume`, `--no-upload`, `--tiles-max-zoom N`, `--upload-only`.)*
 
 ## Linux Dedicated Server Build & `curator.mcore.xyz` Deployment (`Arma3Server`)
 1. **Automatic on fresh Hetzner spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:trixie-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).

@@ -795,6 +795,329 @@
     ctx.restore();
   }
 
+  function createTileManager(onTileLoaded, opts) {
+    const cache = new Map();
+    const maxEntries = (opts && opts.maxEntries) || 480;
+    const basePath = (opts && opts.basePath) || "/api/tiles";
+    let meta = null;
+
+    function requestTile(world, layer, z, x, y, ext) {
+      const key = `${world}/${layer}/${z}/${x}/${y}.${ext}`;
+      const existing = cache.get(key);
+      if (existing) {
+        cache.delete(key);
+        cache.set(key, existing);
+        return existing;
+      }
+      if (cache.size >= maxEntries) {
+        const oldest = cache.keys().next().value;
+        const oldEntry = cache.get(oldest);
+        if (oldEntry && oldEntry.img && typeof oldEntry.img.close === "function") {
+          try { oldEntry.img.close(); } catch (_) {}
+        }
+        cache.delete(oldest);
+      }
+      const entry = { status: "loading", img: null };
+      cache.set(key, entry);
+      fetch(`${basePath}/${encodeURIComponent(world)}/${encodeURIComponent(layer)}/${z}/${x}/${y}.${ext}`)
+        .then((resp) => {
+          if (resp.status === 204 || !resp.ok) {
+            entry.status = "empty";
+            if (onTileLoaded) onTileLoaded();
+            return null;
+          }
+          return resp.blob();
+        })
+        .then((blob) => {
+          if (!blob) return;
+          if (typeof createImageBitmap === "function") {
+            return createImageBitmap(blob).then((bmp) => {
+              entry.img = bmp;
+              entry.status = "ok";
+              if (onTileLoaded) onTileLoaded();
+            });
+          }
+          const url = URL.createObjectURL(blob);
+          const im = new Image();
+          im.onload = () => {
+            URL.revokeObjectURL(url);
+            entry.img = im;
+            entry.status = "ok";
+            if (onTileLoaded) onTileLoaded();
+          };
+          im.onerror = () => {
+            URL.revokeObjectURL(url);
+            entry.status = "empty";
+          };
+          im.src = url;
+        })
+        .catch(() => { entry.status = "empty"; });
+      return entry;
+    }
+
+    function clear() {
+      for (const e of cache.values()) {
+        if (e && e.img && typeof e.img.close === "function") {
+          try { e.img.close(); } catch (_) {}
+        }
+      }
+      cache.clear();
+    }
+
+    function setMeta(nextMeta) {
+      clear();
+      meta = nextMeta || null;
+      if (!meta || !Array.isArray(meta.layers)) return;
+      const world = String(meta.world || "altis").toLowerCase();
+      const layer = meta.layers.includes("topo") ? "topo" : meta.layers[0];
+      if (!layer) return;
+      const ext = (meta.layerExts && meta.layerExts[layer]) || meta.ext || "webp";
+      const maxZ = Math.min(2, Number(meta.maxZoom ?? 0));
+      // Warm overview pyramid (z=0..2) so deep-ocean & zoom-transition ancestor fallback is instant
+      for (let z = 0; z <= maxZ; z++) {
+        const n = 1 << z;
+        for (let ty = 0; ty < n; ty++) {
+          for (let tx = 0; tx < n; tx++) {
+            requestTile(world, layer, z, tx, ty, ext);
+          }
+        }
+      }
+    }
+
+    function drawBase(ctx, canvas, cam, worldToScreen, screenToWorld, mapStyle, fallbackWorld, fallbackWs) {
+      if (!meta || mapStyle === "vector") return { drawn: false, zoom: 0, gridStep: null };
+      const layer = mapStyle === "sat" ? "sat" : "topo";
+      if (!Array.isArray(meta.layers) || !meta.layers.includes(layer)) {
+        return { drawn: false, zoom: 0, gridStep: null };
+      }
+
+      const world = String(meta.world || fallbackWorld || "altis").toLowerCase();
+      const ws = Number(meta.worldSize || fallbackWs || 30720);
+      const worldSpan = Number(meta.worldSpan || ws);
+      const tileSize = Number(meta.tileSize || 256);
+      const maxZoom = Number(meta.maxZoom ?? 6);
+      const ext = (meta.layerExts && meta.layerExts[layer]) || meta.ext || "webp";
+      const yOrigin = meta.yOrigin || "top";
+
+      const rawZ = Math.ceil(Math.log2(Math.max(1e-6, (cam.scale * worldSpan) / tileSize)));
+      const z = Math.max(0, Math.min(maxZoom, rawZ));
+      const n = 1 << z;
+      const tileM = worldSpan / n;
+
+      const [wxMin, wyTopView] = screenToWorld(0, 0);
+      const [wxMax, wyBotView] = screenToWorld(canvas.width, canvas.height);
+
+      const tx0 = Math.max(0, Math.floor(wxMin / tileM));
+      const tx1 = Math.min(n - 1, Math.floor(wxMax / tileM));
+      let ty0, ty1;
+      if (yOrigin === "top") {
+        ty0 = Math.max(0, Math.floor((ws - wyTopView) / tileM));
+        ty1 = Math.min(n - 1, Math.floor((ws - wyBotView) / tileM));
+      } else {
+        ty0 = Math.max(0, Math.floor(wyBotView / tileM));
+        ty1 = Math.min(n - 1, Math.floor(wyTopView / tileM));
+      }
+
+      ctx.save();
+      if (mapStyle === "topodark") {
+        ctx.filter = "invert(0.88) hue-rotate(180deg) saturate(0.75) brightness(0.90)";
+      }
+      // Seamless native ocean fill inside world bounds so skipped open-sea tiles blend invisibly
+      const [bx0, byTop] = worldToScreen(0, ws);
+      const [bx1, byBot] = worldToScreen(ws, 0);
+      ctx.fillStyle = meta.oceanColor || "#94a8c3";
+      ctx.fillRect(bx0, byTop, bx1 - bx0, byBot - byTop);
+
+      ctx.imageSmoothingEnabled = true;
+
+      for (let ty = ty0; ty <= ty1; ty++) {
+        for (let tx = tx0; tx <= tx1; tx++) {
+          const wx0 = tx * tileM;
+          const wx1 = (tx + 1) * tileM;
+          const wy1 = yOrigin === "top" ? (ws - ty * tileM) : ((ty + 1) * tileM);
+          const wy0 = yOrigin === "top" ? (ws - (ty + 1) * tileM) : (ty * tileM);
+          const [sx0, syTop] = worldToScreen(wx0, wy1);
+          const [sx1, syBot] = worldToScreen(wx1, wy0);
+          const entry = requestTile(world, layer, z, tx, ty, ext);
+          if (entry.status === "ok" && entry.img) {
+            ctx.drawImage(entry.img, sx0, syTop, sx1 - sx0 + 0.6, syBot - syTop + 0.6);
+          } else {
+            // Both loading and skipped deep-ocean (204) tiles fall back cleanly to nearest cached ancestor
+            let drewAncestor = false;
+            for (let pz = z - 1; pz >= 0; pz--) {
+              const shift = z - pz;
+              const px = tx >> shift;
+              const py = ty >> shift;
+              const pEntry = cache.get(`${world}/${layer}/${pz}/${px}/${py}.${ext}`);
+              if (pEntry && pEntry.status === "ok" && pEntry.img) {
+                const subN = 1 << shift;
+                const subX = tx - (px << shift);
+                const subY = ty - (py << shift);
+                const sw = pEntry.img.width / subN;
+                const sh = pEntry.img.height / subN;
+                ctx.drawImage(pEntry.img, subX * sw, subY * sh, sw, sh, sx0, syTop, sx1 - sx0 + 0.6, syBot - syTop + 0.6);
+                drewAncestor = true;
+                break;
+              }
+            }
+            if (!drewAncestor && entry.status === "empty" && z > 3) {
+              // Ensure full-ocean z=3 ancestor is requested for open-sea areas
+              const shift3 = z - 3;
+              requestTile(world, layer, 3, tx >> shift3, ty >> shift3, ext);
+            }
+          }
+        }
+      }
+      ctx.restore();
+
+      const nativeGrids = meta.nativeGridZooms || null;
+      const gStep = (nativeGrids && nativeGrids[String(z)]) ? Number(nativeGrids[String(z)]) : null;
+      return { drawn: true, zoom: z, gridStep: gStep };
+    }
+
+    return {
+      getMeta: () => meta,
+      setMeta,
+      clear,
+      drawBase,
+    };
+  }
+
+  function drawGridOverlay(ctx, canvas, worldToScreen, screenToWorld, worldSize, scale, opts) {
+    const o = opts || {};
+    const drawLines = Boolean(o.drawLines);
+    const lightMap = Boolean(o.lightMap);
+    const topInset = o.topInset != null ? o.topInset : 52;
+    const bottomInset = o.bottomInset != null ? o.bottomInset : 44;
+
+    let step = o.gridStep ? Number(o.gridStep) : 0;
+    if (!step) {
+      if (100 * scale >= 48) step = 100;
+      else if (1000 * scale >= 42) step = 1000;
+      else step = 10000;
+    }
+    // Avoid overlapping labels if zoomed slightly out before tier transition
+    while (step < 10000 && step * scale < 28) {
+      step *= 10;
+    }
+
+    const [wxMinRaw, wyTopRaw] = screenToWorld(0, 0);
+    const [wxMaxRaw, wyBotRaw] = screenToWorld(canvas.width, canvas.height);
+    const xStart = Math.max(0, Math.floor(wxMinRaw / step) * step);
+    const xEnd = Math.min(worldSize, Math.ceil(wxMaxRaw / step) * step);
+    const yStart = Math.max(0, Math.floor(wyBotRaw / step) * step);
+    const yEnd = Math.min(worldSize, Math.ceil(wyTopRaw / step) * step);
+    if (xStart > xEnd || yStart > yEnd) return;
+
+    const [worldLeft, worldTop] = worldToScreen(0, worldSize);
+    const [worldRight, worldBot] = worldToScreen(worldSize, 0);
+    const clipX0 = Math.max(0, worldLeft);
+    const clipX1 = Math.min(canvas.width, worldRight);
+    const clipY0 = Math.max(0, worldTop);
+    const clipY1 = Math.min(canvas.height, worldBot);
+    if (clipX1 <= clipX0 + 8 || clipY1 <= clipY0 + 8) return;
+
+    const majorStep = step * 10;
+    const digits = step === 100 ? 3 : step === 1000 ? 2 : 1;
+    const fmtGrid = (val) => String(Math.floor(val / step)).padStart(digits, "0");
+
+    ctx.save();
+    if (drawLines) {
+      for (let gx = xStart; gx <= xEnd; gx += step) {
+        const [sx] = worldToScreen(gx, 0);
+        if (sx < clipX0 - 1 || sx > clipX1 + 1) continue;
+        const isMaj = gx % majorStep === 0;
+        ctx.strokeStyle = lightMap
+          ? (isMaj ? "rgba(18, 28, 12, 0.42)" : "rgba(18, 28, 12, 0.22)")
+          : (isMaj ? "rgba(148, 178, 208, 0.28)" : "rgba(148, 178, 208, 0.13)");
+        ctx.lineWidth = isMaj ? 1.2 : 0.8;
+        ctx.beginPath();
+        ctx.moveTo(sx, clipY0);
+        ctx.lineTo(sx, clipY1);
+        ctx.stroke();
+      }
+      for (let gy = yStart; gy <= yEnd; gy += step) {
+        const [, sy] = worldToScreen(0, gy);
+        if (sy < clipY0 - 1 || sy > clipY1 + 1) continue;
+        const isMaj = gy % majorStep === 0;
+        ctx.strokeStyle = lightMap
+          ? (isMaj ? "rgba(18, 28, 12, 0.42)" : "rgba(18, 28, 12, 0.22)")
+          : (isMaj ? "rgba(148, 178, 208, 0.28)" : "rgba(148, 178, 208, 0.13)");
+        ctx.lineWidth = isMaj ? 1.2 : 0.8;
+        ctx.beginPath();
+        ctx.moveTo(clipX0, sy);
+        ctx.lineTo(clipX1, sy);
+        ctx.stroke();
+      }
+    }
+
+    // Arma-style viewport-edge MGRS coordinate labels aligned to exact grid lines
+    const lblFill = lightMap ? "rgba(20, 24, 20, 0.90)" : "rgba(210, 224, 240, 0.86)";
+    const lblHalo = lightMap ? "rgba(232, 234, 226, 0.82)" : "rgba(9, 13, 19, 0.84)";
+    const tickCol = lightMap ? "rgba(20, 28, 18, 0.55)" : "rgba(160, 184, 210, 0.45)";
+    const cellPx = step * scale;
+    const minSpacingPx = 30;
+    const labelEvery = cellPx >= minSpacingPx ? 1 : Math.ceil(minSpacingPx / Math.max(1, cellPx));
+
+    const drawLbl = (txt, x, y, align, bold) => {
+      ctx.font = `${bold ? "700" : "600"} 10px 'IBM Plex Mono', monospace`;
+      ctx.textAlign = align;
+      ctx.textBaseline = "middle";
+      ctx.strokeStyle = lblHalo;
+      ctx.lineWidth = 3.2;
+      ctx.lineJoin = "round";
+      ctx.strokeText(txt, x, y);
+      ctx.fillStyle = lblFill;
+      ctx.fillText(txt, x, y);
+    };
+
+    // Eastings (X) along bottom edge (clear of bottom-left legend & bottom-right scale bar) and top edge
+    const botY = Math.min(clipY1, canvas.height) - 10;
+    const topY = Math.max(clipY0 + 10, topInset);
+    const drawBottomRow = botY > topY + 60;
+    for (let gx = xStart; gx < xEnd; gx += step) {
+      const idx = Math.round(gx / step);
+      if (idx % labelEvery !== 0) continue;
+      const [sxLine] = worldToScreen(gx, 0);
+      const sxMid = sxLine + cellPx * 0.5;
+      if (sxMid < Math.max(clipX0, 44) || sxMid > Math.min(clipX1, canvas.width - 44)) continue;
+      const txt = fmtGrid(gx);
+      const isMaj = gx % majorStep === 0;
+      if (drawBottomRow && sxMid > 260 && sxMid < canvas.width - 170) {
+        drawLbl(txt, sxMid, botY, "center", isMaj);
+      }
+      if (sxLine >= clipX0 && sxLine <= clipX1 && sxLine > 36 && sxLine < canvas.width - 36) {
+        ctx.strokeStyle = tickCol;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        if (drawBottomRow && sxLine > 250 && sxLine < canvas.width - 160) {
+          ctx.moveTo(sxLine, Math.min(clipY1, canvas.height));
+          ctx.lineTo(sxLine, Math.min(clipY1, canvas.height) - 5);
+        }
+        ctx.stroke();
+      }
+    }
+
+    // Northings (Y) along left & right edges (clear of top toolbar & bottom corners)
+    const leftX = Math.max(clipX0, 0) + 6;
+    const rightX = Math.min(clipX1, canvas.width) - 6;
+    const showRight = (rightX - leftX) > 220;
+    for (let gy = yStart; gy < yEnd; gy += step) {
+      const idx = Math.round(gy / step);
+      if (idx % labelEvery !== 0) continue;
+      const [, syLine] = worldToScreen(0, gy);
+      const syMid = syLine - cellPx * 0.5;
+      if (syMid < Math.max(clipY0 + 18, topInset) || syMid > Math.min(clipY1 - 18, canvas.height - bottomInset)) continue;
+      const txt = fmtGrid(gy);
+      const isMaj = gy % majorStep === 0;
+      drawLbl(txt, leftX, syMid, "left", isMaj);
+      if (showRight) {
+        drawLbl(txt, rightX, syMid, "right", isMaj);
+      }
+    }
+    ctx.restore();
+  }
+
   root.MCoTacticalGfx = {
     TEAM_STYLES,
     teamStyle,
@@ -811,5 +1134,7 @@
     drawOrdnanceFx,
     drawScaleBar,
     drawRulerAndLosProfile,
+    createTileManager,
+    drawGridOverlay,
   };
 })(typeof window !== "undefined" ? window : globalThis);

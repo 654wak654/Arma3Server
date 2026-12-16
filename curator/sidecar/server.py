@@ -21,12 +21,14 @@ import hmac
 import json
 import os
 import queue
+import re
 import secrets
 import signal
 import sys
 import threading
 import time
 import traceback
+import urllib.request
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -169,6 +171,9 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+TILES_DIR = Path(__file__).resolve().parent.parent / "tiles"
+SAFE_WORLD_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+TILE_PATH_RE = re.compile(r"^/api/tiles/([a-z0-9_-]{1,64})/(topo|sat|dark|topodark)/(\d{1,2})/(\d{1,4})/(\d{1,4})\.(webp|png|jpg)$")
 
 
 class CuratorApp:
@@ -211,6 +216,78 @@ class CuratorApp:
         self._action_seq: int = 0
         self._last_health_key: str = ""
         self._last_health_push: float = 0.0
+
+        # Human-map raster tiles proxy cache (separate lock: zero contention with AI ingest/FSM)
+        self._tile_lock = threading.Lock()
+        self._tile_meta_cache: dict[str, tuple[float, bytes | None]] = {}
+        self._tile_cache: collections.OrderedDict[str, bytes | None] = collections.OrderedDict()
+        self._tile_cache_max = 512
+        self._tile_meta_url = os.environ.get("MCO_META_URL", "https://mts2.mcore.xyz").strip().rstrip("/")
+        self._tile_prefix = os.environ.get("CURATOR_TILES_PREFIX", "map-tiles").strip("/")
+
+    def _tile_cache_put(self, key: str, val: bytes | None) -> None:
+        with self._tile_lock:
+            self._tile_cache[key] = val
+            self._tile_cache.move_to_end(key)
+            while len(self._tile_cache) > self._tile_cache_max:
+                self._tile_cache.popitem(last=False)
+
+    def fetch_tile_meta(self, world: str) -> bytes | None:
+        w = world.strip().lower()
+        if not SAFE_WORLD_RE.match(w):
+            return None
+        now = time.monotonic()
+        with self._tile_lock:
+            cached = self._tile_meta_cache.get(w)
+            if cached is not None:
+                ts, val = cached
+                if now - ts < (600.0 if val is not None else 120.0):
+                    return val
+        local_p = TILES_DIR / w / "meta.json"
+        if local_p.is_file():
+            raw = local_p.read_bytes()
+            with self._tile_lock:
+                self._tile_meta_cache[w] = (now, raw)
+            return raw
+        raw: bytes | None = None
+        if self._tile_meta_url and self._tile_prefix:
+            try:
+                req = urllib.request.Request(
+                    f"{self._tile_meta_url}/{self._tile_prefix}/{w}/meta.json",
+                    headers={"User-Agent": "MCo-Curator/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    raw = resp.read()
+            except Exception:
+                raw = None
+        with self._tile_lock:
+            self._tile_meta_cache[w] = (now, raw)
+        return raw
+
+    def fetch_tile_bytes(self, world: str, layer: str, z: int, x: int, y: int, ext: str) -> bytes | None:
+        rel = f"{world}/{layer}/{z}/{x}/{y}.{ext}"
+        with self._tile_lock:
+            if rel in self._tile_cache:
+                self._tile_cache.move_to_end(rel)
+                return self._tile_cache[rel]
+        local_p = TILES_DIR / world / layer / str(z) / str(x) / f"{y}.{ext}"
+        if local_p.is_file():
+            data = local_p.read_bytes()
+            self._tile_cache_put(rel, data)
+            return data
+        data: bytes | None = None
+        if self._tile_meta_url and self._tile_prefix:
+            try:
+                req = urllib.request.Request(
+                    f"{self._tile_meta_url}/{self._tile_prefix}/{rel}",
+                    headers={"User-Agent": "MCo-Curator/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=10.0) as resp:
+                    data = resp.read()
+            except Exception:
+                data = None
+        self._tile_cache_put(rel, data)
+        return data
 
     def _enqueue_cmd_locked(self, cmd: dict[str, Any]) -> None:
         if self.wm.epoch and cmd.get("op") != "resync" and "ep" not in cmd:
@@ -700,11 +777,11 @@ def make_handler(app: CuratorApp, role: str = "ui"):
             raw = self.rfile.read(n)
             return json.loads(raw.decode("utf-8"))
 
-        def _send_bytes(self, code: int, ctype: str, data: bytes) -> None:
+        def _send_bytes(self, code: int, ctype: str, data: bytes, cache_control: str = "no-cache") -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Cache-Control", cache_control)
             if code >= 400:
                 self.send_header("Connection", "close")
                 self.close_connection = True
@@ -747,6 +824,34 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                     self._send_json(404, {"error": "atlas_not_found", "world": target_world, "world_size": wsz})
                 else:
                     self._send_json(200, atlas.ui_payload())
+                return
+
+            if path == "/api/tiles/meta":
+                qs = parse_qs(parsed.query)
+                req_world = (qs.get("world") or ["altis"])[0].strip().lower()
+                raw_meta = app.fetch_tile_meta(req_world)
+                if raw_meta is None:
+                    self._send_json(404, {"error": f"tiles_not_found:{req_world}"})
+                else:
+                    self._send_bytes(200, "application/json; charset=utf-8", raw_meta, cache_control="public, max-age=300")
+                return
+
+            tile_m = TILE_PATH_RE.match(path.lower())
+            if tile_m:
+                tw, tlayer, tz, tx, ty, text = tile_m.groups()
+                zi, xi, yi = int(tz), int(tx), int(ty)
+                if zi > 9 or xi >= (1 << zi) or yi >= (1 << zi):
+                    self._send_json(400, {"error": "tile_out_of_range"})
+                    return
+                tdata = app.fetch_tile_bytes(tw, tlayer, zi, xi, yi, text)
+                if tdata is None:
+                    self.send_response(204)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Cache-Control", "public, max-age=3600")
+                    self.end_headers()
+                    return
+                mime = {"webp": "image/webp", "png": "image/png", "jpg": "image/jpeg"}[text]
+                self._send_bytes(200, mime, tdata, cache_control="public, max-age=604800, immutable")
                 return
 
             if path == "/api/recordings":

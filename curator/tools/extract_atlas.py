@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Pre-bake static Arma 3 Island Atlas (maps/<world>.json.gz) and MCo Modpack
-Catalog (data/modpack.json) from a live Arma 3 session via mco_dev_bridge.
+"""Pre-bake Arma 3 Island Atlas (maps/<world>.json.gz), MCo Modpack Catalog
+(data/modpack.json), and native multi-scale in-game map tiles (R2 map-tiles/<world>/)
+from a live Arma 3 session via mco_dev_bridge.
 
 Usage:
-    python3 extract_atlas.py [--host 100.95.37.32] [--port 18765] [--skip-modpack]
+    # Full onboarding for the currently loaded Arma 3 terrain (atlas + modpack + tiles -> R2):
+    python3 extract_atlas.py
+
+    # Atlas + modpack only (skip tile capture):
+    python3 extract_atlas.py --skip-tiles
+
+    # Tiles only (reuses existing maps/<world>.json.gz as ocean mask):
+    python3 extract_atlas.py --tiles-only
 """
 
 from __future__ import annotations
@@ -15,59 +23,34 @@ import gzip
 import json
 import math
 import os
+import shutil
 import struct
 import sys
+import tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+from capture_tiles import (
+    BridgeClient,
+    ElevationMask,
+    auto_max_zoom,
+    capture_world_tiles,
+    load_workspace_dotenvs,
+    r2_credentials_from_env,
+    upload_atlas_to_r2,
+    upload_tiles_to_r2,
+)
+
+
+ROOT_DIR = TOOLS_DIR.parent
 MAPS_DIR = ROOT_DIR / "maps"
 DATA_DIR = ROOT_DIR / "data"
-
-_NO_PROXY = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
-class BridgeClient:
-    def __init__(self, host: str, port: int, token: str = "") -> None:
-        self.base_url = f"http://{host}:{port}"
-        self.token = token
-
-    def _req(self, method: str, path: str, body: bytes | None = None, timeout: float = 45.0) -> tuple[int, dict[str, str], bytes]:
-        headers = {"X-Bridge-Client": "mco-extract-atlas"}
-        if self.token:
-            headers["X-Bridge-Token"] = self.token
-        if body is not None:
-            headers["Content-Type"] = "text/plain; charset=utf-8"
-        req = urllib.request.Request(self.base_url + path, data=body, headers=headers, method=method)
-        try:
-            with _NO_PROXY.open(req, timeout=timeout) as resp:
-                return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
-        except urllib.error.HTTPError as e:
-            return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
-
-    def health(self) -> dict[str, Any]:
-        code, _, data = self._req("GET", "/health", timeout=5.0)
-        if code != 200:
-            raise RuntimeError(f"Bridge health HTTP {code}: {data.decode('utf-8', 'replace')}")
-        return json.loads(data.decode("utf-8"))
-
-    def exec_json(self, sqf: str, timeout_ms: int = 30000) -> Any:
-        qs = urllib.parse.urlencode({"mode": "call", "timeout": str(timeout_ms)})
-        code, hdrs, data = self._req("POST", f"/exec?{qs}", body=sqf.encode("utf-8"), timeout=(timeout_ms / 1000.0) + 15.0)
-        text = data.decode("utf-8", "replace")
-        status = hdrs.get("x-bridge-status", "ok" if code == 200 else "error")
-        if code != 200 or status != "ok":
-            raise RuntimeError(f"SQF error (HTTP {code}, status={status}): {text[:500]}")
-        # Arma returns SQF string literal for toJSON ("\"...\"") — unwrap once if quoted
-        raw = text.strip()
-        if raw.startswith('"') and raw.endswith('"'):
-            raw = raw[1:-1].replace('""', '"')
-        return json.loads(raw)
+TILES_DIR = ROOT_DIR / "tiles"
 
 
 def rdp_simplify(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
@@ -715,15 +698,63 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Extract static Arma 3 Island Atlas & MCo Modpack Catalog")
+    load_workspace_dotenvs()
+
+    ap = argparse.ArgumentParser(description="Extract Arma 3 Island Atlas, Modpack Catalog, and native in-game map tiles")
     ap.add_argument("--host", default=os.environ.get("MCO_BRIDGE_HOST", "100.95.37.32"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("MCO_BRIDGE_PORT", "18765")))
     ap.add_argument("--token", default=os.environ.get("MCO_BRIDGE_TOKEN", ""))
     ap.add_argument("--step", type=int, default=0, help="Elevation grid step in meters (0=auto: 50m for >16km, 25m otherwise)")
-    ap.add_argument("--skip-modpack", action="store_true")
+    ap.add_argument("--skip-modpack", action="store_true", help="Skip extracting data/modpack.json")
+    ap.add_argument("--skip-tiles", action="store_true", help="Skip capturing/uploading native in-game map tiles")
+    ap.add_argument("--tiles-only", action="store_true", help="Only capture/upload native map tiles (skip atlas & modpack)")
+    ap.add_argument("--tiles-min-zoom", type=int, default=2, help="Lowest zoom level captured natively (default 2)")
+    ap.add_argument("--tiles-max-zoom", type=int, default=0, help="Highest zoom level captured natively (0=auto ~0.6-1.0 m/px)")
+    ap.add_argument("--tiles-dir", type=Path, default=None, help="Explicit local directory to stage/keep captured tiles")
+    ap.add_argument("--tiles-quality", type=int, default=90, help="WebP quality for map tiles (default 90)")
+    ap.add_argument("--tiles-settle", type=float, default=0.11, help="Seconds to wait after each map pan (default 0.11)")
+    ap.add_argument("--all-tiles", action="store_true", help="Capture open deep-ocean tiles too (do not skip via elevation mask)")
+    ap.add_argument("--resume", action="store_true", help="Resume an interrupted tile capture in --tiles-dir / temp staging dir")
+    ap.add_argument("--no-upload", action="store_true", help="Keep captured tiles locally instead of uploading to Cloudflare R2")
+    ap.add_argument("--upload-only", action="store_true", help="Skip Arma capture and upload already-staged tiles (+ atlas) to R2")
+    ap.add_argument("--keep-tiles", action="store_true", help="Keep temporary tile staging dir after R2 upload succeeds")
+    ap.add_argument("--tiles-prefix", default=os.environ.get("DEBRIEF_R2_TILES_PREFIX", "map-tiles"))
+    ap.add_argument("--maps-prefix", default=os.environ.get("DEBRIEF_R2_MAPS_PREFIX", "curator-maps"))
+    ap.add_argument("--upload-workers", type=int, default=24, help="Parallel R2 upload threads (default 24)")
+    ap.add_argument("--world", default="", help="World name (only needed with --upload-only if --tiles-dir is omitted)")
     args = ap.parse_args()
 
-    bridge = BridgeClient(args.host, args.port, args.token)
+    r2_creds = None if args.no_upload else r2_credentials_from_env()
+
+    if args.upload_only:
+        if not r2_creds:
+            print("ERROR: --upload-only requires S3_ENDPOINT / S3_BUCKET / S3_ACCESS_KEY / S3_SECRET_KEY in env or .env", file=sys.stderr)
+            return 1
+        out_dir = args.tiles_dir or (Path(tempfile.gettempdir()) / "mco-tiles" / args.world.strip().lower())
+        meta_p = out_dir / "meta.json"
+        if not meta_p.is_file():
+            print(f"ERROR: --upload-only requires existing {meta_p}", file=sys.stderr)
+            return 1
+        meta_new = json.loads(meta_p.read_text(encoding="utf-8"))
+        wl = (args.world or meta_new.get("world") or "").strip().lower()
+        if not wl:
+            print("ERROR: Could not determine world name (pass --world)", file=sys.stderr)
+            return 1
+        map_path = MAPS_DIR / f"{wl}.json.gz"
+        if map_path.is_file():
+            upload_atlas_to_r2(map_path.read_bytes(), world=wl, maps_prefix=args.maps_prefix, creds=r2_creds)
+        upload_tiles_to_r2(
+            out_dir,
+            world=wl,
+            layer="topo",
+            meta_new=meta_new,
+            prefix=args.tiles_prefix,
+            workers=args.upload_workers,
+            creds=r2_creds,
+        )
+        return 0
+
+    bridge = BridgeClient(args.host, args.port, args.token, client_prefix="mco-extract-atlas")
     health = bridge.health()
     if not health.get("ok") or not health.get("sqf_alive"):
         print(f"ERROR: Arma 3 dev bridge not ready: {health}", file=sys.stderr)
@@ -731,73 +762,138 @@ def main() -> int:
 
     meta = bridge.exec_json('toJSON (createHashMapFromArray [["world", worldName], ["worldSize", worldSize]])')
     world = str(meta["world"])
+    world_lower = world.strip().lower()
     world_size = int(meta["worldSize"])
     step = args.step if args.step > 0 else (50 if world_size > 16384 else 25)
-    print(f"Connected to Arma 3 ({health.get('mode')}) — world={world}, worldSize={world_size}m, elev_step={step}m", flush=True)
-
-    nx, ny, elev = extract_heightmap(bridge, world_size, step)
-    locs = extract_locations(bridge, world_size)
-    roads, bridges, land_tiles = extract_roads(bridge, world_size, nx, ny, step, elev)
-    landmarks = extract_landmarks(bridge, land_tiles)
-    lc_step, lc_nx, lc_ny, trees_bytes, houses_bytes = extract_landcover(bridge, world_size, nx, ny, step, elev)
-    bldg_count, bldg_bytes = extract_buildings(bridge, land_tiles)
-    forest_bytes = extract_forest_grid(bridge, nx, ny, step, land_tiles)
-
-    elev_arr = array.array("h", elev)
-    if sys.byteorder != "little":
-        elev_arr.byteswap()
-
-    atlas = {
-        "schema": 3,
-        "world": world,
-        "worldSize": world_size,
-        "grid": {
-            "step": step,
-            "nx": nx,
-            "ny": ny,
-            "elev_i16_b64": base64.b64encode(elev_arr.tobytes()).decode("ascii"),
-            "forest_u8_b64": base64.b64encode(forest_bytes).decode("ascii"),
-        },
-        "locations": locs,
-        "roads": roads,
-        "bridges": bridges,
-        "landmarks": landmarks,
-        "buildings": {
-            "count": bldg_count,
-            "stride": 8,
-            "format": "HHBBBB",
-            "data_b64": base64.b64encode(bldg_bytes).decode("ascii"),
-        },
-        "landcover": {
-            "step": lc_step,
-            "nx": lc_nx,
-            "ny": lc_ny,
-            "trees_u8_b64": base64.b64encode(trees_bytes).decode("ascii"),
-            "houses_u8_b64": base64.b64encode(houses_bytes).decode("ascii"),
-        },
-    }
-
-    map_path = MAPS_DIR / f"{world.lower()}.json.gz"
-    gz_bytes = gzip.compress(json.dumps(atlas, separators=(",", ":")).encode("utf-8"), compresslevel=9)
-    atomic_write_bytes(map_path, gz_bytes)
-    print(f"Saved Island Atlas: {map_path} ({len(gz_bytes):,} bytes gzipped)", flush=True)
+    target_z = args.tiles_max_zoom if args.tiles_max_zoom > 0 else auto_max_zoom(world_size)
+    r2_status = f"enabled (bucket={r2_creds['bucket']})" if r2_creds else "local-only (no S3_* env or --no-upload)"
+    print(
+        f"Connected to Arma 3 ({health.get('mode')}) — world={world}, worldSize={world_size}m, "
+        f"elev_step={step}m, tiles_max_z={target_z}, r2={r2_status}",
+        flush=True,
+    )
 
     debrief_dir = ROOT_DIR.parent.parent / "taf" / "debrief"
-    if debrief_dir.is_dir():
-        deb_map = debrief_dir / "maps" / f"{world.lower()}.json.gz"
-        atomic_write_bytes(deb_map, gz_bytes)
-        print(f"Synced Island Atlas to Debrief Studio: {deb_map}", flush=True)
+    elev_mask: ElevationMask | None = None
 
-    if not args.skip_modpack:
-        catalog = extract_modpack(bridge)
-        modpack_bytes = json.dumps(catalog, separators=(",", ":")).encode("utf-8")
-        modpack_path = DATA_DIR / "modpack.json"
-        atomic_write_bytes(modpack_path, modpack_bytes)
-        print(f"Saved Modpack Catalog: {modpack_path} ({modpack_path.stat().st_size:,} bytes)", flush=True)
+    if not args.tiles_only:
+        nx, ny, elev = extract_heightmap(bridge, world_size, step)
+        locs = extract_locations(bridge, world_size)
+        roads, bridges, land_tiles = extract_roads(bridge, world_size, nx, ny, step, elev)
+        landmarks = extract_landmarks(bridge, land_tiles)
+        lc_step, lc_nx, lc_ny, trees_bytes, houses_bytes = extract_landcover(bridge, world_size, nx, ny, step, elev)
+        bldg_count, bldg_bytes = extract_buildings(bridge, land_tiles)
+        forest_bytes = extract_forest_grid(bridge, nx, ny, step, land_tiles)
+
+        elev_arr = array.array("h", elev)
+        if sys.byteorder != "little":
+            elev_arr.byteswap()
+
+        atlas = {
+            "schema": 3,
+            "world": world,
+            "worldSize": world_size,
+            "grid": {
+                "step": step,
+                "nx": nx,
+                "ny": ny,
+                "elev_i16_b64": base64.b64encode(elev_arr.tobytes()).decode("ascii"),
+                "forest_u8_b64": base64.b64encode(forest_bytes).decode("ascii"),
+            },
+            "locations": locs,
+            "roads": roads,
+            "bridges": bridges,
+            "landmarks": landmarks,
+            "buildings": {
+                "count": bldg_count,
+                "stride": 8,
+                "format": "HHBBBB",
+                "data_b64": base64.b64encode(bldg_bytes).decode("ascii"),
+            },
+            "landcover": {
+                "step": lc_step,
+                "nx": lc_nx,
+                "ny": lc_ny,
+                "trees_u8_b64": base64.b64encode(trees_bytes).decode("ascii"),
+                "houses_u8_b64": base64.b64encode(houses_bytes).decode("ascii"),
+            },
+        }
+
+        map_path = MAPS_DIR / f"{world_lower}.json.gz"
+        gz_bytes = gzip.compress(json.dumps(atlas, separators=(",", ":")).encode("utf-8"), compresslevel=9)
+        atomic_write_bytes(map_path, gz_bytes)
+        print(f"Saved Island Atlas: {map_path} ({len(gz_bytes):,} bytes gzipped)", flush=True)
+
         if debrief_dir.is_dir():
-            deb_mp = debrief_dir / "data" / "modpack.json"
-            atomic_write_bytes(deb_mp, modpack_bytes)
-            print(f"Synced Modpack Catalog to Debrief Studio: {deb_mp}", flush=True)
+            deb_map = debrief_dir / "maps" / f"{world_lower}.json.gz"
+            atomic_write_bytes(deb_map, gz_bytes)
+            print(f"Synced Island Atlas to Debrief Studio: {deb_map}", flush=True)
+
+        if r2_creds:
+            upload_atlas_to_r2(gz_bytes, world=world_lower, maps_prefix=args.maps_prefix, creds=r2_creds)
+
+        if not args.all_tiles:
+            elev_mask = ElevationMask(world_size, nx, ny, step, elev)
+
+        if not args.skip_modpack:
+            modpack_path = DATA_DIR / "modpack.json"
+            if health.get("mode") == "eden" and modpack_path.is_file():
+                print(
+                    "[8/8] Skipping modpack.json refresh in Eden Editor (mco_factionCoefNamespace only loads in Mission preview).",
+                    flush=True,
+                )
+            else:
+                catalog = extract_modpack(bridge)
+                modpack_bytes = json.dumps(catalog, separators=(",", ":")).encode("utf-8")
+                atomic_write_bytes(modpack_path, modpack_bytes)
+                print(f"Saved Modpack Catalog: {modpack_path} ({modpack_path.stat().st_size:,} bytes)", flush=True)
+                if debrief_dir.is_dir():
+                    deb_mp = debrief_dir / "data" / "modpack.json"
+                    atomic_write_bytes(deb_mp, modpack_bytes)
+                    print(f"Synced Modpack Catalog to Debrief Studio: {deb_mp}", flush=True)
+
+    if not args.skip_tiles:
+        print("[Tiles] Capturing native multi-scale in-game map tiles...", flush=True)
+        auto_staged = args.tiles_dir is None
+        if args.tiles_dir is not None:
+            out_dir = args.tiles_dir
+        elif r2_creds:
+            out_dir = Path(tempfile.gettempdir()) / "mco-tiles" / world_lower
+        else:
+            out_dir = TILES_DIR / world_lower
+
+        wl, meta_new = capture_world_tiles(
+            bridge,
+            out_dir,
+            layer="topo",
+            min_zoom=args.tiles_min_zoom,
+            max_zoom=args.tiles_max_zoom,
+            mask=elev_mask,
+            all_tiles=args.all_tiles,
+            quality=args.tiles_quality,
+            settle=args.tiles_settle,
+            resume=args.resume,
+        )
+
+        if r2_creds:
+            upload_tiles_to_r2(
+                out_dir,
+                world=wl,
+                layer="topo",
+                meta_new=meta_new,
+                prefix=args.tiles_prefix,
+                workers=args.upload_workers,
+                creds=r2_creds,
+            )
+            if auto_staged and not args.keep_tiles:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                print(f"Cleaned up temporary tile staging dir: {out_dir}", flush=True)
+        else:
+            print(
+                f"Tiles saved locally at {out_dir}. To upload later once S3_* credentials are set:\n"
+                f"  python3 {Path(__file__).name} --upload-only --tiles-dir {out_dir}",
+                flush=True,
+            )
 
     return 0
 

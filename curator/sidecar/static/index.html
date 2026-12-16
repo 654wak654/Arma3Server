@@ -45,6 +45,12 @@
           <button type="button" data-layer="TRUTH">Truth</button>
           <button type="button" data-layer="FOW">FOW</button>
         </div>
+        <select id="mapStyleSel" class="hidden" aria-label="Map style" title="Map style (M)">
+          <option value="topo">In-Game Topo</option>
+          <option value="topodark">Dark Topo</option>
+          <option value="sat">Satellite</option>
+          <option value="vector" selected>Vector</option>
+        </select>
         <button type="button" id="btnRulerToggle" class="btn sm" aria-pressed="false" title="Measure distance and LOS (R)">Ruler</button>
         <button type="button" id="btnFitAo" class="btn sm">Fit AO</button>
         <button type="button" id="btnFitAll" class="btn sm">Full map</button>

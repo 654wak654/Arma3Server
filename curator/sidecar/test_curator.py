@@ -1024,6 +1024,48 @@ class TestCuratorRemediation(unittest.TestCase):
         ids = [m["id"] for m in pipe.wm.markers if isinstance(m, dict)]
         self.assertEqual(ids, ["m_perm"])
 
+    def test_18_capture_tiles_helpers(self) -> None:
+        tools_dir = str(SIDECAR_DIR.parent / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import capture_tiles
+
+        # Auto zoom targets ~0.6-1.0 m/px across standard Arma 3 terrains
+        self.assertEqual(capture_tiles.auto_max_zoom(8192), 5)    # Stratis
+        self.assertEqual(capture_tiles.auto_max_zoom(12800), 6)   # Malden / Livonia / Takistan
+        self.assertEqual(capture_tiles.auto_max_zoom(15360), 6)   # Tanoa / Chernarus
+        self.assertEqual(capture_tiles.auto_max_zoom(30720), 7)   # Altis
+
+        # ElevationMask detects land vs open ocean and handles landlocked maps gracefully
+        island_mask = capture_tiles.ElevationMask(1000, 11, 11, 100, [-50] * 121)
+        island_mask.elev[5 * 11 + 5] = 25
+        self.assertTrue(island_mask.has_land_or_coast(450, 450, 550, 550, pad=50))
+        self.assertFalse(island_mask.has_land_or_coast(0, 0, 100, 100, pad=50))
+        self.assertIsNotNone(island_mask.deep_sea_point())
+
+        landlocked = capture_tiles.ElevationMask(1000, 11, 11, 100, [120] * 121)
+        self.assertTrue(landlocked.has_land_or_coast(0, 0, 100, 100, pad=0))
+        self.assertIsNone(landlocked.deep_sea_point())
+
+        merged = capture_tiles.merge_meta(
+            {"layers": ["sat"], "layerExts": {"sat": "jpg"}, "maxZoom": 5},
+            {
+                "world": "tanoa",
+                "worldSize": 15360,
+                "worldSpan": 15360.0,
+                "tileSize": 256,
+                "maxZoom": 6,
+                "ext": "webp",
+                "oceanColor": "#94a8c4",
+                "nativeGridZooms": {"6": 100},
+            },
+            "tanoa",
+            "topo",
+        )
+        self.assertEqual(merged["layers"], ["sat", "topo"])
+        self.assertEqual(merged["maxZoom"], 6)
+        self.assertEqual(merged["layerExts"], {"sat": "jpg", "topo": "webp"})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

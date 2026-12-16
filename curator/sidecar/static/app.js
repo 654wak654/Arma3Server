@@ -6,6 +6,9 @@
   let atlas = null;
   let loadedWorld = "";
   let terrainCanvas = null;
+  let tileMeta = null;
+  let mapStyle = "vector"; // topo | topodark | sat | vector
+  const tileMgr = G.createTileManager(() => draw(), { maxEntries: 480 });
   let state = null;
   let layerMode = "BOTH"; // BOTH | TRUTH | FOW
   let sidebarTab = "FEED"; // FEED | EVENTS
@@ -108,24 +111,54 @@
     }
   }
 
+  function syncMapStyleOptions() {
+    const sel = document.getElementById("mapStyleSel");
+    if (!sel) return;
+    const layers = new Set((tileMeta && Array.isArray(tileMeta.layers)) ? tileMeta.layers : []);
+    const hasTopo = layers.has("topo");
+    const hasSat = layers.has("sat");
+    for (const opt of sel.options) {
+      if (opt.value === "topodark" || opt.value === "topo") {
+        opt.hidden = !hasTopo;
+        opt.disabled = !hasTopo;
+      } else if (opt.value === "sat") {
+        opt.hidden = !hasSat;
+        opt.disabled = !hasSat;
+      }
+    }
+    if ((mapStyle === "topo" || mapStyle === "topodark") && !hasTopo) mapStyle = "vector";
+    if (mapStyle === "sat" && !hasSat) mapStyle = "vector";
+    sel.classList.toggle("hidden", !hasTopo && !hasSat);
+    sel.value = mapStyle;
+  }
+
   async function loadAtlasForWorld(worldName) {
     const target = (worldName || "Altis").trim();
     if (!target || target.toLowerCase() === loadedWorld.toLowerCase()) return;
     loadedWorld = target;
-    try {
-      const resp = await fetch(`/api/atlas?world=${encodeURIComponent(target)}`);
-      if (resp.ok) {
-        atlas = await resp.json();
-        terrainCanvas = buildTerrainCanvas(atlas);
-        fitFullMap();
-      } else {
-        atlas = null;
-        terrainCanvas = null;
-        fitFullMap();
-      }
-    } catch (e) {
-      console.warn("Atlas load error:", e);
+    tileMeta = null;
+    tileMgr.clear();
+    const [atlasRes, tilesRes] = await Promise.allSettled([
+      fetch(`/api/atlas?world=${encodeURIComponent(target)}`),
+      fetch(`/api/tiles/meta?world=${encodeURIComponent(target)}`),
+    ]);
+    if (atlasRes.status === "fulfilled" && atlasRes.value.ok) {
+      atlas = await atlasRes.value.json();
+      terrainCanvas = buildTerrainCanvas(atlas);
+    } else {
+      atlas = null;
+      terrainCanvas = null;
     }
+    if (tilesRes.status === "fulfilled" && tilesRes.value.ok) {
+      tileMeta = await tilesRes.value.json();
+      tileMgr.setMeta(tileMeta);
+      if (mapStyle === "vector" && Array.isArray(tileMeta.layers)) {
+        if (tileMeta.layers.includes("topo")) mapStyle = "topo";
+        else if (tileMeta.layers.includes("sat")) mapStyle = "sat";
+      }
+    }
+    syncMapStyleOptions();
+    fitFullMap();
   }
 
   function fmtTime(sec) {
@@ -296,7 +329,12 @@
     ctx.fillStyle = "#080f18";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-    if (atlas && terrainCanvas) {
+    // 1. Base Map: Human-Map Raster Tiles OR Machine Vector Atlas
+    const tileState = tileMgr.drawBase(ctx, canvas, cam, worldToScreen, screenToWorld, mapStyle, loadedWorld, worldSize());
+    const usingTiles = tileState.drawn;
+    const isLightMap = usingTiles && mapStyle === "topo";
+
+    if (!usingTiles && atlas && terrainCanvas) {
       const [x0, yTop] = worldToScreen(0, atlas.worldSize);
       const [x1, yBot] = worldToScreen(atlas.worldSize, 0);
       ctx.imageSmoothingEnabled = true;
@@ -355,22 +393,37 @@
         }
       }
 
-      // Named locations
-      ctx.font = "11px 'IBM Plex Sans', sans-serif";
-      ctx.textAlign = "center";
-      for (const loc of atlas.locations || []) {
-        const [name, ltype, lx, ly, elev] = loc;
-        if (!name || ltype === "NameMarine") continue;
-        const major = ltype === "NameCityCapital" || ltype === "NameCity" || ltype === "Airport";
-        if (!major && cam.scale < 0.055) continue;
-        const [sx, sy] = worldToScreen(lx, ly);
-        if (sx < -40 || sx > canvas.width + 40 || sy < -20 || sy > canvas.height + 20) continue;
-        ctx.fillStyle = major ? "rgba(215, 228, 242, 0.72)" : "rgba(145, 165, 185, 0.55)";
-        ctx.fillText(ltype === "Hill" ? `${name} (${elev}m)` : name, sx, sy);
+      // Named locations (shown on Vector and lightly overlaid on Satellite; Topo already has native labels)
+      if (!usingTiles || mapStyle === "sat") {
+        ctx.font = "11px 'IBM Plex Sans', sans-serif";
+        ctx.textAlign = "center";
+        for (const loc of atlas.locations || []) {
+          const [name, ltype, lx, ly, elev] = loc;
+          if (!name || ltype === "NameMarine") continue;
+          const major = ltype === "NameCityCapital" || ltype === "NameCity" || ltype === "Airport";
+          if (!major && cam.scale < 0.055) continue;
+          const [sx, sy] = worldToScreen(lx, ly);
+          if (sx < -40 || sx > canvas.width + 40 || sy < -20 || sy > canvas.height + 20) continue;
+          ctx.fillStyle = major ? "rgba(215, 228, 242, 0.72)" : "rgba(145, 165, 185, 0.55)";
+          ctx.fillText(ltype === "Hill" ? `${name} (${elev}m)` : name, sx, sy);
+        }
       }
     }
 
-    if (!state) return;
+    // Live MGRS Grid Margin Coordinates (and grid lines when not using baked-grid topo tiles)
+    const hasNativeGrid = usingTiles && mapStyle !== "sat" && tileState.gridStep != null;
+    G.drawGridOverlay(ctx, canvas, worldToScreen, screenToWorld, worldSize(), cam.scale, {
+      drawLines: !hasNativeGrid,
+      lightMap: isLightMap,
+      gridStep: tileState.gridStep,
+      topInset: 54,
+      bottomInset: 44,
+    });
+
+    if (!state) {
+      G.drawScaleBar(ctx, canvas, cam.scale);
+      return;
+    }
 
     const showTruth = layerMode === "BOTH" || layerMode === "TRUTH";
     const showFow = layerMode === "BOTH" || layerMode === "FOW";
@@ -386,8 +439,12 @@
       ctx.strokeStyle = tk.state === "SUCCEEDED" ? "#22c55e" : "#f59e0b";
       ctx.lineWidth = 1.8;
       ctx.strokeRect(sx - 6, sy - 6, 12, 12);
+      ctx.font = "600 10px 'IBM Plex Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+      ctx.lineWidth = 3;
+      ctx.strokeText(tk.title || tk.id, sx, sy - 10);
       ctx.fillStyle = "#fde68a";
-      ctx.font = "10px 'IBM Plex Mono', monospace";
       ctx.fillText(tk.title || tk.id, sx, sy - 10);
     }
 
@@ -427,9 +484,14 @@
         ctx.strokeStyle = it.kind === "missed_checkin" ? "#ef4444" : "#facc15";
         ctx.lineWidth = 1.2;
         ctx.stroke();
+        ctx.font = "600 10px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+        ctx.lineWidth = 3;
+        const fLbl = it.kind === "missed_checkin" ? "SILENT?" : `INTEL ±${Math.round(it.uncertainty_m)}m`;
+        ctx.strokeText(fLbl, sx, sy - radPx - 3);
         ctx.fillStyle = "#fef08a";
-        ctx.font = "10px 'IBM Plex Mono', monospace";
-        ctx.fillText(it.kind === "missed_checkin" ? "SILENT?" : `INTEL ±${Math.round(it.uncertainty_m)}m`, sx, sy - radPx - 3);
+        ctx.fillText(fLbl, sx, sy - radPx - 3);
       }
 
       // Enemy Commander's Fog-of-War mental map (when viewing FOW-only, show believed positions/strengths)
@@ -605,10 +667,14 @@
 
         if (!isCiv && cam.scale > 0.04) {
           const vTag = vKind ? ` ${G.shortVehicleLabel(vCls, vKind)}` : "";
-          ctx.fillStyle = "#e2e8f0";
-          ctx.font = "10px 'IBM Plex Mono', monospace";
+          const gLbl = `G${g.gid}(${g.eff}) ${g.radio}${vTag}`;
+          ctx.font = "600 10px 'IBM Plex Mono', monospace";
           ctx.textAlign = "center";
-          ctx.fillText(`G${g.gid}(${g.eff}) ${g.radio}${vTag}`, sx, sy - 9);
+          ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+          ctx.lineWidth = 3;
+          ctx.strokeText(gLbl, sx, sy - 9);
+          ctx.fillStyle = "#f1f5f9";
+          ctx.fillText(gLbl, sx, sy - 9);
         }
       }
 
@@ -1191,10 +1257,26 @@
   const rulerBtn = document.getElementById("btnRulerToggle");
   if (rulerBtn) rulerBtn.addEventListener("click", () => setRulerMode(!rulerMode));
 
+  const mapStyleSel = document.getElementById("mapStyleSel");
+  if (mapStyleSel) {
+    mapStyleSel.addEventListener("change", (e) => {
+      mapStyle = e.target.value;
+      draw();
+    });
+  }
+
   window.addEventListener("keydown", (e) => {
     const tag = (e.target && e.target.tagName) || "";
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
     if (e.key.toLowerCase() === "r") setRulerMode(!rulerMode);
+    else if (e.key.toLowerCase() === "m" && mapStyleSel) {
+      const enabled = [...mapStyleSel.options].filter((o) => !o.disabled).map((o) => o.value);
+      if (enabled.length > 1) {
+        mapStyle = enabled[(enabled.indexOf(mapStyle) + 1) % enabled.length];
+        mapStyleSel.value = mapStyle;
+        draw();
+      }
+    }
     else if (e.key === "Escape" && rulerMode) setRulerMode(false);
   });
 
