@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import hashlib
 import hmac
 import json
 import os
@@ -174,6 +175,31 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 TILES_DIR = Path(__file__).resolve().parent.parent / "tiles"
 SAFE_WORLD_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 TILE_PATH_RE = re.compile(r"^/api/tiles/([a-z0-9_-]{1,64})/(topo|sat|dark|topodark)/(\d{1,2})/(\d{1,4})/(\d{1,4})\.(webp|png|jpg)$")
+ASSET_TAG_RE = re.compile(r'((?:href|src)="/)([^"/?]+\.(?:css|js))(")')
+_ASSET_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+
+
+def _asset_version(static_dir: Path, name: str) -> str:
+    fp = static_dir / name
+    if not fp.is_file():
+        return ""
+    st = fp.stat()
+    cached = _ASSET_HASH_CACHE.get(name)
+    if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    digest = hashlib.sha256(fp.read_bytes()).hexdigest()[:10]
+    _ASSET_HASH_CACHE[name] = (st.st_mtime_ns, st.st_size, digest)
+    return digest
+
+
+def _render_index_html(static_dir: Path) -> bytes:
+    html = (static_dir / "index.html").read_text(encoding="utf-8")
+
+    def _add_ver(m: re.Match[str]) -> str:
+        ver = _asset_version(static_dir, m.group(2))
+        return f"{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}" if ver else m.group(0)
+
+    return ASSET_TAG_RE.sub(_add_ver, html).encode("utf-8")
 
 
 class CuratorApp:
@@ -937,7 +963,14 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                 ".js": "application/javascript; charset=utf-8",
                 ".svg": "image/svg+xml",
             }
-            self._send_bytes(200, ext_map.get(target.suffix, "application/octet-stream"), target.read_bytes())
+            if rel == "index.html":
+                self._send_bytes(200, "text/html; charset=utf-8", _render_index_html(STATIC_DIR), cache_control="no-store")
+                return
+            qs = parse_qs(parsed.query)
+            v_param = (qs.get("v", [""])[0] or "").strip()
+            is_hashed = bool(v_param) and v_param == _asset_version(STATIC_DIR, rel)
+            cc = "public, max-age=31536000, immutable" if is_hashed else "no-store"
+            self._send_bytes(200, ext_map.get(target.suffix, "application/octet-stream"), target.read_bytes(), cache_control=cc)
 
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
