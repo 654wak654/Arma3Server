@@ -1071,25 +1071,34 @@
       ctx.fillText(txt, x, y);
     };
 
-    // Eastings (X) along bottom edge (clear of bottom-left legend & bottom-right scale bar) and top edge
+    // Eastings (X) along top edge (clear of floating toolbar) and bottom edge (clear of legend & scale bar)
     const botY = Math.min(clipY1, canvas.height) - 10;
-    const topY = Math.max(clipY0 + 10, topInset);
+    const topEdge = Math.max(clipY0, topInset - 10);
+    const topY = topEdge + 10;
+    const drawTopRow = topY < Math.min(clipY1, canvas.height) - 24;
     const drawBottomRow = botY > topY + 60;
     for (let gx = xStart; gx < xEnd; gx += step) {
       const idx = Math.round(gx / step);
       if (idx % labelEvery !== 0) continue;
       const [sxLine] = worldToScreen(gx, 0);
       const sxMid = sxLine + cellPx * 0.5;
-      if (sxMid < Math.max(clipX0, 44) || sxMid > Math.min(clipX1, canvas.width - 44)) continue;
+      if (sxMid < Math.max(clipX0 + 28, 36) || sxMid > Math.min(clipX1 - 28, canvas.width - 36)) continue;
       const txt = fmtGrid(gx);
       const isMaj = gx % majorStep === 0;
+      if (drawTopRow) {
+        drawLbl(txt, sxMid, topY, "center", isMaj);
+      }
       if (drawBottomRow && sxMid > 260 && sxMid < canvas.width - 170) {
         drawLbl(txt, sxMid, botY, "center", isMaj);
       }
-      if (sxLine >= clipX0 && sxLine <= clipX1 && sxLine > 36 && sxLine < canvas.width - 36) {
+      if (sxLine >= clipX0 && sxLine <= clipX1 && sxLine > 32 && sxLine < canvas.width - 32) {
         ctx.strokeStyle = tickCol;
         ctx.lineWidth = 1;
         ctx.beginPath();
+        if (drawTopRow) {
+          ctx.moveTo(sxLine, topEdge);
+          ctx.lineTo(sxLine, topEdge + 5);
+        }
         if (drawBottomRow && sxLine > 250 && sxLine < canvas.width - 160) {
           ctx.moveTo(sxLine, Math.min(clipY1, canvas.height));
           ctx.lineTo(sxLine, Math.min(clipY1, canvas.height) - 5);
@@ -1098,16 +1107,18 @@
       }
     }
 
-    // Northings (Y) along left & right edges (clear of top toolbar & bottom corners)
+    // Northings (Y) along left & right edges (clear of top Eastings row & bottom corners)
     const leftX = Math.max(clipX0, 0) + 6;
     const rightX = Math.min(clipX1, canvas.width) - 6;
     const showRight = (rightX - leftX) > 220;
+    const northingMinY = drawTopRow ? (topY + 14) : Math.max(clipY0 + 18, topInset);
+    const northingMaxY = Math.min(clipY1 - 18, canvas.height - bottomInset);
     for (let gy = yStart; gy < yEnd; gy += step) {
       const idx = Math.round(gy / step);
       if (idx % labelEvery !== 0) continue;
       const [, syLine] = worldToScreen(0, gy);
       const syMid = syLine - cellPx * 0.5;
-      if (syMid < Math.max(clipY0 + 18, topInset) || syMid > Math.min(clipY1 - 18, canvas.height - bottomInset)) continue;
+      if (syMid < northingMinY || syMid > northingMaxY) continue;
       const txt = fmtGrid(gy);
       const isMaj = gy % majorStep === 0;
       drawLbl(txt, leftX, syMid, "left", isMaj);
