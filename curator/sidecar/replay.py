@@ -6,20 +6,21 @@ CuratorPipeline.step() used by live server.py, with epoch-derived / recorded RNG
 seeds, counterfactual history hygiene, and a deterministic decision-stream digest.
 
 Usage:
-    python3 replay.py <recording.jsonl> [--model gemini-4-hydrogen] [--thinking high]
-                                        [--seed 1337] [--no-llm] [--out replay_out.jsonl]
+    python3 replay.py <recording.jsonl[.gz]> [--model gemini-4-neon] [--thinking high]
+                                             [--seed SEED] [--no-llm] [--out replay_out.jsonl]
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from atlas import ModpackCatalog
+from atlas import IslandAtlas, ModpackCatalog
 from gemini_client import GeminiCuratorClient
 from pipeline import CuratorPipeline
 
@@ -58,17 +59,84 @@ def run_replay(
     original_proposals: list[dict[str, Any]] = []
     decision_stream: list[dict[str, Any]] = []
     recorded_seed: int | None = None
+    recorded_mode: str = "SHADOW"
+    busy_until: float = -1.0
+    sim_action_seq: int = 0
 
-    with open(recording_path, "r", encoding="utf-8") as f:
+    def _run_hat_turn(hat: str) -> None:
+        nonlocal busy_until, sim_action_seq
+        snap_id = pipe.wm.snapshot_id
+        t_snap = pipe.wm.mission_time
+        fsm_st = pipe.fsm.state
+        if hat == "A":
+            pipe.fsm.last_hat_a_call = t_snap
+            payload = pipe.build_hat_a_payload(llm)
+            pipe.last_hat_a_digest = pipe.hat_a_digest(payload)
+            pipe.last_hat_a_digest_t = t_snap
+            dist_intel = [it.distorted_text for it in pipe.c2.commander_inbox[-4:]]
+            gt = f"ACE={pipe.wm.ace_medical_summary()['band']}, Loss={pipe.wm.enemy_loss_ratio():.0%}, BelievedLoss={pipe.picture.believed_loss_ratio():.0%}, State={fsm_st}"
+        else:
+            pipe.fsm.last_hat_b_call = t_snap
+            payload = llm.build_hat_b_payload(pipe.wm, pipe.fsm)
+            dist_intel = []
+            gt = f"Isolation={pipe.wm.isolation_seconds/60:.1f}m, MinDist={int(pipe.wm.min_dist_to_enemy_ai())}m"
+
+        parsed, latency_ms, usage = llm.decide(hat, payload)
+        if not no_llm and latency_ms > 0:
+            busy_until = max(busy_until, t_snap + (latency_ms / 1000.0))
+        if "error" not in usage:
+            created = pipe.materialize_proposals(
+                hat,
+                parsed,
+                latency_ms,
+                llm,
+                snap_id=snap_id,
+                t_snap=t_snap,
+                fsm_st=fsm_st,
+                dist_intel=dist_intel,
+                gt=gt,
+                mode_override="REPLAY",
+            )
+            for pr in created:
+                if recorded_mode == "AUTO" and pr.guardrail_ok and pr.action.get("kind") != "noop":
+                    sim_action_seq += 1
+                    aid = f"rep_{int(t_snap)}_{sim_action_seq}"
+                    pic_snap = None
+                    if pr.action.get("kind") in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
+                        ogid = pr.action.get("group_id")
+                        if isinstance(ogid, int) and ogid >= 0:
+                            pic_snap = pipe.picture.record_order_sent(ogid, str(pr.action.get("kind")), pr.action.get("pos"), t_snap)
+                    used_amb = pr.action.get("kind") == "spawn_ambient_world" and pr.action.get("spawn_kind") != "civ_vehicle"
+                    if used_amb:
+                        pipe.wm.ambient_spawns_used += 1
+                    pipe.fsm.record_dispatched(aid, pr.action, t_snap, pic_snap=pic_snap, used_ambient=used_amb)
+                emit("proposal", t_snap, {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": usage})
+                decision_stream.append({
+                    "k": "prop",
+                    "hat": hat,
+                    "t": round(t_snap, 1),
+                    "act": pr.action,
+                    "ok": pr.guardrail_ok,
+                    "rsn": pr.guardrail_reason,
+                })
+
+    opener = gzip.open if recording_path.suffix == ".gz" else open
+    with opener(recording_path, "rt", encoding="utf-8") as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            entry = json.loads(line)
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
             rtype = entry.get("rec", "")
             data = entry.get("data", {})
 
             if rtype == "session_header":
+                hdr_mode = str(data.get("mode", "")).upper()
+                if hdr_mode in ("SHADOW", "ASSISTANT", "AUTO", "PAUSED"):
+                    recorded_mode = hdr_mode
                 hdr_seed = data.get("seed")
                 if seed is None and isinstance(hdr_seed, int) and hdr_seed > 0:
                     recorded_seed = hdr_seed
@@ -78,12 +146,33 @@ def run_replay(
                         seed=recorded_seed,
                     )
                 continue
+            if rtype == "session_update":
+                if data.get("world"):
+                    w = str(data["world"])
+                    pipe.wm.world = w
+                    if pipe.wm.atlas is None or pipe.wm.atlas.world.lower() != w.lower():
+                        pipe.wm.atlas = IslandAtlas.load(w)
+                if data.get("op_name"):
+                    pipe.wm.op_name = str(data["op_name"])
+                continue
+            if rtype == "mode_change":
+                m = str(data.get("mode", "")).upper()
+                if m in ("SHADOW", "ASSISTANT", "AUTO", "PAUSED"):
+                    recorded_mode = m
+                continue
             if rtype == "proposal":
                 original_proposals.append(data)
                 continue
             if rtype == "director_note":
                 pipe.fsm.director_notes.append(data)
                 emit("director_note", float(entry.get("t", pipe.wm.mission_time)), data)
+                if (
+                    pipe.fsm.state not in ("STAGING", "CONCLUDED")
+                    and pipe.wm.mission_time >= busy_until
+                    and llm.is_ready
+                    and not llm.in_backoff()
+                ):
+                    _run_hat_turn("A")
                 continue
             if rtype != "raw_packet":
                 continue
@@ -97,7 +186,8 @@ def run_replay(
             if kind == "action_audit":
                 continue
 
-            res = pipe.step(data, llm, llm_busy=False, allow_stand_downs=True)
+            is_busy = (not no_llm) and (pipe.wm.mission_time < busy_until)
+            res = pipe.step(data, llm, llm_busy=is_busy, allow_stand_downs=True)
             for tr in res["transitions"]:
                 emit("fsm_transition", pipe.wm.mission_time, {"transition": tr, "state": pipe.fsm.state})
                 decision_stream.append({"k": "fsm", "t": round(pipe.wm.mission_time, 1), "tr": tr})
@@ -111,46 +201,7 @@ def run_replay(
             # Exact single-hat wake semantics matching live server.py (never both A and B on same packet)
             hat = "A" if res["wake_a"] else ("B" if res["wake_b"] else "")
             if hat:
-                snap_id = pipe.wm.snapshot_id
-                t_snap = pipe.wm.mission_time
-                fsm_st = pipe.fsm.state
-                if hat == "A":
-                    pipe.fsm.last_hat_a_call = t_snap
-                    payload = pipe.build_hat_a_payload(llm)
-                    pipe.last_hat_a_digest = pipe.hat_a_digest(payload)
-                    pipe.last_hat_a_digest_t = t_snap
-                    dist_intel = [it.distorted_text for it in pipe.c2.commander_inbox[-4:]]
-                    gt = f"ACE={pipe.wm.ace_medical_summary()['band']}, Loss={pipe.wm.enemy_loss_ratio():.0%}, BelievedLoss={pipe.picture.believed_loss_ratio():.0%}, State={fsm_st}"
-                else:
-                    pipe.fsm.last_hat_b_call = t_snap
-                    payload = llm.build_hat_b_payload(pipe.wm, pipe.fsm)
-                    dist_intel = []
-                    gt = f"Isolation={pipe.wm.isolation_seconds/60:.1f}m, MinDist={int(pipe.wm.min_dist_to_enemy_ai())}m"
-
-                parsed, latency_ms, usage = llm.decide(hat, payload)
-                if "error" not in usage:
-                    created = pipe.materialize_proposals(
-                        hat,
-                        parsed,
-                        latency_ms,
-                        llm,
-                        snap_id=snap_id,
-                        t_snap=t_snap,
-                        fsm_st=fsm_st,
-                        dist_intel=dist_intel,
-                        gt=gt,
-                        mode_override="REPLAY",
-                    )
-                    for pr in created:
-                        emit("proposal", t_snap, {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": usage})
-                        decision_stream.append({
-                            "k": "prop",
-                            "hat": hat,
-                            "t": round(t_snap, 1),
-                            "act": pr.action,
-                            "ok": pr.guardrail_ok,
-                            "rsn": pr.guardrail_reason,
-                        })
+                _run_hat_turn(hat)
 
     if rec_out is not None:
         rec_out.close()

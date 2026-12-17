@@ -22,6 +22,7 @@ services:
     build: ./curator
     container_name: curator
     network_mode: host
+    stop_grace_period: 90s
     profiles:
       - curator
     volumes:

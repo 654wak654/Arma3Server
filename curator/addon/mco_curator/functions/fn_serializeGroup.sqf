@@ -37,8 +37,21 @@ private _locked =
     || { _cap == count _alive };
 
 private _v = vehicle _ldr;
+private _swIdx = _alive findIf { (vehicle _x) isKindOf "StaticWeapon" };
+if (_swIdx >= 0 && { ((vehicle _ldr) isKindOf "StaticWeapon") || { count _alive <= 3 } }) then { _v = vehicle (_alive select _swIdx); };
 private _inVeh = _v isNotEqualTo _ldr;
 private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
+private _vehKind = if (!_inVeh) then { "" } else {
+    if (_v isKindOf "StaticMortar") then { "STATIC_MORTAR" } else {
+        if (_v isKindOf "StaticAAWeapon") then { "STATIC_AA" } else {
+            if (_v isKindOf "StaticWeapon") then { "STATIC_MG" } else {
+                if (_v isKindOf "Air") then { "AIR_SENSOR" } else {
+                    if ((_v isKindOf "Tank") || { _v isKindOf "Wheeled_APC_F" }) then { "ARMORED_LR" } else { "TRANSPORT" }
+                }
+            }
+        }
+    }
+};
 
 private _qrfTransit = _grp getVariable ["mco_curator_qrf_transit", false];
 if (!_isInitial && { _qrfTransit }) then {
@@ -76,7 +89,7 @@ if (_inVeh && { _v isKindOf "StaticMortar" }) then {
 
 private _fac = faction _ldr;
 private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
-private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
+private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, -1] } else { -1 };
 
 private _unitsArr = [];
 private _uCap = (count _alive) min 24;
@@ -114,6 +127,7 @@ private _row = createHashMapFromArray [
     ["fac", _fac],
     ["fcoef", _fCoef],
     ["n", count _alive],
+    ["eff", count _eff],
     ["uc", _uncon],
     ["cap", _cap],
     ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
@@ -124,6 +138,7 @@ private _row = createHashMapFromArray [
     ["lt", _grp getVariable ["lambs_main_currentTactic", ""]],
     ["ut", _ldr getVariable ["lambs_main_currentTask", ""]],
     ["vc", _vehCls],
+    ["vk", _vehKind],
     ["lrp", _hasLrPack],
     ["srr", _hasSrRadio],
     ["vr", _hasVehRadio],
@@ -139,7 +154,8 @@ private _row = createHashMapFromArray [
     ["orig", _grp getVariable ["mco_curator_origin", "mission"]]
 ];
 
-if (_includePercep && { _sd in [east, independent] }) then {
+private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
+if (_includePercep && { _sd in _enemySides }) then {
     private _percep = [];
     {
         private _ka = _grp knowsAbout _x;

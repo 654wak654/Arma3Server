@@ -42,8 +42,13 @@ class ModpackCatalog:
 
     def faction_tier(self, fac: str, live_coef: float | None = None) -> tuple[str, float]:
         info = self.factions.get(fac)
-        coef = float(info["coef"]) if info else (float(live_coef) if live_coef is not None else 1.0)
-        if coef <= 0.9:
+        if live_coef is not None and float(live_coef) >= 0.0:
+            coef = float(live_coef)
+        elif info:
+            coef = float(info["coef"])
+        else:
+            coef = 1.0
+        if coef < 0.95:
             return "LOW", coef
         if coef <= 1.05:
             return "NORM", coef
@@ -97,11 +102,13 @@ class IslandAtlas:
             self.elev.frombytes(raw_bytes)
             if sys.byteorder != "little":
                 self.elev.byteswap()
+        self.forest: bytes = base64.b64decode(grid["forest_u8_b64"]) if grid.get("forest_u8_b64") else b""
 
         self.locations: list[list[Any]] = raw.get("locations", [])
         self.roads: list[list[Any]] = raw.get("roads", [])
         self.bridges: list[list[Any]] = raw.get("bridges", [])
         self.landmarks: list[list[Any]] = raw.get("landmarks", [])
+        self.buildings: dict[str, Any] | None = raw.get("buildings")
 
         lc = raw.get("landcover", {})
         self.lc_step: int = int(lc.get("step", 300))
@@ -310,8 +317,8 @@ class IslandAtlas:
     def _ensure_road_index(self) -> None:
         if self._road_indexed:
             return
-        self._road_indexed = True
         if not self.roads:
+            self._road_indexed = True
             return
         key_to_id: dict[tuple[int, int], int] = {}
         nodes: list[tuple[float, float, int]] = []
@@ -355,6 +362,7 @@ class IslandAtlas:
         self._road_nodes = nodes
         self._road_adj = adj
         self._road_grid = grid
+        self._road_indexed = True
 
     def nearest_road(self, x: float, y: float, max_dist: float = 400.0) -> tuple[float, int, list[int], int] | None:
         """Return (dist_m, road_type_int, [rx, ry], node_id) of closest road vertex within max_dist."""
@@ -398,8 +406,9 @@ class IslandAtlas:
         if na == nb:
             return {"road_m": int(round(ha[0] + hb[0])), "via": ROAD_TYPE_NAMES.get(min(ha[1], hb[1]), "track"), "bridge": False}
         ck = (na, nb) if na < nb else (nb, na)
-        if ck in self._route_cache:
-            cached = self._route_cache[ck]
+        miss = object()
+        cached = self._route_cache.get(ck, miss)
+        if cached is not miss:
             if cached is None:
                 return None
             return {"road_m": int(round(cached[0] + ha[0] + hb[0])), "via": ROAD_TYPE_NAMES.get(cached[1], "track"), "bridge": cached[2]}
@@ -498,24 +507,35 @@ class IslandAtlas:
         ds_nx = (self.nx + stride - 1) // stride
         ds_ny = (self.ny + stride - 1) // stride
         ds_elev = array.array("h")
+        has_forest = len(self.forest) == (self.nx * self.ny) and self.nx > 0 and self.ny > 0
+        ds_forest = bytearray()
         for iy in range(0, self.ny, stride):
             row = iy * self.nx
             for ix in range(0, self.nx, stride):
-                ds_elev.append(self.elev[row + ix])
+                idx = row + ix
+                ds_elev.append(self.elev[idx])
+                if has_forest:
+                    ds_forest.append(self.forest[idx])
         if sys.byteorder != "little":
             ds_elev.byteswap()
-        self._raw_for_ui = {
+        grid_ui: dict[str, Any] = {
+            "step": self.step * stride,
+            "nx": ds_nx,
+            "ny": ds_ny,
+            "elev_i16_b64": base64.b64encode(ds_elev.tobytes()).decode("ascii"),
+        }
+        if has_forest:
+            grid_ui["forest_u8_b64"] = base64.b64encode(bytes(ds_forest)).decode("ascii")
+        payload: dict[str, Any] = {
             "world": self.world,
             "worldSize": self.world_size,
-            "grid": {
-                "step": self.step * stride,
-                "nx": ds_nx,
-                "ny": ds_ny,
-                "elev_i16_b64": base64.b64encode(ds_elev.tobytes()).decode("ascii"),
-            },
+            "grid": grid_ui,
             "locations": self.locations,
             "roads": self.roads,
             "bridges": self.bridges,
             "landmarks": self.landmarks,
         }
+        if self.buildings:
+            payload["buildings"] = self.buildings
+        self._raw_for_ui = payload
         return self._raw_for_ui

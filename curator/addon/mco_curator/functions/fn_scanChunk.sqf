@@ -29,10 +29,27 @@ switch (_step) do {
         } forEach _tIds;
 
         private _basePos = getMarkerPos "respawn_west";
+        if (_basePos isEqualTo [0, 0, 0]) then {
+            private _rwMkrs = allMapMarkers select { (toLowerANSI _x) find "respawn_west" == 0 };
+            if !(_rwMkrs isEqualTo []) then {
+                _basePos = getMarkerPos (_rwMkrs select 0);
+            };
+        };
+        if (_arg && { _basePos isEqualTo [0, 0, 0] }) then {
+            private _savedBase = _meta getOrDefault ["basePos", []];
+            if (_savedBase isEqualType [] && { count _savedBase >= 2 } && { !(_savedBase isEqualTo [0, 0, 0]) }) then {
+                _basePos = _savedBase;
+            };
+        };
         if (_basePos isEqualTo [0, 0, 0] && { count _players > 0 }) then {
             _basePos = getPosASL (_players select 0);
         };
+        if (!_arg && { !(_basePos isEqualTo [0, 0, 0]) }) then {
+            _meta set ["basePos", _basePos];
+            MCO_CURATOR_Meta = _meta;
+        };
 
+        private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
         private _pkt = createHashMapFromArray [
             ["k", "scan_meta"],
             ["t", CBA_missionTime],
@@ -43,6 +60,7 @@ switch (_step) do {
             ["opName", _opName],
             ["run_id", missionNamespace getVariable ["MCO_OP_RunId", -1]],
             ["has_mco_op", !isNil "MCO_OP_RunId" && { (missionNamespace getVariable ["MCO_OP_RunId", 0]) > 0 }],
+            ["enemy_sides", _enemySides apply { str _x }],
             ["base_pos", [round (_basePos select 0), round (_basePos select 1)]],
             ["date", date],
             ["sun", round (sunOrMoon * 100) / 100],
@@ -58,9 +76,10 @@ switch (_step) do {
 
     case "groups": {
         // _arg = array of up to 5 groups
+        private _west = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
         private _out = [];
         {
-            private _row = [_x, true, [], false] call mco_curator_fnc_serializeGroup;
+            private _row = [_x, true, _west, true] call mco_curator_fnc_serializeGroup;
             if (!isNil "_row") then { _out pushBack _row; };
         } forEach _arg;
 

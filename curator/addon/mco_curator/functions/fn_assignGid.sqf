@@ -4,6 +4,8 @@ if (!isServer || {isNull _grp} || {!(side _grp in [east, independent, civilian])
 private _gid = _grp getVariable ["mco_curator_gid", -1];
 private _meta = missionNamespace getVariable ["MCO_CURATOR_Meta", createHashMap];
 private _roster = _meta getOrDefault ["roster", createHashMap];
+private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
+private _isDyn = !_isInitial && { (CBA_missionTime - (_meta getOrDefault ["opStartTime", 0])) > 90 };
 if (_gid < 0) then {
     _gid = missionNamespace getVariable ["MCO_CURATOR_NextGid", 1];
     MCO_CURATOR_NextGid = _gid + 1;
@@ -15,7 +17,7 @@ if !(str _gid in _roster) then {
     private _ldr = leader _grp;
     private _pos = if (!isNull _ldr) then { getPosASL _ldr } else { [0, 0, 0] };
     private _fac = if (!isNull _ldr) then { faction _ldr } else { "" };
-    if (!_isInitial && { !isNull _ldr } && { (side _grp) in [east, independent] } && { (vehicle _ldr) isNotEqualTo _ldr }) then {
+    if (_isDyn && { !isNull _ldr } && { (side _grp) in _enemySides } && { (vehicle _ldr) isNotEqualTo _ldr }) then {
         _grp setVariable ["mco_curator_qrf_transit", true];
         _grp setVariable ["mco_curator_qrf_since", CBA_missionTime];
     };
@@ -25,14 +27,14 @@ if !(str _gid in _roster) then {
         CBA_missionTime,
         _fac,
         str (side _grp),
-        !_isInitial
+        _isDyn
     ]];
     _meta set ["roster", _roster];
     MCO_CURATOR_Meta = _meta;
 
     // Physical inventory radio roll for LOW-tier guerrillas (strip by default; scarce SL radio, higher when isolated)
     if (
-        (side _grp) in [east, independent]
+        (side _grp) in _enemySides
         && { !isNull _ldr }
         && { !(_grp getVariable ["mco_curator_radioRolled", false]) }
     ) then {
@@ -87,6 +89,14 @@ if !(str _gid in _roster) then {
                     };
                 };
             };
+        };
+    };
+} else {
+    private _row = _roster get (str _gid);
+    if ((CBA_missionTime - (_row param [2, -999])) < 30) then {
+        private _aliveCnt = { alive _x } count (units _grp);
+        if (_aliveCnt > (_row param [0, 0])) then {
+            _row set [0, _aliveCnt];
         };
     };
 };

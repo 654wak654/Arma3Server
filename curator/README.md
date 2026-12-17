@@ -29,16 +29,18 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    export GEMINI_API_KEY="your-key"
    python3 server.py --mode SHADOW --host 127.0.0.1 --port 18770 --ingest-port 18771 --allow-unauthenticated
    ```
-   *(Add `--dry-mock` to test the full pipeline & dashboard without spending API credits. Dashboard serves on `:18770`; Arma extension ingests on loopback-only `:18771`.)*
+   *(Add `--dry-mock` to test the full pipeline & dashboard without spending API credits — note `--dry-mock` implies unauthenticated local ingest. Dashboard serves on `:18770`; Arma extension ingests on loopback-only `:18771`.)*
    Open `http://127.0.0.1:18770` in your browser.
-   *(If running the sidecar on Linux `debian` over Tailscale while Arma runs on `ozan-pc`, set `MCO_CURATOR_HOST=100.99.223.25` or place `host=100.99.223.25` in `mco_curator.ini` beside the DLL.)*
+   *(If running the sidecar on Linux `debian` over Tailscale while Arma runs on `ozan-pc`, start the sidecar with `--ingest-host <tailscale-ip>` + matching `MCO_CURATOR_TOKEN`, and set `MCO_CURATOR_HOST=<tailscale-ip>` / `MCO_CURATOR_TOKEN=...` or place `mco_curator.ini` (`host=...`, `token=...`) in the **Arma 3 working directory** (game root, not beside the DLL).)*
 
 3. **Offline Replay & A/B Testing (No Arma Required):**
    ```bash
    cd Arma3Server/curator/sidecar
-   # Defaults to split-hat: gemini-4-neon (high) for Hat A + gemini-4-hydrogen (high) for Hat B
-   python3 replay.py ../recordings/<op>.jsonl --seed 42 --out ../recordings/ab_split.jsonl
-   python3 replay.py ../recordings/<op>.jsonl --model gemini-4-hydrogen --thinking high --seed 42
+   # Accepts .jsonl or .jsonl.gz directly; omit --seed to reuse the recorded session seed
+   python3 -B replay.py ../recordings/<op>.jsonl.gz --no-llm
+   # Pin --seed for identical-input model A/B (defaults to neon/high Hat A + hydrogen/high Hat B)
+   python3 -B replay.py ../recordings/<op>.jsonl.gz --seed 42 --out ../recordings/ab_split.jsonl
+   python3 -B replay.py ../recordings/<op>.jsonl.gz --model gemini-4-hydrogen --thinking high --seed 42
    ```
 
 4. **Adding a New Map (Machine Atlas + Native In-Game Map Tiles):**
@@ -57,8 +59,13 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3` plus (under Compose profile `curator` when enabled & staged) `curator` (Dashboard + SSE + `/api/tiles/...` proxy on `127.0.0.1:18770`, loopback-only extension ingest on `127.0.0.1:18771`, completed recordings auto-gzipped & uploaded to `mts2/curator-recordings/` with `.uploaded` markers) and `cloudflared` together under `arma.service`.
 3. **Cloudflare Zero Trust setup (`curator.mcore.xyz`):**
    - Keep `arma.mcore.xyz` as raw unproxied DNS for Arma 3 UDP traffic.
-   - Create a Cloudflare Tunnel pointing `curator.mcore.xyz` → `http://127.0.0.1:18770`, protect `curator.mcore.xyz/*` with a **Cloudflare Access** policy (allowlisted Zeus emails), and set `CLOUDFLARE_TUNNEL_TOKEN` + `GEMINI_API_KEY` + `CURATOR_MODE=SHADOW` (or `ASSISTANT`) in `Arma3Server/.env`.
-4. **Manual Linux build (dev host):**
+   - Create a Cloudflare Tunnel pointing `curator.mcore.xyz` → `http://127.0.0.1:18770`, protect `curator.mcore.xyz/*` with a **Cloudflare Access** policy (allowlisted Zeus emails), and set `CLOUDFLARE_TUNNEL_TOKEN`, `GEMINI_API_KEY`, `CURATOR_MODE=SHADOW` (or `ASSISTANT`), and a shared **`MCO_CURATOR_TOKEN`** (must match across both `arma3` and `curator` containers — a mismatch causes 401s and silent total telemetry loss) in `Arma3Server/.env`. `docker-compose.yml` sets `stop_grace_period: 90s` on `curator` so active R2 uploads finish cleanly on `docker compose stop`.
+4. **Configuration Reference (Sidecar & Tools):**
+   - **Bindings & auth:** `CURATOR_BIND` (`127.0.0.1`), `CURATOR_PORT` (`18770`), `CURATOR_INGEST_BIND` (`127.0.0.1`), `CURATOR_INGEST_PORT` (`18771`), `MCO_CURATOR_TOKEN` (`--token`), `--allow-unauthenticated`, `CF_ACCESS_AUD`, `CF_ACCESS_TEAM`. Keep bind addresses on loopback behind `cloudflared`.
+   - **LLM:** `GEMINI_API_KEY`, `CURATOR_MODE` (`SHADOW`), `CURATOR_MODEL` (`gemini-4-neon`), `CURATOR_THINKING` (`high`), `CURATOR_HAT_B_MODEL` (`gemini-4-hydrogen`), `CURATOR_HAT_B_THINKING` (`high`), `CURATOR_LLM_TIMEOUT` (`60.0` s).
+   - **Tiles & R2 archive:** `MCO_META_URL` (`https://mts2.mcore.xyz`), `CURATOR_TILES_PREFIX` (`map-tiles`), `S3_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY` / `S3_SECRET_KEY`, `CURATOR_R2_PREFIX` (`curator-recordings`), `CURATOR_R2_MIN_BYTES` (`8192`).
+   - **Map onboarding (`tools/extract_atlas.py`):** `MCO_BRIDGE_HOST`, `MCO_BRIDGE_PORT`, `MCO_BRIDGE_TOKEN`.
+5. **Manual Linux build (dev host):**
    ```bash
    Arma3Server/curator/ext/build_linux.sh
    ```

@@ -15,7 +15,6 @@ from typing import Any
 
 from atlas import bearing_str
 from world_model import (
-    ENEMY_SIDES,
     GroupState,
     JUMPINESS_DECAY_STEPS,
     JUMPINESS_ORDER,
@@ -98,6 +97,9 @@ class C2Engine:
         self._last_acoustic_relay_by_gid: dict[int, float] = {}
         self._last_isolated_log_by_gid: dict[int, float] = {}
         self._pending_blasts: dict[str, dict[str, Any]] = {}
+        self._blast_los_chunks: dict[str, int] = {}
+        self._reach_cache: dict[int, bool] = {}
+        self._reach_cache_key: tuple[int, float, float] = (-1, -1.0, -1.0)
         self.last_step_logs: list[dict[str, Any]] = []
         self.last_checkin_updates: list[dict[str, Any]] = []
 
@@ -112,6 +114,9 @@ class C2Engine:
         self._last_acoustic_relay_by_gid.clear()
         self._last_isolated_log_by_gid.clear()
         self._pending_blasts.clear()
+        self._blast_los_chunks.clear()
+        self._reach_cache.clear()
+        self._reach_cache_key = (-1, -1.0, -1.0)
         self.last_step_logs.clear()
         self.last_checkin_updates.clear()
         self._seq = 0
@@ -126,7 +131,7 @@ class C2Engine:
     def _has_sr_los(self, ga: GroupState, gb: GroupState) -> bool:
         pk = self._pair_key(ga.gid, gb.gid)
         dyn = self.wm.relay_los.get(pk)
-        if dyn is not None:
+        if dyn is not None and 0.0 <= (self.wm.mission_time - dyn[0]) <= 300.0:
             return dyn[1]
         if pk in self.wm.static_sr_los:
             return self.wm.static_sr_los[pk]
@@ -166,12 +171,23 @@ class C2Engine:
                 return True, "SR_clear" if clear else "SR_ridge"
         return False, "out_of_range"
 
+    def invalidate_reach_cache(self) -> None:
+        self._reach_cache.clear()
+        self._reach_cache_key = (-1, -1.0, -1.0)
+
     def group_can_reach_command(self, g: GroupState) -> bool:
         """BFS over comms graph: reaches LR node, or local SR cluster if faction has no LR."""
         if g.combat_effective <= 0 or is_looter_faction(g.faction):
             return False
         if g.radio_tier == "LR":
             return True
+
+        ckey = (self.wm.snapshot_id, self.wm.mission_time, self.wm.shout_range_m)
+        if ckey != self._reach_cache_key:
+            self._reach_cache.clear()
+            self._reach_cache_key = ckey
+        elif g.gid in self._reach_cache:
+            return self._reach_cache[g.gid]
 
         same_side = [
             o for o in self.wm.groups.values()
@@ -182,6 +198,7 @@ class C2Engine:
         visited: set[int] = {g.gid}
         q: collections.deque[GroupState] = collections.deque([g])
         reached_radio_peer = g.radio_tier == "SR"
+        result = False
         while q:
             cur = q.popleft()
             for o in same_side:
@@ -191,12 +208,18 @@ class C2Engine:
                 if not ok:
                     continue
                 if o.radio_tier == "LR":
-                    return True
+                    result = True
+                    break
                 if o.radio_tier == "SR":
                     reached_radio_peer = True
                 visited.add(o.gid)
                 q.append(o)
-        return (not has_same_fac_lr) and reached_radio_peer
+            if result:
+                break
+        if not result:
+            result = (not has_same_fac_lr) and reached_radio_peer
+        self._reach_cache[g.gid] = result
+        return result
 
     def can_receive_order(self, g: GroupState) -> bool:
         """Two-way C2: HQ can radio-order groups that hold an SR/LR radio and are reachable on the live comms graph."""
@@ -212,7 +235,7 @@ class C2Engine:
 
     def rebuild_comms_graph(self) -> None:
         links = []
-        enemies = [g for g in self.wm.groups.values() if g.side in ENEMY_SIDES and g.start_count > 0]
+        enemies = [g for g in self.wm.groups.values() if self.wm.is_enemy_side(g.side) and g.start_count > 0]
         for i in range(len(enemies)):
             ga = enemies[i]
             for j in range(i + 1, len(enemies)):
@@ -239,6 +262,7 @@ class C2Engine:
         delivered_now: list[CommanderIntelItem] = []
         self.last_step_logs = []
         self.last_checkin_updates = []
+        self.invalidate_reach_cache()
 
         # 1. Inspect signals (blasts, shots, OOB sweep)
         for sig in signals:
@@ -246,15 +270,27 @@ class C2Engine:
             if st == "oob_sweep_done":
                 self._scan_engine_perceptions(now)
                 self.rebuild_comms_graph()
+            elif st == "relay_los_ready":
+                self.invalidate_reach_cache()
             elif st == "blast":
                 bd = sig.get("data", {})
                 bid = str(bd.get("id", ""))
                 if bid:
-                    self._pending_blasts[bid] = {**bd, "t": now, "processed": False}
+                    exp_lc = int(bd.get("lc", -1))
+                    binfo = {**bd, "t": now, "processed": False, "lc": exp_lc}
+                    self._pending_blasts[bid] = binfo
+                    got_chunks = self._blast_los_chunks.get(bid, 0)
+                    if exp_lc == 0 or (exp_lc > 0 and got_chunks >= exp_lc) or (exp_lc < 0 and bid in self.wm.blast_los):
+                        self._process_blast(bid, binfo, now)
             elif st == "blast_los_ready":
                 bid = str(sig.get("blast_id", ""))
-                if bid in self._pending_blasts and not self._pending_blasts[bid]["processed"]:
-                    self._process_blast(bid, self._pending_blasts[bid], now)
+                if bid:
+                    self._blast_los_chunks[bid] = self._blast_los_chunks.get(bid, 0) + 1
+                    binfo = self._pending_blasts.get(bid)
+                    if binfo is not None and not binfo["processed"]:
+                        exp_lc = int(binfo.get("lc", -1))
+                        if exp_lc <= 0 or self._blast_los_chunks[bid] >= exp_lc:
+                            self._process_blast(bid, binfo, now)
             elif st == "shot":
                 self._process_shot(sig.get("data", {}), now)
 
@@ -311,6 +347,7 @@ class C2Engine:
                     if g in self.wm.groups and self.group_can_reach_command(self.wm.groups[g])
                 ]
                 if alive_with_comms:
+                    sc.hq_known = True
                     sc.last_checkin_ok = now
                     sc.missed_checkin_reported = False
                     self.last_checkin_updates.append({
@@ -334,7 +371,7 @@ class C2Engine:
                             for g in alive_with_comms
                         ],
                     })
-                elif not sc.missed_checkin_reported:
+                elif sc.hq_known and not sc.missed_checkin_reported:
                     sc.missed_checkin_reported = True
                     loc_txt = sc.name
                     item = CommanderIntelItem(
@@ -366,13 +403,14 @@ class C2Engine:
             for bid, binfo in list(self._pending_blasts.items()):
                 if binfo.get("processed") and (now - float(binfo.get("t", 0.0))) > 300.0:
                     self._pending_blasts.pop(bid, None)
+                    self._blast_los_chunks.pop(bid, None)
         self._decay_site_jumpiness(now)
         return delivered_now
 
     def _scan_engine_perceptions(self, now: float) -> None:
         """Start faction-tiered relay timers when Arma engine reports knowsAbout >= 1.5."""
         for g in self.wm.groups.values():
-            if g.side not in ENEMY_SIDES or g.combat_effective <= 0:
+            if not self.wm.is_enemy_side(g.side) or g.combat_effective <= 0:
                 continue
             confirmed = []
             for p in g.perceptions:
@@ -490,7 +528,7 @@ class C2Engine:
         best_dist = 99999.0
 
         for g in self.wm.groups.values():
-            if g.side not in ENEMY_SIDES or g.combat_effective <= 0:
+            if not self.wm.is_enemy_side(g.side) or g.combat_effective <= 0:
                 continue
             if not self.group_can_reach_command(g):
                 continue
@@ -545,7 +583,7 @@ class C2Engine:
 
         candidates: list[tuple[float, GroupState]] = []
         for g in self.wm.groups.values():
-            if g.side not in ENEMY_SIDES or g.combat_effective <= 0:
+            if not self.wm.is_enemy_side(g.side) or g.combat_effective <= 0:
                 continue
             d = math.hypot(g.pos[0] - spos[0], g.pos[1] - spos[1])
             if d > base_hear_r:

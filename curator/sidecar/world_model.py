@@ -47,6 +47,10 @@ def derive_epoch_seed(epoch: str, default: int = 1337) -> int:
 
 
 def perception_seen_age(p: dict[str, Any], now: float) -> float:
+    sat = p.get("seen_at")
+    if sat is not None:
+        sat_f = float(sat)
+        return -1.0 if sat_f < 0.0 else max(0.0, now - sat_f)
     age = p.get("seen_age")
     if age is not None:
         return float(age)
@@ -86,6 +90,7 @@ class PlayerState:
     group_id: str = ""
     team: str = "MAIN"
     direction: int = 0
+    spectator: bool = False
 
 
 @dataclass
@@ -128,6 +133,11 @@ class GroupState:
     site_id: str = ""
     perceptions: list[dict[str, Any]] = field(default_factory=list)
     last_order_time: float = -999.0
+    last_ordered_pos: list[float] | None = None
+    last_sweep_seen: int = -1
+    missed_sweeps: int = 0
+    last_obs_t: float = -1.0
+    explicit_eff: int | None = None
     origin: str = "mission"
     initial_duty: str = ""  # "PATROL" | "GARRISON" | "GUARD"
     in_combat_episode: bool = False
@@ -141,6 +151,8 @@ class GroupState:
 
     @property
     def combat_effective(self) -> int:
+        if self.explicit_eff is not None:
+            return max(0, min(self.count, self.explicit_eff))
         return max(0, self.count - self.unconscious - self.captives)
 
 
@@ -161,6 +173,7 @@ class SiteCluster:
     last_checkin_ok: float = 0.0
     last_alert_time: float = -999.0
     had_comms: bool = False
+    hq_known: bool = True
 
 
 class WorldModel:
@@ -175,6 +188,8 @@ class WorldModel:
         self.op_name: str = ""
         self.epoch: str = ""
         self.has_mco_op: bool = False
+        self.enemy_sides: set[str] = set(ENEMY_SIDES)
+        self.op_start_time: float = 0.0
         self.base_pos: list[float] = [0.0, 0.0]
         self.mission_time: float = 0.0
         self.snapshot_id: int = 0
@@ -219,6 +234,7 @@ class WorldModel:
         self.last_zeus_edit_time: float = -999.0
         self.first_stealth_hostile_event: bool = False
         self.scan_completed: bool = False
+        self._completed_sweeps: int = 0
 
     def reset_for_op(self, seed: int | None = None, epoch: str = "") -> None:
         if seed is not None:
@@ -252,7 +268,13 @@ class WorldModel:
         self._last_iso_check = 0.0
         self.scripted_qrf_waves_seen = 0
         self.shout_range_m = 60.0
+        self.enemy_sides = set(ENEMY_SIDES)
+        self.op_start_time = 0.0
         self.scan_completed = False
+        self._completed_sweeps = 0
+
+    def is_enemy_side(self, sd: str) -> bool:
+        return sd in self.enemy_sides
 
     def _classify_radio(self, g: GroupState) -> str:
         """Hardware-first + role/faction-tier radio classification (per Milestone 0)."""
@@ -308,15 +330,17 @@ class WorldModel:
                 g.scripted_qrf_active = False
             else:
                 return "SCRIPTED_QRF"
+        if g.veh_cat in ("AIR_SENSOR", "UAV_SENSOR"):
+            return "LOCKED"
         if g.lambs_tactic == "taskPatrol" or g.waypoints >= 3:
             return "SCREEN_PATROL"
         return "MOBILE_RESERVE"
 
-    def rebuild_sites(self) -> None:
+    def rebuild_sites(self, baseline: bool = False) -> None:
         """Deterministically cluster enemy groups into tactical sites from raw roster."""
         prev_sites = dict(self.sites)
         enemy_grps = sorted(
-            [g for g in self.groups.values() if g.side in ENEMY_SIDES and g.start_count > 0],
+            [g for g in self.groups.values() if self.is_enemy_side(g.side) and g.start_count > 0],
             key=lambda x: x.gid,
         )
         clusters: list[list[GroupState]] = []
@@ -377,6 +401,7 @@ class WorldModel:
                     next_checkin=self.mission_time + phase,
                     last_checkin_ok=self.mission_time,
                     had_comms=any(m.radio_tier in ("SR", "LR") for m in cl),
+                    hq_known=(baseline and any(not m.is_dynamic_spawn for m in cl)) or (not self.scan_completed),
                 )
 
             sc.cohesion = compute_cohesion(sc.current_strength, sc.start_strength, tier)
@@ -435,6 +460,19 @@ class WorldModel:
             self.mission = str(pkt.get("mission", ""))
             self.op_name = str(pkt.get("opName", ""))
             self.has_mco_op = bool(pkt.get("has_mco_op", False))
+            if "enemy_sides" in pkt and isinstance(pkt["enemy_sides"], list):
+                es: set[str] = set()
+                for s_raw in pkt["enemy_sides"]:
+                    su = str(s_raw).upper()
+                    if su in ("GUER", "INDEP", "INDEPENDENT"):
+                        es.update(("GUER", "INDEP"))
+                    elif su:
+                        es.add(su)
+                self.enemy_sides = es
+            if "opStartTime" in meta:
+                self.op_start_time = float(meta.get("opStartTime", t))
+            elif not is_resync:
+                self.op_start_time = t
             bp = pkt.get("base_pos", [0, 0])
             self.base_pos = [float(bp[0]), float(bp[1])]
             self.date = pkt.get("date", self.date)
@@ -494,23 +532,27 @@ class WorldModel:
 
         elif kind == "scan_done":
             self.scan_completed = True
-            self.rebuild_sites()
+            self.rebuild_sites(baseline=True)
             self.snapshot_id += 1
             signals.append({"type": "scan_done", "resync": bool(pkt.get("resync", False)), "t": t})
 
         elif kind == "slice_a":
+            self.spectators = list(pkt.get("spec", []))
+            spec_names = set(self.spectators)
             seen_uids = set()
             for pd in pkt.get("p", []):
                 uid = str(pd.get("uid", pd.get("n", "")))
+                pname = str(pd.get("n", ""))
                 seen_uids.add(uid)
                 prev = self.players.get(uid)
                 ca = bool(pd.get("ca", False))
                 ca_since = None
                 if ca:
                     ca_since = prev.cardiac_since if (prev and prev.cardiac_since is not None) else t
+                is_spec = bool(pd.get("spc", False)) or (pname in spec_names)
                 self.players[uid] = PlayerState(
                     uid=uid,
-                    name=str(pd.get("n", "")),
+                    name=pname,
                     pos=[float(v) for v in pd.get("p", [0, 0, 0])],
                     alive=bool(pd.get("a", True)),
                     unconscious=bool(pd.get("u", False)),
@@ -531,11 +573,11 @@ class WorldModel:
                     group_id=str(pd.get("grp", "")),
                     team=str(pd.get("tm", "MAIN") or "MAIN"),
                     direction=int(pd.get("dir", 0)),
+                    spectator=is_spec,
                 )
             for gone in list(self.players.keys()):
                 if gone not in seen_uids:
                     del self.players[gone]
-            self.spectators = list(pkt.get("spec", []))
             self.fobs = list(pkt.get("fobs", []))
             self.rally_points = list(pkt.get("rps", []))
             self._update_isolation_clock(t)
@@ -545,6 +587,25 @@ class WorldModel:
             for gd in pkt.get("g", []):
                 self._upsert_group(gd, from_scan=False)
             if pkt.get("fin", False):
+                # Reap groups absent from 2 consecutive complete sweeps (deleted/auto-deleted or lost n=0 tombstone)
+                cur_sw = self._completed_sweeps
+                self._completed_sweeps += 1
+                for g in self.groups.values():
+                    if g.confirmed and g.count > 0:
+                        if g.last_sweep_seen < cur_sw:
+                            g.missed_sweeps += 1
+                            if g.missed_sweeps >= 2:
+                                g.count = 0
+                                g.unconscious = 0
+                                g.captives = 0
+                                g.explicit_eff = 0
+                                g.perceptions = []
+                                g.units = []
+                                touched_at = self.zeus_touched_gids.get(g.gid)
+                                if g.origin in ("ambient_spawn", "zeus") or (touched_at is not None and (t - touched_at) < 900.0):
+                                    g.start_count = 0
+                        else:
+                            g.missed_sweeps = 0
                 self.rebuild_sites()
                 self.snapshot_id += 1
                 signals.append({"type": "oob_sweep_done", "t": t})
@@ -597,17 +658,35 @@ class WorldModel:
                         self.zeus_touched_gids[zgid] = et
                     signals.append({"type": "zeus_edit", "data": ed, "t": et})
                 elif ek == "unit_killed":
-                    if ed.get("k_player") and ed.get("side") in ("EAST", "GUER", "INDEP"):
+                    if ed.get("k_player") and self.is_enemy_side(str(ed.get("side", ""))):
                         self.first_stealth_hostile_event = True
                     kgid = int(ed.get("gid", -1))
                     kg = self.groups.get(kgid)
-                    if kg is not None and kg.side in ("EAST", "GUER", "INDEP"):
-                        self._mark_combat_activity(kg, et, casualty=True)
+                    if kg is not None and not ed.get("player"):
+                        if kg.count > 0 and et > kg.last_obs_t:
+                            kg.count = max(0, kg.count - 1)
+                            if kg.explicit_eff is not None:
+                                dec = 0 if ed.get("uc") else 1
+                                kg.explicit_eff = max(0, min(kg.count, kg.explicit_eff - dec))
+                            if kg.count == 0:
+                                kg.unconscious = 0
+                                kg.captives = 0
+                                kg.perceptions = []
+                                kg.units = []
+                        if self.is_enemy_side(kg.side):
+                            self._mark_combat_activity(kg, et, casualty=True)
                     self.recent_kills.append({"t": et, **ed})
                     if len(self.recent_kills) > 30:
                         self.recent_kills.pop(0)
                     signals.append({"type": "unit_killed", "data": ed, "t": et})
                 elif ek == "civ_killed":
+                    cgid = int(ed.get("gid", -1))
+                    cg = self.groups.get(cgid)
+                    if cg is not None and cg.count > 0 and et > cg.last_obs_t:
+                        cg.count = max(0, cg.count - 1)
+                        if cg.explicit_eff is not None:
+                            dec = 0 if ed.get("uc") else 1
+                            cg.explicit_eff = max(0, min(cg.count, cg.explicit_eff - dec))
                     self.recent_kills.append({"t": et, "civ": True, **ed})
                     if len(self.recent_kills) > 30:
                         self.recent_kills.pop(0)
@@ -625,7 +704,7 @@ class WorldModel:
                 elif ek == "shot":
                     sgid = int(ed.get("gid", -1))
                     sg = self.groups.get(sgid)
-                    if sg is not None and sg.side in ("EAST", "GUER", "INDEP"):
+                    if sg is not None and self.is_enemy_side(sg.side):
                         self._mark_combat_activity(sg, et, casualty=False)
                     signals.append({"type": "shot", "data": ed, "t": et})
                 elif ek == "ace_uncon":
@@ -711,8 +790,13 @@ class WorldModel:
             if existing is not None:
                 existing.count = 0
                 existing.unconscious = 0
+                existing.captives = 0
+                existing.explicit_eff = 0
                 existing.perceptions = []
                 existing.units = []
+                existing.last_sweep_seen = self._completed_sweeps
+                existing.missed_sweeps = 0
+                existing.last_obs_t = self.mission_time
             return
 
         sd = str(gd.get("sd", "EAST"))
@@ -724,11 +808,16 @@ class WorldModel:
             tier, fcoef = self.catalog.faction_tier(fac, live_fcoef)
         pos = [float(v) for v in gd.get("p", [0, 0, 0])]
         veh_cls = str(gd.get("vc", ""))
-        veh_cat = self.catalog.vehicle_category(veh_cls)
+        veh_cat = self.catalog.vehicle_category(veh_cls) or str(gd.get("vk", ""))
 
         orig = str(gd.get("orig") or (existing.origin if existing is not None else "mission"))
         if existing is None:
-            is_dyn = (not from_scan) and self.scan_completed and sd in ("EAST", "GUER", "INDEP")
+            is_dyn = (
+                (not from_scan)
+                and self.scan_completed
+                and (self.mission_time - self.op_start_time) > 90.0
+                and self.is_enemy_side(sd)
+            )
             is_scripted_qrf = is_dyn and (orig == "mission")
             if is_scripted_qrf:
                 self.scripted_qrf_waves_seen += 1
@@ -747,10 +836,15 @@ class WorldModel:
                 scripted_qrf_active=bool(gd.get("qt", is_scripted_qrf)),
                 origin=orig,
                 confirmed=True,
+                last_sweep_seen=-1 if from_scan else self._completed_sweeps,
             )
             self.groups[gid] = existing
 
         existing.confirmed = True
+        existing.last_obs_t = self.mission_time
+        if not from_scan:
+            existing.last_sweep_seen = self._completed_sweeps
+            existing.missed_sweeps = 0
         existing.side = sd
         if fac:
             existing.faction = fac
@@ -758,6 +852,7 @@ class WorldModel:
         existing.count = cnt
         existing.unconscious = int(gd.get("uc", existing.unconscious))
         existing.captives = int(gd.get("cap", existing.captives))
+        existing.explicit_eff = int(gd["eff"]) if "eff" in gd else None
         existing.pos = pos
         if "dir" in gd:
             existing.direction = int(gd["dir"])
@@ -806,7 +901,9 @@ class WorldModel:
                     "pos_asl": [float(v) for v in row[5]],
                 }
                 if len(row) >= 7:
-                    p_entry["seen_age"] = float(row[6])
+                    sa = float(row[6])
+                    p_entry["seen_age"] = sa
+                    p_entry["seen_at"] = (self.mission_time - sa) if sa >= 0.0 else -1.0
                 if len(row) >= 8 and row[7]:
                     p_entry["veh_cls"] = str(row[7])
                 perceps.append(p_entry)
@@ -814,7 +911,7 @@ class WorldModel:
 
         existing.radio_tier = self._classify_radio(existing)
         existing.role = self._classify_role(existing)
-        if not existing.initial_duty and existing.side in ("EAST", "GUER", "INDEP"):
+        if not existing.initial_duty and self.is_enemy_side(existing.side):
             lt_l = existing.lambs_tactic.lower()
             ut_l = existing.lambs_task.lower()
             if existing.role == "SCREEN_PATROL" or "patrol" in lt_l:
@@ -824,7 +921,7 @@ class WorldModel:
             else:
                 existing.initial_duty = "GUARD"
 
-        if existing.side in ("EAST", "GUER", "INDEP") and existing.combat_effective > 0:
+        if self.is_enemy_side(existing.side) and existing.combat_effective > 0:
             now = self.mission_time
             active_percep = [
                 p for p in existing.perceptions
@@ -837,7 +934,7 @@ class WorldModel:
                     if tp and len(tp) >= 2:
                         min_d = min(min_d, math.hypot(existing.pos[0] - tp[0], existing.pos[1] - tp[1]))
                 self._mark_combat_activity(existing, now, casualty=False, contact_dist=min_d)
-            elif existing.behaviour == "COMBAT" and not existing.in_combat_episode:
+            elif existing.behaviour == "COMBAT" and not existing.in_combat_episode and (now - existing.last_stand_down) >= 600.0:
                 self._mark_combat_activity(existing, now, casualty=False)
 
     def _mark_combat_activity(
@@ -891,7 +988,7 @@ class WorldModel:
         now = self.mission_time
         due: list[dict[str, Any]] = []
         for g in self.groups.values():
-            if g.side not in ("EAST", "GUER", "INDEP") or g.combat_effective <= 0:
+            if not self.is_enemy_side(g.side) or g.combat_effective <= 0:
                 continue
             if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
                 continue
@@ -909,6 +1006,8 @@ class WorldModel:
             ):
                 continue
             delay_s, intensity = self.compute_stand_down_delay(g)
+            if (now - g.last_order_time) < delay_s:
+                continue
             quiet_s = now - g.last_combat_activity
             if quiet_s < delay_s:
                 continue
@@ -916,11 +1015,12 @@ class WorldModel:
             g.in_combat_episode = False
             g.last_stand_down = now
             if g.behaviour == "COMBAT" or g.lambs_tactic in ("Contact!", "taskHunt", "taskAssault", "taskCreep"):
+                hp = g.last_ordered_pos if (g.last_ordered_pos and len(g.last_ordered_pos) >= 2) else g.start_pos
                 due.append({
                     "kind": "stand_down_group",
                     "group_id": g.gid,
                     "duty": g.initial_duty or "GARRISON",
-                    "home_pos": [round(g.start_pos[0]), round(g.start_pos[1])],
+                    "home_pos": [round(hp[0]), round(hp[1])],
                     "intensity": intensity,
                     "quiet_s": round(quiet_s),
                     "delay_s": round(delay_s),
@@ -936,7 +1036,7 @@ class WorldModel:
             self.isolation_seconds = max(0.0, self.isolation_seconds - dt * 2.0)
 
     def squad_centroid(self) -> list[float] | None:
-        alive_p = [p for p in self.players.values() if p.alive]
+        alive_p = [p for p in self.players.values() if p.alive and not p.spectator]
         if not alive_p:
             return None
         cx = sum(p.pos[0] for p in alive_p) / len(alive_p)
@@ -958,20 +1058,21 @@ class WorldModel:
             return 0.0
         best = 99999.0
         for g in self.groups.values():
-            if g.side in ("EAST", "GUER", "INDEP") and g.combat_effective > 0:
+            if self.is_enemy_side(g.side) and g.combat_effective > 0:
                 d = math.hypot(g.pos[0] - c[0], g.pos[1] - c[1])
                 if d < best:
                     best = d
         return best
 
     def ace_medical_summary(self) -> dict[str, Any]:
-        total = max(1, len(self.players) + len(self.spectators))
-        uncon = sum(1 for p in self.players.values() if p.alive and p.unconscious)
-        cardiac = sum(1 for p in self.players.values() if p.alive and p.cardiac_arrest)
-        bleeding = sum(1 for p in self.players.values() if p.alive and p.bleeding > 0.01)
-        limping = sum(1 for p in self.players.values() if p.alive and p.limping)
-        specs = len(self.spectators)
-        medics = [p for p in self.players.values() if p.medic_class > 0]
+        active_p = [p for p in self.players.values() if not p.spectator]
+        specs = max(len(self.spectators), sum(1 for p in self.players.values() if p.spectator))
+        total = max(1, len(active_p) + specs)
+        uncon = sum(1 for p in active_p if p.alive and p.unconscious)
+        cardiac = sum(1 for p in active_p if p.alive and p.cardiac_arrest)
+        bleeding = sum(1 for p in active_p if p.alive and p.bleeding > 0.01)
+        limping = sum(1 for p in active_p if p.alive and p.limping)
+        medics = [p for p in active_p if p.medic_class > 0]
         medic_down = bool(medics) and all((not m.alive) or m.unconscious for m in medics)
         ineffective_ratio = (uncon + specs) / total
 
@@ -987,7 +1088,7 @@ class WorldModel:
         return {
             "band": band,
             "total": total,
-            "alive": sum(1 for p in self.players.values() if p.alive),
+            "alive": sum(1 for p in active_p if p.alive),
             "unconscious": uncon,
             "cardiac_arrest": cardiac,
             "bleeding": bleeding,
@@ -997,8 +1098,8 @@ class WorldModel:
         }
 
     def enemy_loss_ratio(self) -> float:
-        start = sum(g.start_count for g in self.groups.values() if g.side in ("EAST", "GUER", "INDEP"))
-        cur = sum(g.combat_effective for g in self.groups.values() if g.side in ("EAST", "GUER", "INDEP"))
+        start = sum(g.start_count for g in self.groups.values() if self.is_enemy_side(g.side))
+        cur = sum(g.combat_effective for g in self.groups.values() if self.is_enemy_side(g.side))
         if start <= 0:
             return 0.0
         return max(0.0, min(1.0, 1.0 - (cur / start)))

@@ -86,7 +86,7 @@ class TestCuratorRemediation(unittest.TestCase):
         llm = GeminiCuratorClient(dry_mock=True)
 
         def run_scenario(perturb: bool) -> tuple[str, str]:
-            pipe = CuratorPipeline(self.catalog, seed=777, mode="SHADOW")
+            pipe = CuratorPipeline(self.catalog, seed=777, mode="ASSISTANT")
             pipe.reset_for_epoch("ep_fow_1", world="Altis", seed=777)
             for pkt in _make_base_packets("ep_fow_1"):
                 pipe.step(pkt, llm)
@@ -126,6 +126,12 @@ class TestCuratorRemediation(unittest.TestCase):
                     ],
                 }, llm)
 
+            # Materialize a rejected Hat A proposal targeting G1 (order_no_comms vs group_dead_or_missing) — MUST NOT leak into recent_history!
+            pipe.materialize_proposals(
+                "A",
+                {"rationale": "Shift G1", "actions": [{"kind": "task_maneuver_group", "group_id": 1, "order": "patrol_shift", "pos": [7200, 16450]}]},
+                30, llm, snap_id=pipe.wm.snapshot_id, t_snap=191.0, fsm_st=pipe.fsm.state, dist_intel=[], gt="",
+            )
             payload = pipe.build_hat_a_payload(llm)
             # Strip snapshot_id (which increments per slice_a/b packet); check ALL tactical content bytes!
             payload.pop("snapshot_id", None)
@@ -1091,6 +1097,457 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(merged["layers"], ["sat", "topo"])
         self.assertEqual(merged["maxZoom"], 6)
         self.assertEqual(merged["layerExts"], {"sat": "jpg", "topo": "webp"})
+
+    def test_19_sidecar_restart_cseq_recording_assistant_and_sse(self) -> None:
+        """Verify sidecar-restart _cseq fast-forward, first-packet epoch adoption, Assistant replay audit link, PAUSED guard, and SSE drop-oldest."""
+        import queue as q_mod
+        import tempfile
+        from server import build_replay_frames
+
+        with tempfile.TemporaryDirectory() as td:
+            app = CuratorApp(mode="ASSISTANT", dry_mock=True, allow_unauthenticated=True)
+            app.recorder.out_dir = Path(td)
+            app.recorder.auto_upload = False
+
+            # 1. Sidecar restart: extension sends high X-Curator-Ack: 500 -> resync MUST get _cseq > 500 and NOT be popped!
+            nd = app.handle_heartbeat({"ext": "0.3.0"}, ack_cseq=500)
+            cmds = [json.loads(ln) for ln in nd.strip().splitlines() if ln.strip()]
+            self.assertEqual(len(cmds), 1)
+            self.assertEqual(cmds[0]["op"], "resync")
+            self.assertGreater(cmds[0]["_cseq"], 500)
+            resync_seq = cmds[0]["_cseq"]
+            # Still retained until extension acks resync_seq
+            nd_retry = app.handle_heartbeat({"ext": "0.3.0"}, ack_cseq=500)
+            self.assertIn(f'"_cseq":{resync_seq}', nd_retry)
+            self.assertEqual(app.handle_heartbeat({"ext": "0.3.0"}, ack_cseq=resync_seq), "")
+
+            # 2. First buffered slice_a (players OUTSIDE base) adopts epoch, holds awaiting_resync, and resync infers ACTIVE_CONTACT
+            app.handle_ingest({"k": "slice_a", "t": 200.0, "ep": "ep_restart_19", "p": [{"uid": "p1", "n": "Ozan", "p": [12000, 14000, 40], "a": True}]}, ext_seq=50, ack_cseq=resync_seq)
+            self.assertEqual(app.wm.epoch, "ep_restart_19")
+            self.assertEqual(app.recorder.epoch, "ep_restart_19")
+            self.assertTrue(app.fsm.awaiting_resync)
+            rec_path = app.recorder.path
+            assert rec_path is not None
+            app.handle_ingest({
+                "k": "scan_meta", "t": 201.0, "ep": "ep_restart_19", "resync": True,
+                "world": "Altis", "worldSize": 30720, "mission": "M", "opName": "RestartOp",
+                "has_mco_op": True, "base_pos": [14000, 16000],
+                "meta": {"epoch": "ep_restart_19", "opStartTime": 100.0, "roster": {}},
+            }, ext_seq=51, ack_cseq=resync_seq)
+            self.assertTrue(app.fsm.awaiting_resync)
+            app.handle_ingest({
+                "k": "scan_groups", "t": 202.0, "ep": "ep_restart_19",
+                "g": [
+                    {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [12500, 14000, 40], "b": "AWARE", "srr": True, "lrp": True, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "k": [["Ozan", 3.0, True, 200.0, 5.0, [12000, 14000, 40], 2.0]]},
+                    {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [12800, 14200, 40], "b": "AWARE", "srr": True, "lrp": True, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "k": []},
+                ],
+            }, ext_seq=52, ack_cseq=resync_seq)
+            app.handle_ingest({"k": "scan_done", "t": 203.0, "ep": "ep_restart_19", "resync": True}, ext_seq=53, ack_cseq=resync_seq)
+            self.assertFalse(app.fsm.awaiting_resync)
+            self.assertEqual(app.fsm.state, "ACTIVE_CONTACT")
+            self.assertEqual(app.recorder.path, rec_path)
+            self.assertEqual(len(list(Path(td).glob("*.jsonl"))), 1)
+
+            # 2b. Ingest-first cold boot (no prior heartbeat) on non-Altis world requests resync immediately & updates replay world via session_update
+            app2 = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+            app2.recorder.out_dir = Path(td)
+            app2.recorder.auto_upload = False
+            nd_ing = app2.handle_ingest({"k": "slice_a", "t": 300.0, "ep": "ep_ing_first", "p": [{"uid": "p1", "n": "Ozan", "p": [5000, 5000, 20], "a": True}]}, ext_seq=10, ack_cseq=900)
+            ing_cmds = [json.loads(ln) for ln in nd_ing.strip().splitlines() if ln.strip()]
+            self.assertEqual(len(ing_cmds), 1)
+            self.assertEqual(ing_cmds[0]["op"], "resync")
+            self.assertGreater(ing_cmds[0]["_cseq"], 900)
+            self.assertTrue(app2.fsm.awaiting_resync)
+            app2_path = app2.recorder.path
+            assert app2_path is not None
+            app2.handle_ingest({
+                "k": "scan_meta", "t": 301.0, "ep": "ep_ing_first", "resync": True,
+                "world": "Malden", "worldSize": 12800, "mission": "M", "opName": "MaldenOp",
+                "has_mco_op": True, "base_pos": [1000, 1000],
+                "meta": {"epoch": "ep_ing_first", "opStartTime": 100.0, "roster": {}},
+            }, ext_seq=11, ack_cseq=ing_cmds[0]["_cseq"])
+            app2.handle_ingest({"k": "scan_done", "t": 302.0, "ep": "ep_ing_first", "resync": True}, ext_seq=12, ack_cseq=ing_cmds[0]["_cseq"])
+            self.assertFalse(app2.fsm.awaiting_resync)
+            self.assertEqual(app2.fsm.state, "LIVING_WORLD")
+            app2.recorder.close(wait_upload=False)
+            rep2 = build_replay_frames(app2_path, app2.catalog)
+            self.assertEqual(rep2["world"], "Malden")
+
+            # 3. Assistant approval blocked when PAUSED, succeeds in ASSISTANT, and links action_id -> sqf_audit in build_replay_frames
+            created = app.pipeline.materialize_proposals(
+                "A",
+                {"rationale": "Probe ridge", "actions": [{"kind": "dispatch_investigate", "group_id": 3, "pos": [12600, 14000], "mode": "cautious_probe"}]},
+                50, app.llm, snap_id=app.wm.snapshot_id, t_snap=203.0, fsm_st="ACTIVE_CONTACT", dist_intel=[], gt="",
+            )
+            pr = created[0]
+            app.recorder.write("proposal", 203.0, {"proposal": json.loads(json.dumps(pr.__dict__)), "prompt": {}, "response": {}, "usage": {}})
+            app.fsm.mode = "PAUSED"
+            ok_p, rsn_p = app.decide_proposal(pr.proposal_id, True, "ozan")
+            self.assertFalse(ok_p)
+            self.assertEqual(rsn_p, "paused")
+            app.fsm.mode = "ASSISTANT"
+            ok_a, rsn_a = app.decide_proposal(pr.proposal_id, True, "ozan")
+            self.assertTrue(ok_a, rsn_a)
+            self.assertTrue(pr.action_id)
+            app.handle_ingest({"k": "action_audit", "t": 205.0, "ep": "ep_restart_19", "action_id": pr.action_id, "snapshot_id": pr.snapshot_id, "kind": "dispatch_investigate", "ok": True, "reason": "investigate_cautious_probe"}, ext_seq=54, ack_cseq=resync_seq)
+            app.recorder.close(wait_upload=False)
+
+            rep = build_replay_frames(rec_path, app.catalog)
+            last_props = rep["frames"][-1]["proposals"]
+            linked = next(p for p in last_props if p["proposal_id"] == pr.proposal_id)
+            self.assertEqual(linked["action_id"], pr.action_id)
+            self.assertEqual(linked["status"], "executed")
+            self.assertEqual(linked["sqf_audit"], "ok:investigate_cautious_probe")
+
+            # 4. Slow SSE client drops oldest instead of getting evicted
+            slow_q: q_mod.Queue[str] = q_mod.Queue(maxsize=2)
+            app.sse_clients.append(slow_q)
+            app.broadcast_sse("state", {"seq": 1})
+            app.broadcast_sse("state", {"seq": 2})
+            app.broadcast_sse("state", {"seq": 3})
+            self.assertIn(slow_q, app.sse_clients)
+            items = [slow_q.get_nowait(), slow_q.get_nowait()]
+            self.assertIn('"seq":3', items[-1])
+
+    def test_20_auto_single_response_budget_audit_ttl_and_relay_source(self) -> None:
+        """Verify AUTO single-response budget/duplicate/cap guards, relay source_gid propagation, and lost-audit TTL rollback."""
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app._llm_busy = True  # keep deterministic; no background mock turn racing the assertions
+        for pkt in _make_base_packets("ep_auto20"):
+            app.handle_ingest(pkt)
+        # Upgrade G1 to LR and give visual contact near G1/G2/G3 (within 2 km sector leash)
+        app.handle_ingest({
+            "k": "slice_b", "t": 160.0, "ep": "ep_auto20", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7141, 16428, 80], "b": "AWARE", "lrp": True, "srr": True, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "k": [["Ozan", 3.5, True, 158.0, 2.0, [7400, 16500, 80], 2.0]]},
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7600, 16700, 80], "b": "AWARE", "lrp": True, "srr": True, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "k": []},
+                {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [8100, 17000, 80], "b": "AWARE", "lrp": True, "srr": True, "ldr": "I_G_Soldier_SL_F", "rnk": "SERGEANT", "k": []},
+            ],
+        })
+        app.handle_ingest({"k": "slice_c", "t": 250.0, "ep": "ep_auto20", "fps": 50, "ai": 12})
+        self.assertGreaterEqual(len(app.c2.commander_inbox), 1)
+        intel = app.c2.commander_inbox[-1]
+
+        # 1. relay_radio_intel from rebroadcaster G2 != intel.source_gid (G1) stamps source_gid=1
+        rel_act = {"kind": "relay_radio_intel", "from_group": 2, "to_group": 3, "intel_id": intel.intel_id}
+        ok_r, rsn_r = app.fsm.validate_action("A", rel_act, app.wm.snapshot_id)
+        self.assertTrue(ok_r, rsn_r)
+        self.assertEqual(rel_act["source_gid"], intel.source_gid)
+
+        # 2. AUTO single-response with 1 prior maneuver + 3 proposed actions -> capped at 2, only 1 executed
+        app.fsm.maneuver_times = [240.0]
+        created = app.pipeline.materialize_proposals(
+            "A",
+            {
+                "rationale": "Over-budget batch",
+                "actions": [
+                    {"kind": "task_maneuver_group", "group_id": 2, "order": "creep_flank", "pos": [7400, 16500]},
+                    {"kind": "dispatch_investigate", "group_id": 2, "pos": [7400, 16500], "mode": "cautious_probe"},
+                    {"kind": "task_maneuver_group", "group_id": 3, "order": "patrol_shift", "pos": [7900, 16800]},
+                ],
+            },
+            40, app.llm, snap_id=app.wm.snapshot_id, t_snap=250.0, fsm_st="ACTIVE_CONTACT", dist_intel=[], gt="",
+        )
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0].status, "executed")
+        self.assertEqual(created[1].status, "rejected")
+        self.assertEqual(created[1].guardrail_reason, "duplicate_group_in_response")
+
+        # Also check distinct groups exceeding budget within same response
+        created2 = app.pipeline.materialize_proposals(
+            "A",
+            {
+                "rationale": "Two distinct maneuvers when 1/2 already used",
+                "actions": [
+                    {"kind": "task_maneuver_group", "group_id": 2, "order": "creep_flank", "pos": [7400, 16500]},
+                    {"kind": "task_maneuver_group", "group_id": 3, "order": "patrol_shift", "pos": [7900, 16800]},
+                ],
+            },
+            40, app.llm, snap_id=app.wm.snapshot_id, t_snap=250.0, fsm_st="ACTIVE_CONTACT", dist_intel=[], gt="",
+        )
+        self.assertEqual(created2[0].status, "executed")
+        self.assertEqual(created2[1].status, "rejected")
+        self.assertEqual(created2[1].guardrail_reason, "maneuver_budget_5m_exceeded")
+
+        # 3. Lost SQF audit TTL rolls back maneuver_times, ordered_pos, and ambient_spawns_used
+        app.fsm.maneuver_times.clear()
+        aid = app._dispatch_action_locked({"kind": "task_maneuver_group", "group_id": 2, "order": "creep_flank", "pos": [7400, 16500]}, app.wm.snapshot_id, 250.0, max_age=65)
+        app.fsm.proposals[-1].action_id = aid
+        app.fsm.proposals[-1].status = "executed"
+        amb_aid = app._dispatch_action_locked({"kind": "spawn_ambient_world", "spawn_kind": "enemy_scout_pair", "from_pos": [5000, 5000], "to_pos": [6000, 5000]}, app.wm.snapshot_id, 250.0, max_age=65)
+        self.assertEqual(len(app.fsm.maneuver_times), 1)
+        self.assertEqual(app.wm.ambient_spawns_used, 1)
+        self.assertIsNotNone(app.picture.groups[2].ordered_pos)
+        app.handle_ingest({"k": "slice_c", "t": 360.0, "ep": "ep_auto20", "fps": 50, "ai": 12})
+        self.assertEqual(len(app.fsm.maneuver_times), 0)
+        self.assertEqual(app.wm.ambient_spawns_used, 0)
+        self.assertIsNone(app.picture.groups[2].ordered_pos)
+        self.assertEqual(app.fsm.proposals[-1].sqf_audit, "err:audit_lost")
+        self.assertNotIn(amb_aid, app.fsm._action_meta)
+
+    def test_21_ghost_reaping_late_sites_and_resync_guard(self) -> None:
+        """Verify deleted/auto-deleted ghost reaping, post-scan site creation without FOW missed_checkin leak, and mid-op resync stability."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=21, mode="SHADOW")
+        for pkt in _make_base_packets("ep_ghost21"):
+            pipe.step(pkt, llm)
+
+        # 0. Baseline scan sites start with hq_known=True so silent wipe before first check-in still surfaces missed_checkin
+        sc2 = pipe.wm.sites["site_2"]
+        self.assertTrue(sc2.hq_known)
+
+        # 1. unit_killed immediately decrements group count; stale kill event (et <= last_obs_t) does NOT double-decrement
+        pipe.step({"k": "events", "t": 110.0, "ep": "ep_ghost21", "ev": [{"e": "unit_killed", "t": 110.0, "d": {"gid": 1, "side": "GUER", "player": False, "k_player": True, "pos": [12500, 14000, 40]}}]}, llm)
+        self.assertEqual(pipe.wm.groups[1].count, 3)
+        # Sweep 1 includes G1 only (G2 missed 1 sweep -> still alive); stale kill from t=139 after slice_b at t=140 must not double-decrement!
+        pipe.step({"k": "slice_b", "t": 140.0, "ep": "ep_ghost21", "sw": 1, "fin": True, "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []}]}, llm)
+        pipe.step({"k": "events", "t": 141.0, "ep": "ep_ghost21", "ev": [{"e": "unit_killed", "t": 139.0, "d": {"gid": 1, "side": "GUER", "player": False, "k_player": True, "pos": [12500, 14000, 40]}}]}, llm)
+        self.assertEqual(pipe.wm.groups[1].count, 3)
+        self.assertEqual(pipe.wm.groups[2].count, 4)
+        # Sweep 2 omits G2 again (2 missed sweeps -> reaped, and baseline site_2 surfaces missed_checkin!)
+        pipe.step({"k": "slice_b", "t": 170.0, "ep": "ep_ghost21", "sw": 2, "fin": True, "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []}]}, llm)
+        self.assertEqual(pipe.wm.groups[2].count, 0)
+        self.assertFalse(pipe.c2.group_can_reach_command(pipe.wm.groups[2]))
+        sc2.next_checkin = 171.0
+        res_base_wipe = pipe.step({"k": "slice_c", "t": 175.0, "ep": "ep_ghost21", "fps": 50, "ai": 3}, llm)
+        self.assertTrue(any(it.kind == "missed_checkin" and it.source_site == "site_2" for it in res_base_wipe["new_intel"]))
+
+        # 1b. Reaped ambient_spawn/zeus group clears start_count=0 so despawns don't inflate losses
+        pipe.step({"k": "slice_b", "t": 180.0, "ep": "ep_ghost21", "sw": 3, "fin": True, "g": [
+            {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []},
+            {"gid": 88, "sd": "GUER", "fac": "IND_G_F", "n": 2, "p": [5000, 19000, 40], "b": "AWARE", "orig": "ambient_spawn", "k": []},
+        ]}, llm)
+        pipe.step({"k": "slice_b", "t": 190.0, "ep": "ep_ghost21", "sw": 4, "fin": True, "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []}]}, llm)
+        pipe.step({"k": "slice_b", "t": 200.0, "ep": "ep_ghost21", "sw": 5, "fin": True, "g": [{"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []}]}, llm)
+        self.assertEqual(pipe.wm.groups[88].count, 0)
+        self.assertEqual(pipe.wm.groups[88].start_count, 0)
+
+        # 2. Post-scan QRF site: if killed before ever checking in -> MUST NOT emit missed_checkin FOW leak!
+        pipe.step({
+            "k": "slice_b", "t": 220.0, "ep": "ep_ghost21", "sw": 3, "fin": True,
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []},
+                {"gid": 99, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [6000, 18000, 50], "b": "AWARE", "srr": True, "lrp": False, "k": []},
+            ],
+        }, llm)
+        # Force G99's new site (site_99) to look dark before check-in
+        sc99 = pipe.wm.sites["site_99"]
+        self.assertFalse(sc99.hq_known)
+        sc99.had_comms = True
+        pipe.wm.groups[99].count = 0
+        sc99.next_checkin = 225.0
+        res_dark = pipe.step({"k": "slice_c", "t": 230.0, "ep": "ep_ghost21", "fps": 50, "ai": 3}, llm)
+        self.assertFalse(any(it.kind == "missed_checkin" and it.source_site == "site_99" for it in res_dark["new_intel"]))
+
+        # 3. Post-scan site WITH comms that checks in OK creates a BelievedSite in CommanderPicture
+        pipe.step({
+            "k": "slice_b", "t": 240.0, "ep": "ep_ghost21", "sw": 4, "fin": True,
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "lrp": True, "srr": True, "k": []},
+                {"gid": 100, "sd": "GUER", "fac": "IND_G_F", "n": 4, "p": [7000, 18000, 50], "b": "AWARE", "lrp": True, "srr": True, "k": []},
+            ],
+        }, llm)
+        self.assertIn("site_100", pipe.picture.sites)
+        self.assertTrue(pipe.wm.sites["site_100"].hq_known)
+
+        # 4. Same-epoch mid-op resync does NOT reset active FSM posture
+        pipe.fsm.state = "REORGANIZE"
+        pipe.fsm.last_hat_a_call = 230.0
+        res_rs = pipe.step({"k": "scan_done", "t": 250.0, "ep": "ep_ghost21", "resync": True}, llm)
+        self.assertEqual(pipe.fsm.state, "REORGANIZE")
+        self.assertEqual(res_rs["transitions"], [])
+
+    def test_22_non_homing_hat_b_ordnance_and_quantization(self) -> None:
+        """Verify spawn_ambient_world blocks homing to_pos/chord, Hat B quantizes event coords, and ordnance wakes Hat B."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=22, mode="SHADOW")
+        for pkt in _make_base_packets("ep_hb22"):
+            pipe.step(pkt, llm)
+        pipe.fsm.state = "LIVING_WORLD"
+        pipe.wm.isolation_seconds = 1000.0
+        pipe.wm.total_ai = 10
+        # Move enemies far away (>1.2 km) from player at (12000, 14000)
+        for g in pipe.wm.groups.values():
+            g.pos = [5000.0, 5000.0, 40.0]
+
+        # 1. to_pos right on player -> rejected
+        ok1, r1 = pipe.fsm.validate_action("B", {"kind": "spawn_ambient_world", "spawn_kind": "enemy_scout_pair", "from_pos": [10500, 14000], "to_pos": [12100, 14000]}, 1)
+        self.assertFalse(ok1)
+        self.assertEqual(r1, "spawn_homing_to_player")
+        # 2. chord passes straight over player at (12000, 14000) -> rejected
+        ok2, r2 = pipe.fsm.validate_action("B", {"kind": "spawn_ambient_world", "spawn_kind": "enemy_road_patrol", "from_pos": [11000, 14000], "to_pos": [13000, 14000]}, 1)
+        self.assertFalse(ok2)
+        self.assertEqual(r2, "spawn_homing_to_player")
+        # 3. genuinely non-homing lateral corridor (>650m endpoints, >350m chord clearance) -> allowed
+        ok3, r3 = pipe.fsm.validate_action("B", {"kind": "spawn_ambient_world", "spawn_kind": "enemy_scout_pair", "from_pos": [11000, 15000], "to_pos": [13000, 15000]}, 1)
+        self.assertTrue(ok3, r3)
+
+        # 4. Mortar ordnance near civilians wakes Hat B and recent_local_events quantizes coords to 500m
+        pipe.step({"k": "slice_b", "t": 150.0, "ep": "ep_hb22", "sw": 1, "fin": True, "g": [{"gid": 80, "sd": "CIV", "fac": "CIV_F", "n": 2, "p": [12123, 14234, 40], "b": "AWARE", "k": []}]}, llm)
+        res_ord = pipe.step({"k": "events", "t": 160.0, "ep": "ep_hb22", "ev": [{"e": "ordnance", "t": 160.0, "d": {"k": "mortar", "pos": [12137, 14261, 40], "by": "G3"}}]}, llm)
+        self.assertTrue(res_ord["wake_b"])
+        hb_payload = llm.build_hat_b_payload(pipe.wm, pipe.fsm)
+        self.assertTrue(any(e["e"] == "ordnance" and e["pos"] == [12000, 14500] for e in hb_payload["recent_local_events"]))
+
+    def test_23_perception_aging_live_fcoef_enemy_sides_and_spectators(self) -> None:
+        """Verify seen_age ages over time, live fcoef precedence + 0.95 LOW parity, dynamic enemy_sides, spectators, and vk/eff."""
+        from world_model import is_fresh_visual
+
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=23, mode="SHADOW")
+        # Live fcoef overrides catalog and aligns < 0.95 as LOW
+        self.assertEqual(self.catalog.faction_tier("OPF_F", 0.92)[0], "LOW")
+        self.assertEqual(self.catalog.faction_tier("IND_G_F", 1.15)[0], "HIGH")
+
+        # scan_meta with enemy_sides=["EAST"] -> GUER is allied, excluded from sites & orders
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_23", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "M", "opName": "AlliedGuer",
+            "has_mco_op": True, "enemy_sides": ["EAST"], "base_pos": [14000, 16000],
+            "meta": {"epoch": "ep_23", "opStartTime": 100.0, "roster": {}},
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_23",
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_F", "n": 4, "p": [12500, 14000, 40], "b": "AWARE", "srr": True, "lrp": True},
+                {"gid": 2, "sd": "EAST", "fac": "OPF_F", "n": 4, "eff": 3, "uc": 1, "cap": 1, "p": [12600, 14000, 40], "b": "AWARE", "vc": "Custom_Scope1_Mortar", "vk": "STATIC_MORTAR", "srr": True, "lrp": True},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_23", "resync": False}, llm)
+        self.assertEqual(len(pipe.wm.sites), 1)
+        self.assertEqual(pipe.wm.groups[2].role, "FIRE_SUPPORT")
+        self.assertEqual(pipe.wm.groups[2].combat_effective, 3)  # explicit eff avoids double-subtracting uc+cap
+        ok_ally, rsn_ally = pipe.fsm.validate_action("A", {"kind": "dispatch_investigate", "group_id": 1, "pos": [12550, 14000]}, 1)
+        self.assertFalse(ok_ally)
+        self.assertIn("invalid_target_side", rsn_ally)
+
+        # Perception seen_age ages between sweeps
+        pipe.step({
+            "k": "slice_b", "t": 200.0, "ep": "ep_23", "sw": 1, "fin": True,
+            "g": [{"gid": 2, "sd": "EAST", "fac": "OPF_F", "n": 4, "p": [12600, 14000, 40], "b": "AWARE", "srr": True, "lrp": True, "k": [["Ozan", 3.0, True, 198.0, 2.0, [12000, 14000, 40], 2.0]]}],
+        }, llm)
+        p_row = pipe.wm.groups[2].perceptions[0]
+        self.assertTrue(is_fresh_visual(p_row, 205.0, 30.0))
+        self.assertFalse(is_fresh_visual(p_row, 240.0, 30.0))
+
+        # ACE spectator player excluded from centroid and not double-counted in ace_medical_summary
+        pipe.step({
+            "k": "slice_a", "t": 210.0, "ep": "ep_23",
+            "p": [
+                {"uid": "p1", "n": "Ozan", "p": [10000, 10000, 40], "a": True, "spc": False},
+                {"uid": "p2", "n": "DeadSpec", "p": [14000, 16000, 40], "a": True, "spc": True},
+            ],
+            "spec": ["DeadSpec"],
+        }, llm)
+        self.assertEqual(pipe.wm.squad_centroid(), [10000.0, 10000.0, 40.0])
+        ace = pipe.wm.ace_medical_summary()
+        self.assertEqual(ace["total"], 2)
+        self.assertEqual(ace["alive"], 1)
+        self.assertEqual(ace["spectators"], 1)
+        self.assertEqual(ace["band"], "CRITICAL_CASUALTIES")
+
+    def test_24_guardrails_standdown_blast_order_atlas_ui_and_gz_replay(self) -> None:
+        """Verify vehicle cqb/garrison block, withdraw leash, multi-mortar pause guard, zeus_touched maneuver block, blast LOS ordering, atlas UI layers, and .jsonl.gz replay."""
+        import gzip
+        import tempfile
+
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=24, mode="SHADOW")
+        # Non-MCO_OP Eden mission: acoustic cue leaves STAGING -> ALERT_INVESTIGATING
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_24", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "EdenOp", "opName": "EdenOp",
+            "has_mco_op": False, "base_pos": [14000, 16000],
+            "meta": {"epoch": "ep_24", "opStartTime": 100.0, "roster": {}},
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_24",
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 3, "p": [12500, 14000, 40], "b": "AWARE", "vc": "CUP_I_MTLB_pk_SYNDIKAT", "lrp": True, "srr": True},
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 2, "p": [12600, 14000, 40], "b": "AWARE", "vc": "I_G_Mortar_01_F", "ma": 8, "lrp": True, "srr": True},
+                {"gid": 3, "sd": "GUER", "fac": "IND_G_F", "n": 2, "p": [12700, 14000, 40], "b": "AWARE", "vc": "I_G_Mortar_01_F", "ma": 8, "lrp": True, "srr": True},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_24", "resync": False}, llm)
+
+        # 1. Vehicle cqb_clear / defend_garrison rejected; withdraw leash enforced; immobilized crew CAN withdraw; multi-mortar pause requires group_id
+        ok_v, r_v = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 1, "order": "defend_garrison", "pos": [12600, 14000]}, 1)
+        self.assertFalse(ok_v)
+        self.assertEqual(r_v, "order_invalid_for_vehicle")
+        ok_w, r_w = pipe.fsm.validate_action("A", {"kind": "tactical_withdraw", "group_id": 1, "pos": [19000, 14000]}, 1)
+        self.assertFalse(ok_w)
+        self.assertIn("sector_leash_exceeded", r_w)
+        pipe.wm.groups[1].veh_can_move = False
+        ok_wi, r_wi = pipe.fsm.validate_action("A", {"kind": "tactical_withdraw", "group_id": 1, "pos": [12700, 14000]}, 1)
+        self.assertTrue(ok_wi, r_wi)
+        pipe.wm.groups[1].veh_can_move = True
+        ok_mp, r_mp = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "pause"}, 1)
+        self.assertFalse(ok_mp)
+        self.assertEqual(r_mp, "mortar_group_required")
+        # Live fcoef=-1 sentinel falls back to catalog (IND_G_F -> LOW), not 1.0 NORM
+        self.assertEqual(self.catalog.faction_tier("IND_G_F", -1)[0], "LOW")
+        # Offensive/investigate orders do NOT overwrite last_ordered_pos; patrol_shift/withdraw DO; late OK re-applies expired budget
+        pipe.wm.groups[1].last_ordered_pos = None
+        pipe.fsm.record_dispatched("act_inv", {"kind": "dispatch_investigate", "group_id": 1, "pos": [12800, 14000]}, 105.0, max_age=65.0)
+        self.assertIsNone(pipe.wm.groups[1].last_ordered_pos)
+        pipe.fsm.sweep_stale_actions(210.0)
+        self.assertEqual(len(pipe.fsm.maneuver_times), 0)
+        pipe.fsm.ack_action_ok("act_inv")
+        self.assertEqual(len(pipe.fsm.maneuver_times), 1)
+        pipe.fsm.maneuver_times.clear()
+        pipe.fsm.record_dispatched("act_wd", {"kind": "tactical_withdraw", "group_id": 1, "pos": [12900, 14200]}, 106.0, max_age=65.0)
+        self.assertEqual(pipe.wm.groups[1].last_ordered_pos, [12900.0, 14200.0])
+        pipe.fsm.ack_action_ok("act_wd")
+        pipe.fsm.maneuver_times.clear()
+
+        # 2. zeus_touched blocks maneuver; stand-down respects recent last_order_time and returns to last_ordered_pos
+        pipe.wm.zeus_touched_gids[1] = 102.0
+        ok_z, r_z = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 1, "order": "patrol_shift", "pos": [12600, 14000]}, 1)
+        self.assertFalse(ok_z)
+        self.assertEqual(r_z, "zeus_touched")
+        pipe.wm.zeus_touched_gids.clear()
+        pipe.wm.groups[1].in_combat_episode = True
+        pipe.wm.groups[1].behaviour = "COMBAT"
+        pipe.wm.groups[1].last_combat_activity = 100.0
+        pipe.wm.groups[1].last_order_time = 500.0
+        pipe.wm.groups[1].last_ordered_pos = [12900.0, 14200.0]
+        pipe.wm.mission_time = 550.0
+        self.assertEqual(pipe.wm.collect_due_stand_downs(), [])  # ordered 50s ago
+        pipe.wm.mission_time = 900.0
+        sds = pipe.wm.collect_due_stand_downs()
+        self.assertEqual(len(sds), 1)
+        self.assertEqual(sds[0]["home_pos"], [12900, 14200])
+
+        # 3. Blast LOS arriving BEFORE blast event processes immediately on blast event & leaves STAGING -> ALERT_INVESTIGATING
+        pipe.step({"k": "los_result", "t": 901.0, "ep": "ep_24", "req_id": "blast_9010_1", "kind": "blast", "r": [[1, True]]}, llm)
+        pipe.step({"k": "events", "t": 901.5, "ep": "ep_24", "ev": [{"e": "blast", "t": 901.5, "d": {"id": "blast_9010_1", "cls": "I_Truck_02_F", "k_player": False, "lc": 1, "pos": [12400, 14000, 40]}}]}, llm)
+        self.assertTrue(pipe.c2._pending_blasts["blast_9010_1"]["processed"])
+        pipe.step({"k": "slice_c", "t": 990.0, "ep": "ep_24", "fps": 50, "ai": 7}, llm)
+        self.assertEqual(pipe.fsm.state, "ALERT_INVESTIGATING")
+
+        # 4. IslandAtlas.ui_payload includes forest_u8_b64 and buildings (when present in Altis atlas)
+        if pipe.wm.atlas is not None:
+            ui_at = pipe.wm.atlas.ui_payload()
+            if pipe.wm.atlas.forest:
+                self.assertIn("forest_u8_b64", ui_at["grid"])
+            if pipe.wm.atlas.buildings:
+                self.assertIn("buildings", ui_at)
+
+        # 5. replay.py reads .jsonl.gz and wakes Hat A on director_note
+        with tempfile.TemporaryDirectory() as td:
+            gz_path = Path(td) / "sample.jsonl.gz"
+            lines = [
+                {"rec": "session_header", "t": 0.0, "ep": "ep_gz", "data": {"world": "Altis", "op_name": "GzTest", "epoch": "ep_gz", "seed": 99}},
+                *[{"rec": "raw_packet", "t": p["t"], "ep": "ep_gz", "data": p} for p in _make_base_packets("ep_gz")],
+                {"rec": "director_note", "t": 110.0, "ep": "ep_gz", "data": {"t": 110.0, "author": "ozan", "text": "Focus north ridge"}},
+            ]
+            with gzip.open(gz_path, "wt", encoding="utf-8") as gf:
+                for row in lines:
+                    gf.write(json.dumps(row) + "\n")
+            summary = run_replay(gz_path, no_llm=True)
+            self.assertEqual(summary["seed"], 99)
+            self.assertGreaterEqual(summary["llm_metrics"]["calls"], 1)
 
 
 if __name__ == "__main__":

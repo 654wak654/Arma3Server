@@ -173,7 +173,7 @@ class OpRecorder:
         self.auto_upload = (self._r2_cfg is not None) if auto_upload is None else (auto_upload and self._r2_cfg is not None)
         self._upload_threads: list[threading.Thread] = []
 
-    def start_new(self, world: str, op_name: str = "", epoch: str = "", seed: int = 0) -> Path | None:
+    def start_new(self, world: str, op_name: str = "", epoch: str = "", seed: int = 0, mode: str = "") -> Path | None:
         self.close(wait_upload=False)
         self.epoch = epoch
         self.seed = seed
@@ -182,13 +182,25 @@ class OpRecorder:
         self.out_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
         safe_op = "".join(c if c.isalnum() or c in "-_" else "_" for c in (op_name or "op"))[:32]
-        self.path = self.out_dir / f"{stamp}_{world.lower()}_{safe_op}.jsonl"
-        self._fp = open(self.path, "a", encoding="utf-8", buffering=1)
-        self.write(
-            "session_header",
-            0.0,
-            {"world": world, "op_name": op_name, "epoch": epoch, "seed": seed},
-        )
+        base_stem = f"{stamp}_{world.lower()}_{safe_op}"
+        cand = self.out_dir / f"{base_stem}.jsonl"
+        suffix = 1
+        while True:
+            if (cand.parent / f"{cand.name}.gz").exists() or Path(str(cand) + ".uploaded").exists():
+                suffix += 1
+                cand = self.out_dir / f"{base_stem}_{suffix}.jsonl"
+                continue
+            try:
+                self._fp = open(cand, "x", encoding="utf-8", buffering=1)
+                self.path = cand
+                break
+            except FileExistsError:
+                suffix += 1
+                cand = self.out_dir / f"{base_stem}_{suffix}.jsonl"
+        hdr: dict[str, Any] = {"world": world, "op_name": op_name, "epoch": epoch, "seed": seed}
+        if mode:
+            hdr["mode"] = mode
+        self.write("session_header", 0.0, hdr)
         return self.path
 
     def write(self, rec_type: str, mission_time: float, payload: dict[str, Any]) -> None:

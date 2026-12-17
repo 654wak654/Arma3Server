@@ -53,8 +53,9 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Respect faction tier psychology: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops follow road/compound doctrine; HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays.
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
 - For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
-- For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle.
-- `fire_support` lists static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (optionally with mortar `group_id`) for live mortars (check `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
+- For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle; never `dispatch_investigate` a group already in `COMBAT` / `Contact!` / `Holding!` / `Flanking` / `Suppressing`.
+- `fire_support` lists static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (with mortar `group_id` whenever >1 mortar exists) for live mortars (check `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
+- Hard guardrails (orders violating these will be rejected): skip groups with `cd_s > 0`; at most `maneuver_budget_5m_cap` (2) maneuver orders per 5 minutes (`maneuver_budget_5m_used`); never issue `cqb_clear` or `defend_garrison` to vehicle crews; for `tactical_withdraw`, `pos` MUST be a fallback point away from the threat inside `in_leash`.
 - Use each group's pre-computed `to_intel` (`dist_m`, `brg`, `d_elev_m`, `los`, `steep`, `in_leash`, `road_m`), readiness (`at`, `veh_traits`, `veh_immobile`, `veh_no_gun`, `nvg`), and site `road`/`landmarks`/`high_ground`/`assets`/`neighbors` when planning routes and checking sector anchoring.
 - Never touch LOCKED, FIRE_SUPPORT (with maneuver orders), or in-transit SCRIPTED_QRF groups.
 - Sector anchoring: keep forces tied to their own objective/sector; do NOT pull patrols or vehicles >2 km away to chase a distant site blackout, especially LOW-tier militias.
@@ -64,10 +65,10 @@ Your job is subtle, human-like military coordination that preserves the mission'
 
 HAT_B_SYSTEM = """You are the Living World Steward inside an Arma 3 semi-realism milsim operation.
 You ONLY manage one-way civilian realism and rare, non-homing ambient terrain life:
-- If combat/shots/blasts occur near civilians (even if civs didn't see players directly), move civilians indoors (`civ_react_area` mood=`shelter_indoors`) or divert traffic (`civ_divert_traffic`). After a civilian kill, make nearby civs `flee_away`.
+- If combat/shots/blasts/heavy ordnance occur near civilians (even if civs didn't see players directly), move civilians indoors (`civ_react_area` mood=`shelter_indoors`, radius 80-600 m) or divert traffic (`civ_divert_traffic`, radius 150-800 m). After a civilian kill, make nearby civs `flee_away`. Use `mood="resume_calm"` only after combat in an area has fully subsided.
 - Enemy AI NEVER reacts to civilians.
 - Long 15-30 minute silent player hikes are normal Arma gameplay -> default to `noop`!
-- ONLY if players are isolated >1.2 km from all mission AI on a long detour, you may RARELY propose `spawn_ambient_world` on a strictly NON-HOMING point-A-to-point-B road/valley route (>650 m from players, >400 m from FOBs/RPs).
+- `spawn_ambient_world` requires `from_pos` >650 m from players (>400 m from FOBs/RPs); `civ_vehicle` ambient traffic may be proposed anytime a road corridor is clear, whereas `enemy_scout_pair`/`enemy_road_patrol` require isolation >1.2 km from all mission AI for >=15 min (rarity budget tracked in `ambient_enemy_spawns_used`) AND a strictly NON-HOMING point-A-to-point-B route (`to_pos` >650 m from players, chord >350 m clear of players — prefer `road_corridors`).
 - Populate `actions` first (at most 1 action, usually `noop`), then write `rationale` matching strictly the emitted action."""
 
 HAT_A_SCHEMA = {
@@ -262,6 +263,7 @@ class GeminiCuratorClient:
             "fsm_state": fsm_state,
             "pacing_ceiling": pacing_ceiling,
             "maneuver_budget_5m_used": maneuver_budget_used,
+            "maneuver_budget_5m_cap": 2,
             "scripted_qrf_waves_seen": sections["qrf_waves_reported"],
             "sites": sections["sites"],
             "available_groups": sections["available_groups"],
@@ -280,20 +282,32 @@ class GeminiCuratorClient:
         sector_desc = wm.atlas.describe_pos(c[0], c[1]) if (c and wm.atlas) else ""
         sector_lc = wm.atlas.landcover_summary(c[0], c[1]) if (c and wm.atlas) else ""
 
-        recent_combat_near_civs = [
-            {"t": int(ev.get("t", 0)), "e": ev.get("e"), "pos": ev.get("d", {}).get("pos")}
-            for ev in wm.recent_events[-20:]
-            if ev.get("e") in ("civ_killed", "blast", "shot") and (now - float(ev.get("t", 0.0))) <= 600.0
+        raw_local_events = [
+            ev for ev in wm.recent_events[-24:]
+            if (
+                ev.get("e") in ("civ_killed", "blast", "shot")
+                or (ev.get("e") == "ordnance" and ev.get("d", {}).get("k") in ("mortar", "rocket", "grenade"))
+            )
+            and (now - float(ev.get("t", 0.0))) <= 600.0
         ][-12:]
 
         anchor = None
-        for ev in reversed(recent_combat_near_civs):
-            ep = ev.get("pos")
+        for ev in reversed(raw_local_events):
+            ep = ev.get("d", {}).get("pos")
             if ep and len(ep) >= 2:
                 anchor = (float(ep[0]), float(ep[1]))
                 break
         if anchor is None and c is not None:
             anchor = (float(c[0]), float(c[1]))
+
+        recent_combat_near_civs = []
+        for ev in raw_local_events:
+            ep = ev.get("d", {}).get("pos")
+            qpos = [int(round(float(ep[0]) / 500.0) * 500), int(round(float(ep[1]) / 500.0) * 500)] if (ep and len(ep) >= 2) else None
+            ev_row: dict[str, Any] = {"t": int(ev.get("t", 0)), "e": ev.get("e"), "pos": qpos}
+            if ev.get("e") == "ordnance":
+                ev_row["k"] = ev.get("d", {}).get("k")
+            recent_combat_near_civs.append(ev_row)
 
         civ_rows: list[tuple[float, dict[str, Any]]] = []
         civ_vehicles_near = 0
@@ -398,7 +412,10 @@ class GeminiCuratorClient:
             self._consecutive_errors = 0
             self.backoff_until_wall = 0.0
             self._record_usage(usage, model=req_model)
-            parsed = json.loads(out_text)
+            try:
+                parsed = json.loads(out_text)
+            except json.JSONDecodeError:
+                return {"rationale": "Malformed JSON response", "actions": [{"kind": "noop", "reason": "bad_json"}]}, ms, usage
             if not isinstance(parsed, dict):
                 parsed = {"rationale": "Invalid JSON root", "actions": [{"kind": "noop", "reason": "bad_json"}]}
             if "actions" not in parsed or not isinstance(parsed["actions"], list):

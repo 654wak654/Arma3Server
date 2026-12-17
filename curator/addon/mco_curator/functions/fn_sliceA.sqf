@@ -1,6 +1,7 @@
 if (!isServer) exitWith {};
 
 private _players = (call BIS_fnc_listPlayers) select { !isNull _x };
+private _specUnits = if (!isNil "ace_spectator_fnc_players") then { call ace_spectator_fnc_players } else { [] };
 private _arr = [];
 {
     private _u = _x;
@@ -38,15 +39,12 @@ private _arr = [];
         ["vh", if (_inVeh) then { typeOf _v } else { "" }],
         ["vid", if (_inVeh) then { netId _v } else { "" }],
         ["vd", _vDmg],
-        ["vf", _vFuel]
+        ["vf", _vFuel],
+        ["spc", _u in _specUnits]
     ]);
 } forEach _players;
 
-private _specs = if (!isNil "ace_spectator_fnc_players") then {
-    (call ace_spectator_fnc_players) apply { name _x }
-} else {
-    []
-};
+private _specs = _specUnits apply { name _x };
 
 private _fobs = [];
 {

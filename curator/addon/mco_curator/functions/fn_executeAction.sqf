@@ -38,10 +38,12 @@ private _findGrp = {
     _found
 };
 
+private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
+
 private _isProtected = {
     params ["_grp"];
     if (isNull _grp) exitWith { "group_null" };
-    if !(side _grp in [east, independent]) exitWith { "invalid_side" };
+    if !(side _grp in _enemySides) exitWith { "invalid_side" };
     if (!local _grp) exitWith { "group_not_local" };
     if (({ isPlayer _x } count units _grp) > 0) exitWith { "contains_players" };
     private _alive = (units _grp) select { alive _x };
@@ -55,18 +57,35 @@ private _isProtected = {
         || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
     if (!(_ldr checkAIFeature "PATH") && { !_isGarrison }) exitWith { "pinned_no_path" };
     if (({ (captive _x) || { _x getVariable ["ace_captives_isHandcuffed", false] } } count _alive) == count _alive) exitWith { "captives" };
+    if (((vehicle _ldr) isKindOf "StaticWeapon") || { count _alive <= 3 && { (_alive findIf { (vehicle _x) isKindOf "StaticWeapon" }) >= 0 } }) exitWith { "static_crew" };
     private _v = vehicle _ldr;
-    if (_v isKindOf "StaticWeapon") exitWith { "static_crew" };
     // Respect in-transit SCRIPTED_QRF (airborne heli or mounted convoy) until dismount/arrival
     if (_v isKindOf "Air") exitWith { "in_transit_air" };
     if (_v isNotEqualTo _ldr && { _grp getVariable ["mco_curator_qrf_transit", false] }) exitWith { "in_transit_qrf" };
     ""
 };
 
+private _hasComms = {
+    params ["_grp"];
+    if (isNull _grp) exitWith { false };
+    private _eff = (units _grp) select {
+        alive _x
+        && { !(_x getVariable ["ACE_isUnconscious", false]) }
+        && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+    };
+    if (_eff isEqualTo []) exitWith { false };
+    // Match Python can_receive_order: own SR/LR/vehicle radio required (local shout is outbound only)
+    ({
+        ([_x] call MCO_CURATOR_HasLrPack)
+        || { [_x] call MCO_CURATOR_HasSrRadio }
+        || { (vehicle _x isNotEqualTo _x) && { !isNil "TFAR_fnc_hasVehicleRadio" } && { (vehicle _x) call TFAR_fnc_hasVehicleRadio } }
+    } count _eff) > 0
+};
+
 private _canReceiveIntel = {
     params ["_grp"];
     if (isNull _grp) exitWith { "group_null" };
-    if !(side _grp in [east, independent]) exitWith { "invalid_side" };
+    if !(side _grp in _enemySides) exitWith { "invalid_side" };
     if (!local _grp) exitWith { "group_not_local" };
     if (({ isPlayer _x } count units _grp) > 0) exitWith { "contains_players" };
     private _alive = (units _grp) select { alive _x };
@@ -143,11 +162,13 @@ switch (_kind) do {
     case "relay_radio_intel": {
         private _fg = [_cmd getOrDefault ["from_group", -1]] call _findGrp;
         private _tg = [_cmd getOrDefault ["to_group", -1]] call _findGrp;
+        private _sg = [_cmd getOrDefault ["source_gid", -1]] call _findGrp;
+        if (isNull _sg || { !(side _sg in _enemySides) }) then { _sg = _fg; };
         private _pos = [_cmd getOrDefault ["pos", []]] call _toPos3;
         private _intelKind = toLowerANSI (_cmd getOrDefault ["intel_kind", "contact"]);
         if (isNull _fg || { isNull _tg }) exitWith { [false, "relay_group_missing"] call _audit; };
         if (({ alive _x } count units _fg) == 0 || { ({ alive _x } count units _tg) == 0 }) exitWith { [false, "relay_group_dead"] call _audit; };
-        if !(side _fg in [east, independent]) exitWith { [false, "relay_sender_bad_side"] call _audit; };
+        if !(side _fg in _enemySides) exitWith { [false, "relay_sender_bad_side"] call _audit; };
         private _tgProt = [_tg] call _canReceiveIntel;
         if (_tgProt != "") exitWith { [false, format ["relay_target_%1", _tgProt]] call _audit; };
 
@@ -161,7 +182,7 @@ switch (_kind) do {
         };
 
         [{
-            params ["_fg", "_tg", "_pos", "_revealVal", "_intelKind", "_aid", "_snapId", "_wakeGrp"];
+            params ["_fg", "_tg", "_sg", "_pos", "_revealVal", "_intelKind", "_aid", "_snapId", "_wakeGrp"];
             if (isNull _fg || { isNull _tg }) exitWith {};
             private _fAlive = (units _fg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } && { !(_x getVariable ["ace_captives_isHandcuffed", false]) } };
             private _tAlive = (units _tg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } && { !(_x getVariable ["ace_captives_isHandcuffed", false]) } };
@@ -196,12 +217,12 @@ switch (_kind) do {
                     };
                 };
             };
-            // Only reveal real players that _fg actually knows about (earned knowledge; never reveal on non-visual cues)
+            // Only reveal real players that the intel source (or rebroadcaster) genuinely knows about
             if (_intelKind == "contact" && { _pos isNotEqualTo [] }) then {
                 private _players = (call BIS_fnc_listPlayers) select {
                     alive _x
                     && { side group _x == west }
-                    && { (_fg knowsAbout _x) >= 1.0 }
+                    && { ((!isNull _sg && { (_sg knowsAbout _x) >= 1.0 }) || { (_fg knowsAbout _x) >= 1.0 }) }
                     && { (_x distance2D _pos) <= 450 }
                 };
                 if !(_players isEqualTo []) then {
@@ -219,7 +240,7 @@ switch (_kind) do {
                 };
                 _tLdr doWatch _watchAgl;
             };
-        }, [_fg, _tg, _pos, _revealVal, _intelKind, _aid, _snapId, _wakeGrp], _delay] call CBA_fnc_waitAndExecute;
+        }, [_fg, _tg, _sg, _pos, _revealVal, _intelKind, _aid, _snapId, _wakeGrp], _delay] call CBA_fnc_waitAndExecute;
 
         [true, format ["relay_scheduled:%1s", round _delay]] call _audit;
     };
@@ -232,11 +253,13 @@ switch (_kind) do {
         if (_pos isEqualTo []) exitWith { [false, "bad_pos"] call _audit; };
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
+        if !([_grp] call _hasComms) exitWith { [false, "order_no_comms"] call _audit; };
         if (behaviour (leader _grp) == "COMBAT") exitWith { [false, "already_in_combat"] call _audit; };
 
         [_grp] call _wakeGrp;
         private _ldr = leader _grp;
         private _onFoot = (vehicle _ldr) isEqualTo _ldr;
+        private _splitDone = false;
 
         if (_mode == "scout_pair" && { _onFoot }) then {
             private _eff = (units _grp) select {
@@ -249,7 +272,7 @@ switch (_kind) do {
                 && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
                 && { isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) }
             };
-            if (count _eff >= 4) exitWith {
+            if (count _eff >= 4) then {
                 // Detach 2 non-leader, non-LR-RTO scouts so the parent squad keeps its leader/comms & post
                 private _pool = _eff select { _x isNotEqualTo _ldr };
                 private _nonRto = _pool select { !([_x] call MCO_CURATOR_HasLrPack) };
@@ -258,6 +281,7 @@ switch (_kind) do {
                 _scoutGrp setVariable ["mco_curator_origin", "scout_split"];
                 _scoutGrp setVariable ["mco_curator_radioRolled", true];
                 _picks joinSilent _scoutGrp;
+                { _x enableAI "PATH"; } forEach _picks;
                 private _scoutGid = [_scoutGrp, false] call mco_curator_fnc_assignGid;
                 if (!isNil "MCO_OP_Groups") then { MCO_OP_Groups pushBack _scoutGrp; };
                 { _x addCuratorEditableObjects [_picks, false]; } forEach allCurators;
@@ -279,8 +303,10 @@ switch (_kind) do {
                 _wp2 setWaypointSpeed "LIMITED";
 
                 [true, format ["investigate_scout_pair:G%1", _scoutGid]] call _audit;
+                _splitDone = true;
             };
         };
+        if (_splitDone) exitWith {};
 
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
@@ -313,6 +339,10 @@ switch (_kind) do {
         if (_pos isEqualTo []) exitWith { [false, "bad_pos"] call _audit; };
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
+        if !([_grp] call _hasComms) exitWith { [false, "order_no_comms"] call _audit; };
+        if (_order in ["cqb_clear", "defend_garrison"] && { (vehicle (leader _grp)) isNotEqualTo (leader _grp) }) exitWith {
+            [false, "order_invalid_for_vehicle"] call _audit;
+        };
 
         [_grp] call _wakeGrp;
         [_grp] call _bumpOrderSeq;
@@ -386,6 +416,7 @@ switch (_kind) do {
         if (_pos isEqualTo []) exitWith { [false, "bad_pos"] call _audit; };
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
+        if !([_grp] call _hasComms) exitWith { [false, "order_no_comms"] call _audit; };
 
         [_grp] call _wakeGrp;
         private _ldr = leader _grp;
@@ -404,7 +435,34 @@ switch (_kind) do {
         _grp setSpeedMode "FULL";
         [_grp, _pos, true, 25] spawn lambs_wp_fnc_taskAssault;
 
-        // Once retreating group reaches fallback point, garrison nearby buildings if available or dig in with GUARD
+        // Once retreating group reaches fallback point (or after 240s timeout), garrison nearby buildings or dig in with GUARD
+        private _onArrive = {
+            params ["_g", "_dest", "_seq"];
+            if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
+            if (({ alive _x } count units _g) == 0) exitWith {};
+            if (_g getVariable ["mco_curator_locked", false]) exitWith {};
+            private _l = leader _g;
+            private _onFoot = (vehicle _l) isEqualTo _l;
+            private _blds = if (_onFoot) then {
+                nearestObjects [_dest, ["House", "Building"], 90] select {
+                    damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
+                }
+            } else {
+                []
+            };
+            _g = [_g, true, true] call lambs_wp_fnc_taskReset;
+            if !(_blds isEqualTo []) then {
+                [_g, _dest, 90, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
+                _g setBehaviour "AWARE";
+            } else {
+                _g setBehaviour "AWARE";
+                _g setCombatMode "YELLOW";
+                _g setSpeedMode "LIMITED";
+                private _wp = _g addWaypoint [_dest, 25];
+                _wp setWaypointType "GUARD";
+                _wp setWaypointBehaviour "AWARE";
+            };
+        };
         [
             {
                 params ["_g", "_dest", "_seq"];
@@ -413,35 +471,10 @@ switch (_kind) do {
                 || { ({ alive _x } count units _g) == 0 }
                 || { ((leader _g) distance2D _dest) <= 55 }
             },
-            {
-                params ["_g", "_dest", "_seq"];
-                if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
-                if (({ alive _x } count units _g) == 0) exitWith {};
-                if (_g getVariable ["mco_curator_locked", false]) exitWith {};
-                private _l = leader _g;
-                private _onFoot = (vehicle _l) isEqualTo _l;
-                private _blds = if (_onFoot) then {
-                    nearestObjects [_dest, ["House", "Building"], 90] select {
-                        damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
-                    }
-                } else {
-                    []
-                };
-                _g = [_g, true, true] call lambs_wp_fnc_taskReset;
-                if !(_blds isEqualTo []) then {
-                    [_g, _dest, 90, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
-                    _g setBehaviour "AWARE";
-                } else {
-                    _g setBehaviour "AWARE";
-                    _g setCombatMode "YELLOW";
-                    _g setSpeedMode "LIMITED";
-                    private _wp = _g addWaypoint [_dest, 25];
-                    _wp setWaypointType "GUARD";
-                    _wp setWaypointBehaviour "AWARE";
-                };
-            },
+            _onArrive,
             [_grp, _pos, _orderSeq],
-            90
+            240,
+            _onArrive
         ] call CBA_fnc_waitUntilAndExecute;
 
         [true, "tactical_withdraw_ordered"] call _audit;
@@ -454,7 +487,7 @@ switch (_kind) do {
         if (_pos isEqualTo []) exitWith { [false, "bad_pos"] call _audit; };
 
         private _nearEnemy = (allGroups findIf {
-            (side _x in [east, independent])
+            (side _x in _enemySides)
             && {
                 ({
                     alive _x
@@ -498,18 +531,34 @@ switch (_kind) do {
             && { !(_g getVariable ["ACE_isUnconscious", false]) }
             && { !(_g getVariable ["ace_captives_isHandcuffed", false]) }
             && { isNull (_g getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) }
-            && { side (group _g) in [east, independent] }
+            && { side (group _g) in _enemySides }
             && { !(_mgid isEqualType 0 && { _mgid >= 0 }) || { ((group _g) getVariable ["mco_curator_gid", -1]) == _mgid } }
         };
         if (_mortars isEqualTo []) exitWith { [false, "no_live_mortar"] call _audit; };
+        if (_mgid isEqualType 0 && { _mgid >= 0 } && { !([group (gunner (_mortars select 0))] call _hasComms) }) exitWith {
+            [false, "order_no_comms"] call _audit;
+        };
 
         if (_mAct == "pause") exitWith {
             MCO_CURATOR_MortarPauseUntil = CBA_missionTime + 120;
+            private _tok = diag_tickTime;
+            private _gnrs = (_mortars apply { gunner _x }) select { !isNull _x && { alive _x } };
             {
-                private _gnr = gunner _x;
-                doStop _gnr;
-                _gnr doWatch objNull;
-            } forEach _mortars;
+                _x setVariable ["mco_curator_pauseTok", _tok];
+                _x disableAI "AUTOTARGET";
+                _x disableAI "TARGET";
+                doStop _x;
+                _x doWatch objNull;
+            } forEach _gnrs;
+            [{
+                params ["_gs", "_tok"];
+                {
+                    if (alive _x && { (_x getVariable ["mco_curator_pauseTok", -1]) isEqualTo _tok }) then {
+                        _x enableAI "AUTOTARGET";
+                        _x enableAI "TARGET";
+                    };
+                } forEach _gs;
+            }, [_gnrs, _tok], 120] call CBA_fnc_waitAndExecute;
             [true, "mortar_paused_120s"] call _audit;
         };
 
@@ -643,6 +692,7 @@ switch (_kind) do {
             private _v = _x;
             private _drv = driver _v;
             private _g = group _drv;
+            [_g] call _wakeGrp;
             _g setVariable ["lambs_danger_disableGroupAI", true];
             _drv setVariable ["lambs_danger_disableAI", true];
             [_g] call CBA_fnc_clearWaypoints;
@@ -693,7 +743,7 @@ switch (_kind) do {
         // Pick faction-authentic enemy classes from live mission units (never mismatched)
         private _eSide = east;
         private _ePool = ["O_G_Soldier_F", "O_G_Soldier_AR_F", "O_G_Soldier_SL_F"];
-        private _missionEnemies = allUnits select { alive _x && { side group _x in [east, independent] } && { vehicle _x isEqualTo _x } };
+        private _missionEnemies = allUnits select { alive _x && { side group _x in _enemySides } && { vehicle _x isEqualTo _x } };
         if !(_missionEnemies isEqualTo []) then {
             private _sample = selectRandom _missionEnemies;
             _eSide = side group _sample;
@@ -726,10 +776,33 @@ switch (_kind) do {
                 [false, "spawn_bad_safe_pos"] call _sendAudit;
             };
 
-            // Re-validate FINAL _spawnPos against ALL living players, FOBs, RPs, and full player LOS
+            // Re-validate FINAL _spawnPos (and non-homing _toPos/corridor for enemies) against ALL living players, FOBs, RPs, and full player LOS
             private _players = (call BIS_fnc_listPlayers) select { alive _x };
             if ((_players findIf { (_x distance2D _spawnPos) < 650 }) >= 0) exitWith {
                 [false, "spawn_too_close_player"] call _sendAudit;
+            };
+            private _homing = false;
+            if (_sKind != "civ_vehicle") then {
+                private _ax = _spawnPos select 0;
+                private _ay = _spawnPos select 1;
+                private _bx = _toPos select 0;
+                private _by = _toPos select 1;
+                private _dx = _bx - _ax;
+                private _dy = _by - _ay;
+                private _len2 = (_dx * _dx) + (_dy * _dy);
+                {
+                    if ((_x distance2D _toPos) < 650) exitWith { _homing = true; };
+                    if (_len2 > 1) then {
+                        private _pp = getPosASL _x;
+                        private _tProj = ((((_pp select 0) - _ax) * _dx + ((_pp select 1) - _ay) * _dy) / _len2) max 0 min 1;
+                        private _cx = _ax + (_tProj * _dx);
+                        private _cy = _ay + (_tProj * _dy);
+                        if (([_cx, _cy, 0] distance2D _pp) < 350) exitWith { _homing = true; };
+                    };
+                } forEach _players;
+            };
+            if (_homing) exitWith {
+                [false, "spawn_homing_to_player"] call _sendAudit;
             };
             private _fobs = missionNamespace getVariable ["mco_fobs", []];
             if ((_fobs findIf { private _o = _x param [0, objNull]; !isNull _o && { (_o distance2D _spawnPos) < 400 } }) >= 0) exitWith {
@@ -782,12 +855,14 @@ switch (_kind) do {
                     _objs pushBack _u;
                     sleep 0.1;
                 };
-                private _meta = missionNamespace getVariable ["MCO_CURATOR_Meta", createHashMap];
-                _meta set ["ambientSpawns", (_meta getOrDefault ["ambientSpawns", 0]) + 1];
-                MCO_CURATOR_Meta = _meta;
+                isNil {
+                    private _meta = missionNamespace getVariable ["MCO_CURATOR_Meta", createHashMap];
+                    _meta set ["ambientSpawns", (_meta getOrDefault ["ambientSpawns", 0]) + 1];
+                    MCO_CURATOR_Meta = _meta;
+                };
             };
 
-            [_grp, false] call mco_curator_fnc_assignGid;
+            isNil { [_grp, false] call mco_curator_fnc_assignGid; };
             [_objs, [_grp]] call _regEntities;
 
             _grp setBehaviour "AWARE";

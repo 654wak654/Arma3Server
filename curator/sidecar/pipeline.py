@@ -13,7 +13,18 @@ from c2_engine import C2Engine
 from commander_picture import CommanderPicture
 from fsm import CuratorFSM, ProposalRecord
 from gemini_client import GeminiCuratorClient
-from world_model import ENEMY_SIDES, WorldModel, derive_epoch_seed
+from world_model import WorldModel, derive_epoch_seed
+
+_SAFE_REJECT_PREFIXES = (
+    "group_cooldown",
+    "maneuver_budget_5m_exceeded",
+    "duplicate_group_in_response",
+    "zeus_yield_active",
+    "zeus_touched",
+    "unknown_order",
+    "bad_pos",
+    "mortar_group_required",
+)
 
 
 class CuratorPipeline:
@@ -63,10 +74,11 @@ class CuratorPipeline:
                 self.reset_for_epoch(epoch=ep, world=world, seed=seed)
                 return True, False, world, op_name
             return False, is_resync and not epoch_changed, world, op_name
-        if pkt_ep and self.wm.epoch and pkt_ep != self.wm.epoch:
+        if pkt_ep and pkt_ep != self.wm.epoch:
             world = self.wm.world or "Altis"
             op_name = self.wm.op_name or "op"
             self.reset_for_epoch(epoch=pkt_ep, world=world, seed=seed)
+            self.fsm.awaiting_resync = True
             return True, False, world, op_name
         return False, False, self.wm.world, self.wm.op_name
 
@@ -164,6 +176,7 @@ class CuratorPipeline:
 
     def build_hat_a_payload(self, llm: GeminiCuratorClient) -> dict[str, Any]:
         now = self.wm.mission_time
+        self.fsm.maneuver_times = [t for t in self.fsm.maneuver_times if 0.0 <= (now - t) <= 300.0]
         history = []
         for pr in self.fsm.proposals[-8:]:
             if pr.hat != "A":
@@ -172,6 +185,13 @@ class CuratorPipeline:
                 history.append({"t": int(pr.t), "status": "EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")})
             elif pr.status in ("shadow", "pending"):
                 history.append({"t": int(pr.t), "status": "PROPOSED_NOT_EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")})
+            elif pr.status == "rejected":
+                raw_rsn = str(pr.guardrail_reason or "")
+                safe_rsn = next((p for p in _SAFE_REJECT_PREFIXES if raw_rsn.startswith(p)), None)
+                if safe_rsn is None and self.fsm.mode == "AUTO" and raw_rsn.startswith("order_no_comms"):
+                    safe_rsn = "order_no_comms"
+                if safe_rsn is not None:
+                    history.append({"t": int(pr.t), "status": "REJECTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id"), "reason": safe_rsn})
         active_notes = [n for n in self.fsm.director_notes[-3:] if (now - n["t"]) <= 600.0]
         return llm.build_hat_a_payload(
             self.picture,
@@ -224,7 +244,7 @@ class CuratorPipeline:
         for it in new_intel:
             self.picture.apply_delivered_intel(it)
         for upd in self.c2.last_checkin_updates:
-            self.picture.apply_checkin_update(upd)
+            self.picture.apply_checkin_update(upd, wm=self.wm)
         self.picture.decay_jumpiness(self.wm.mission_time)
 
         transitions = self.fsm.update(new_intel, signals, self.picture)
@@ -234,7 +254,7 @@ class CuratorPipeline:
             sd = sig.get("data") or {}
             spos = sd.get("pos")
             if st == "scan_done":
-                en = sum(1 for g in self.wm.groups.values() if g.side in ENEMY_SIDES and g.combat_effective > 0)
+                en = sum(1 for g in self.wm.groups.values() if self.wm.is_enemy_side(g.side) and g.combat_effective > 0)
                 cv = sum(1 for g in self.wm.groups.values() if g.side == "CIV" and g.count > 0)
                 self.log_event("SCAN", f"Scan complete: {en} enemy groups, {cv} civ groups, {len(self.wm.sites)} sites", t=sig.get("t"))
             elif st == "unit_killed":
@@ -294,8 +314,9 @@ class CuratorPipeline:
 
         wake_a = False
         wake_b = False
-        if self.fsm.mode != "PAUSED" and not llm_busy and llm.is_ready and not llm.in_backoff():
-            wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
+        if not self.fsm.awaiting_resync and self.fsm.mode != "PAUSED" and not llm_busy and llm.is_ready and not llm.in_backoff():
+            if not (self.fsm.mode == "AUTO" and self.fsm.is_zeus_yielding()):
+                wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
             if wake_a and not new_intel:
                 cand_payload = self.build_hat_a_payload(llm)
                 cand_digest = self.hat_a_digest(cand_payload)
@@ -329,11 +350,24 @@ class CuratorPipeline:
     ) -> list[ProposalRecord]:
         cur_mode = mode_override if mode_override is not None else self.fsm.mode
         rationale = str(parsed.get("rationale", ""))
-        actions = parsed.get("actions") or [{"kind": "noop", "reason": "empty"}]
+        raw_actions = parsed.get("actions") or [{"kind": "noop", "reason": "empty"}]
+        actions = raw_actions[: (2 if hat == "A" else 1)]
         created: list[ProposalRecord] = []
+        claimed_gids: set[int] = set()
+        extra_maneuvers = 0
 
         for act in actions:
             ok, reason = self.fsm.validate_action(hat, act, snap_id)
+            if ok and isinstance(act, dict) and act.get("kind") in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
+                gid = act.get("group_id")
+                if isinstance(gid, int) and gid in claimed_gids:
+                    ok, reason = False, "duplicate_group_in_response"
+                elif len(self.fsm.maneuver_times) + extra_maneuvers >= 2:
+                    ok, reason = False, "maneuver_budget_5m_exceeded"
+                else:
+                    if isinstance(gid, int) and gid >= 0:
+                        claimed_gids.add(gid)
+                    extra_maneuvers += 1
             is_noop = isinstance(act, dict) and act.get("kind") == "noop"
             if is_noop:
                 status = "noop"
@@ -352,7 +386,7 @@ class CuratorPipeline:
             else:
                 status = "shadow"
 
-            if not ok and reason == "order_no_comms" and cur_mode in ("ASSISTANT", "AUTO") and isinstance(act, dict):
+            if not ok and reason == "order_no_comms" and cur_mode == "AUTO" and isinstance(act, dict):
                 ogid = act.get("group_id")
                 if isinstance(ogid, int) and ogid >= 0:
                     self.picture.record_order_unreachable(ogid, self.wm.mission_time)

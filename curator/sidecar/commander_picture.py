@@ -1,7 +1,8 @@
 """Fog-of-War Enemy Commander Belief Picture (strict type boundary for Hat A).
 
-Hat A's prompt builder and operational FSM transitions read ONLY from this object,
-never from WorldModel. State here mutates strictly on:
+Hat A's prompt builder reads ONLY from this object + static IslandAtlas (never WorldModel
+directly; sanctioned non-positional scalar inputs passed separately are fsm_state,
+pacing_ceiling, light_sun, and fog). State here mutates strictly on:
   1. Initial mission scan baseline (op-start OOB)
   2. Delivered C2 radio relays (sender's self-reported status + reported contact/cue)
   3. Scheduled site radio check-ins (OK updates or MISSED check-in silence)
@@ -18,7 +19,6 @@ from typing import TYPE_CHECKING, Any
 
 from atlas import bearing_str
 from world_model import (
-    ENEMY_SIDES,
     JUMPINESS_DECAY_STEPS,
     JUMPINESS_ORDER,
     compute_cohesion,
@@ -145,7 +145,7 @@ class CommanderPicture:
             self._reported_qrf_gids.clear()
 
         for g in wm.groups.values():
-            if g.side not in ENEMY_SIDES or g.start_count <= 0:
+            if not wm.is_enemy_side(g.side) or g.start_count <= 0:
                 continue
             has_comms = c2.can_receive_order(g)
             if is_resync and g.gid in self.groups:
@@ -220,7 +220,12 @@ class CommanderPicture:
             rd = wm.atlas.road_summary(sc.pos[0], sc.pos[1]) if wm.atlas else ""
             lms = wm.atlas.nearby_landmarks(sc.pos[0], sc.pos[1]) if wm.atlas else []
             hg = wm.atlas.nearest_high_ground(sc.pos[0], sc.pos[1]) if wm.atlas else None
-            site_assets = self._summarize_site_assets(wm, sc.pos[0], sc.pos[1])
+            site_has_comms = any(
+                c2.group_can_reach_command(wm.groups[gid])
+                for gid in sc.gids
+                if gid in wm.groups
+            )
+            site_assets = [] if (is_resync and not site_has_comms) else self._summarize_site_assets(wm, sc.pos[0], sc.pos[1])
             bs = BelievedSite(
                 site_id=sid,
                 name=sc.name,
@@ -243,11 +248,47 @@ class CommanderPicture:
             self._recompute_site(bs)
             self.sites[sid] = bs
 
+    def _ensure_site(self, wm: WorldModel, sid: str, now: float) -> BelievedSite | None:
+        """Lazily create a BelievedSite for a post-scan site once its units genuinely check in."""
+        if not sid:
+            return None
+        existing = self.sites.get(sid)
+        if existing is not None:
+            return existing
+        sc = wm.sites.get(sid)
+        if sc is None:
+            return None
+        lc = wm.atlas.landcover_summary(sc.pos[0], sc.pos[1]) if wm.atlas else ""
+        rd = wm.atlas.road_summary(sc.pos[0], sc.pos[1]) if wm.atlas else ""
+        lms = wm.atlas.nearby_landmarks(sc.pos[0], sc.pos[1]) if wm.atlas else []
+        hg = wm.atlas.nearest_high_ground(sc.pos[0], sc.pos[1]) if wm.atlas else None
+        bs = BelievedSite(
+            site_id=sid,
+            name=sc.name,
+            pos=[int(round(sc.pos[0])), int(round(sc.pos[1]))],
+            terrain=lc,
+            faction=sc.faction,
+            tier=sc.tier,
+            road=rd,
+            landmarks=lms,
+            high_ground=hg,
+            assets=[],
+            gids=[],
+            start_strength=0,
+            believed_strength=0,
+            jumpiness="COMPLACENT",
+            cohesion="STEADY",
+            checkin_status="OK",
+            last_report_t=now,
+        )
+        self.sites[sid] = bs
+        return bs
+
     def check_qrf_checkins(self, wm: WorldModel, c2: C2Engine) -> None:
         """Allow newly arrived dynamic QRF groups with live comms to check in to HQ."""
         now = wm.mission_time
         for g in wm.groups.values():
-            if not g.is_dynamic_spawn or g.side not in ENEMY_SIDES:
+            if not g.is_dynamic_spawn or not wm.is_enemy_side(g.side):
                 continue
             if g.gid in self._reported_qrf_gids:
                 continue
@@ -281,8 +322,11 @@ class CommanderPicture:
                 believed_orderable=g.radio_tier in ("SR", "LR"),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
             )
-            if g.site_id in self.sites:
-                bs = self.sites[g.site_id]
+            bs = self._ensure_site(wm, g.site_id, now)
+            if bs is not None:
+                sc = wm.sites.get(g.site_id)
+                if sc is not None:
+                    sc.hq_known = True
                 if g.gid not in bs.gids:
                     bs.gids.append(g.gid)
                     bs.start_strength += g.start_count
@@ -351,17 +395,51 @@ class CommanderPicture:
             if item.reported_pos:
                 self._raise_nearby_jumpiness(item.reported_pos, item.faction, 2000.0, "JUMPY", now)
 
-    def apply_checkin_update(self, upd: dict[str, Any]) -> None:
+    def apply_checkin_update(self, upd: dict[str, Any], wm: WorldModel | None = None) -> None:
         """Update HQ belief from a scheduled site radio check-in (OK or MISSED)."""
         sid = str(upd.get("site_id", ""))
+        now = float(upd.get("t", 0.0))
         bs = self.sites.get(sid)
         if bs is None:
-            return
-        now = float(upd.get("t", 0.0))
+            if upd.get("ok") and upd.get("reported_groups") and wm is not None:
+                bs = self._ensure_site(wm, sid, now)
+            if bs is None:
+                return
         if upd.get("ok"):
             bs.checkin_status = "OK"
             bs.last_report_t = now
             reported_map = {int(r["gid"]): r for r in upd.get("reported_groups", [])}
+            for rgid, r in reported_map.items():
+                if rgid not in self.groups and wm is not None and rgid in wm.groups:
+                    wg = wm.groups[rgid]
+                    self.groups[rgid] = BelievedGroup(
+                        gid=wg.gid,
+                        site_id=sid,
+                        role=str(r.get("role") or wg.role),
+                        faction=wg.faction,
+                        tier=wg.tier,
+                        radio=str(r.get("radio") or wg.radio_tier),
+                        start_count=wg.start_count,
+                        believed_eff=int(r["eff"]),
+                        believed_pos=[int(round(r["pos"][0])), int(round(r["pos"][1]))],
+                        start_pos=[int(round(wg.start_pos[0])), int(round(wg.start_pos[1]))],
+                        veh=wg.veh_cat or wg.veh_cls,
+                        veh_cls=str(r.get("veh_cls") or wg.veh_cls),
+                        tactic=str(r.get("tactic") or wg.behaviour),
+                        has_nvg=wg.has_nvg,
+                        has_at=bool(r.get("at", wg.has_at)),
+                        veh_can_move=bool(r.get("vmob", wg.veh_can_move)),
+                        veh_can_fire=bool(r.get("vgun", wg.veh_can_fire)),
+                        mortar_ammo=int(r.get("ma", wg.mortar_ammo)),
+                        last_report_t=now,
+                        last_order_time=wg.last_order_time,
+                        status="ACTIVE",
+                        believed_orderable=str(r.get("radio") or wg.radio_tier) in ("SR", "LR"),
+                        is_locked_or_qrf=str(r.get("role") or wg.role) in ("LOCKED", "SCRIPTED_QRF"),
+                    )
+                if rgid not in bs.gids and rgid in self.groups:
+                    bs.gids.append(rgid)
+                    bs.start_strength += self.groups[rgid].start_count
             for gid in bs.gids:
                 bg = self.groups.get(gid)
                 if bg is None:
@@ -568,9 +646,14 @@ class CommanderPicture:
         ]
         latest_intel_pos = None
         for it in reversed(recent_intel):
-            if it.get("pos") and len(it["pos"]) >= 2:
+            if it.get("kind") == "contact" and it.get("pos") and len(it["pos"]) >= 2:
                 latest_intel_pos = it["pos"]
                 break
+        if latest_intel_pos is None:
+            for it in reversed(recent_intel):
+                if it.get("pos") and len(it["pos"]) >= 2:
+                    latest_intel_pos = it["pos"]
+                    break
 
         maneuverable = []
         fire_support = []
@@ -661,6 +744,9 @@ class CommanderPicture:
                             ti["via"] = rt["via"]
                 g_obj["to_intel"] = ti
             maneuverable.append(g_obj)
+
+        if latest_intel_pos is not None:
+            maneuverable.sort(key=lambda g: (g["to_intel"]["dist_m"] if "to_intel" in g else 1_000_000, g["gid"]))
 
         return {
             "sites": sites_view,
