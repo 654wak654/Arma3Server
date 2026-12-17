@@ -104,6 +104,18 @@ private _unstickGrp = {
     } forEach (units _grp);
 };
 
+private _wakeGrp = {
+    params ["_grp"];
+    if (!isNull _grp && { dynamicSimulationEnabled _grp }) then {
+        _grp enableDynamicSimulation false;
+        {
+            if (alive _x && { !simulationEnabled _x }) then {
+                _x enableSimulationGlobal true;
+            };
+        } forEach (units _grp);
+    };
+};
+
 private _regEntities = {
     params ["_objs", ["_grps", []]];
     if (!isNil "MCO_OP_Objects") then { MCO_OP_Objects append _objs; };
@@ -149,7 +161,7 @@ switch (_kind) do {
         };
 
         [{
-            params ["_fg", "_tg", "_pos", "_revealVal", "_intelKind", "_aid", "_snapId"];
+            params ["_fg", "_tg", "_pos", "_revealVal", "_intelKind", "_aid", "_snapId", "_wakeGrp"];
             if (isNull _fg || { isNull _tg }) exitWith {};
             private _fAlive = (units _fg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } && { !(_x getVariable ["ace_captives_isHandcuffed", false]) } };
             private _tAlive = (units _tg) select { alive _x && { !(_x getVariable ["ACE_isUnconscious", false]) } && { !(_x getVariable ["ace_captives_isHandcuffed", false]) } };
@@ -171,6 +183,7 @@ switch (_kind) do {
                 [_aid, _snapId, "relay_radio_intel", false, "relay_rto_killed_during_delay"] call MCO_CURATOR_SendAudit;
             };
 
+            [_tg] call _wakeGrp;
             private _tLdr = leader _tg;
             private _tv = vehicle _tLdr;
             private _inVeh = _tv isNotEqualTo _tLdr;
@@ -206,7 +219,7 @@ switch (_kind) do {
                 };
                 _tLdr doWatch _watchAgl;
             };
-        }, [_fg, _tg, _pos, _revealVal, _intelKind, _aid, _snapId], _delay] call CBA_fnc_waitAndExecute;
+        }, [_fg, _tg, _pos, _revealVal, _intelKind, _aid, _snapId, _wakeGrp], _delay] call CBA_fnc_waitAndExecute;
 
         [true, format ["relay_scheduled:%1s", round _delay]] call _audit;
     };
@@ -221,6 +234,7 @@ switch (_kind) do {
         if (_prot != "") exitWith { [false, _prot] call _audit; };
         if (behaviour (leader _grp) == "COMBAT") exitWith { [false, "already_in_combat"] call _audit; };
 
+        [_grp] call _wakeGrp;
         private _ldr = leader _grp;
         private _onFoot = (vehicle _ldr) isEqualTo _ldr;
 
@@ -300,6 +314,7 @@ switch (_kind) do {
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
 
+        [_grp] call _wakeGrp;
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
@@ -372,6 +387,7 @@ switch (_kind) do {
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
 
+        [_grp] call _wakeGrp;
         private _ldr = leader _grp;
         if (_popSmoke) then {
             // Pop 1 smoke canister ~12m opposite fallback direction
@@ -514,6 +530,7 @@ switch (_kind) do {
             } forEach _mags;
             if (_pick == "" && { _mAct == "suppress" || { _mAct == "he" } } && { !(_mags isEqualTo []) }) then { _pick = _mags select 0; };
             if (_pick != "" && { _pos inRangeOfArtillery [[_m], _pick] }) exitWith {
+                [group (gunner _m)] call _wakeGrp;
                 _m doArtilleryFire [_pos, _pick, _rounds];
                 _fired = true;
             };
@@ -553,8 +570,8 @@ switch (_kind) do {
         };
         if (_civs isEqualTo []) exitWith { [false, "no_civs_in_radius"] call _audit; };
 
-        [_civs, _pos, _mood] spawn {
-            params ["_civs", "_pos", "_mood"];
+        [_civs, _pos, _mood, _wakeGrp] spawn {
+            params ["_civs", "_pos", "_mood", "_wakeGrp"];
             private _houses = if (_mood == "shelter_indoors") then {
                 nearestObjects [_pos, ["House", "Building"], 220] select { damage _x < 0.7 && { count (_x buildingPos -1) >= 2 } }
             } else {
@@ -564,6 +581,7 @@ switch (_kind) do {
             {
                 if (!alive _x) then { continue };
                 private _g = group _x;
+                [_g] call _wakeGrp;
                 _g setVariable ["lambs_danger_disableGroupAI", true];
                 _x setVariable ["lambs_danger_disableAI", true];
                 [_g] call CBA_fnc_clearWaypoints;
@@ -825,6 +843,7 @@ switch (_kind) do {
 
         if (_homePos isEqualTo []) then { _homePos = getPosATL _ldr; };
 
+        [_grp] call _wakeGrp;
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
