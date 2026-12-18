@@ -24,6 +24,7 @@ MCO_CURATOR_SupCache = createHashMap;
 MCO_CURATOR_OrdThrottle = createHashMap;
 MCO_CURATOR_ZeusThrottle = createHashMap;
 MCO_CURATOR_DirtyMarkers = createHashMap;
+MCO_CURATOR_TaskStates = createHashMap;
 MCO_CURATOR_LastBlast = [[0, 0, 0], -99];
 MCO_CURATOR_BlastSeq = 0;
 MCO_CURATOR_LastRunId = missionNamespace getVariable ["MCO_OP_RunId", -1];
@@ -32,6 +33,7 @@ MCO_CURATOR_NextSliceA = CBA_missionTime + 6;
 MCO_CURATOR_NextSliceB = CBA_missionTime + 12;
 MCO_CURATOR_NextSliceC = CBA_missionTime + 20;
 MCO_CURATOR_NextEventFlush = CBA_missionTime + 2;
+MCO_CURATOR_NextTaskCheck = CBA_missionTime + 4;
 MCO_CURATOR_ActiveSliceB = [];
 MCO_CURATOR_ActiveSweepId = 0;
 MCO_CURATOR_ScanPending = true;
@@ -218,6 +220,12 @@ MCO_CURATOR_EmitOrdnance = {
         ["dir", _dir],
         ["pos", [round (_p0 select 0), round (_p0 select 1), round (_p0 select 2)]]
     ];
+    if (isPlayer _unit) then {
+        _meta set ["uid", getPlayerUID _unit];
+    } else {
+        private _ogid = _g getVariable ["mco_curator_gid", -1];
+        if (_ogid >= 0) then { _meta set ["gid", _ogid]; };
+    };
 
     if ((_isSmoke || { _isFlare } || { _isGren }) && { !isNull _proj }) then {
         [{
@@ -274,9 +282,11 @@ MCO_CURATOR_QueueFullScan = {
         // Clear buffered pre-scan startup marker/event chatter; scan_meta captures authoritative baseline
         MCO_CURATOR_Events = [];
         MCO_CURATOR_DirtyMarkers = createHashMap;
+        MCO_CURATOR_TaskStates = createHashMap;
         MCO_CURATOR_NextSliceA = CBA_missionTime + 8;
         MCO_CURATOR_NextSliceB = CBA_missionTime + 15;
         MCO_CURATOR_NextSliceC = CBA_missionTime + 25;
+        MCO_CURATOR_NextTaskCheck = CBA_missionTime + 4;
     };
     private _q = MCO_CURATOR_WorkQueue;
     _q pushBack ["scan", ["meta", _isResync]];
@@ -383,10 +393,11 @@ addMissionEventHandler ["EntityKilled", {
             private _kv = vehicle _killerUnit;
             _kWep = if (_kv isNotEqualTo _killerUnit) then { format ["%1 (%2)", typeOf _kv, currentWeapon _kv] } else { currentWeapon _killerUnit };
         };
-        [if (_isCiv) then { "civ_killed" } else { "unit_killed" }, createHashMapFromArray [
+        private _isPlayer = isPlayer _unit;
+        private _evData = createHashMapFromArray [
             ["gid", _gid],
             ["side", _uSide],
-            ["player", isPlayer _unit],
+            ["player", _isPlayer],
             ["name", name _unit],
             ["k_side", _kSide],
             ["k_player", _kPlayer],
@@ -396,7 +407,13 @@ addMissionEventHandler ["EntityKilled", {
             ["wep", _kWep],
             ["uc", _unit getVariable ["ACE_isUnconscious", false]],
             ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
-        ]] call mco_curator_fnc_enqueueEvent;
+        ];
+        if (_isPlayer) then { _evData set ["uid", getPlayerUID _unit]; };
+        if (!isNull _killerUnit && { !_kPlayer }) then {
+            private _kGid = (group _killerUnit) getVariable ["mco_curator_gid", -1];
+            if (_kGid >= 0) then { _evData set ["k_gid", _kGid]; };
+        };
+        [if (_isCiv) then { "civ_killed" } else { "unit_killed" }, _evData] call mco_curator_fnc_enqueueEvent;
     } else {
         if (_unit isKindOf "Animal") exitWith {};
         private _isRealStruct =
@@ -415,14 +432,28 @@ addMissionEventHandler ["EntityKilled", {
                 MCO_CURATOR_BlastSeq = MCO_CURATOR_BlastSeq + 1;
                 private _bid = format ["blast_%1_%2", round (CBA_missionTime * 10), MCO_CURATOR_BlastSeq];
                 private _lc = [_bid, _pos] call MCO_CURATOR_QueueBlastLos;
-                ["blast", createHashMapFromArray [
+                private _bData = createHashMapFromArray [
                     ["id", _bid],
                     ["cls", typeOf _unit],
                     ["k_side", _kSide],
                     ["k_player", _kPlayer],
                     ["lc", _lc],
                     ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
-                ]] call mco_curator_fnc_enqueueEvent;
+                ];
+                if (_unit isKindOf "AllVehicles") then {
+                    private _vid = netId _unit;
+                    if (_vid != "") then { _bData set ["vid", _vid]; };
+                    private _bgid = -1;
+                    private _crew = crew _unit;
+                    if !(_crew isEqualTo []) then {
+                        _bgid = (group (_crew select 0)) getVariable ["mco_curator_gid", -1];
+                    };
+                    if (_bgid < 0) then {
+                        _bgid = (group _unit) getVariable ["mco_curator_gid", -1];
+                    };
+                    if (_bgid >= 0) then { _bData set ["gid", _bgid]; };
+                };
+                ["blast", _bData] call mco_curator_fnc_enqueueEvent;
             };
         };
     };
@@ -434,6 +465,7 @@ addMissionEventHandler ["EntityKilled", {
     if (isNull _unit || {!isPlayer _unit}) exitWith {};
     private _pos = getPosASL _unit;
     ["ace_uncon", createHashMapFromArray [
+        ["uid", getPlayerUID _unit],
         ["name", name _unit],
         ["state", _state],
         ["pos", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]]
@@ -459,6 +491,53 @@ addMissionEventHandler ["EntityKilled", {
         [_unit, _weapon, _muzzle, _ammo, _veh, true] call MCO_CURATOR_EmitShot;
     };
     [_unit, _ammo, _proj] call MCO_CURATOR_EmitOrdnance;
+}] call CBA_fnc_addClassEventHandler;
+
+// 2b2. Immediate player respawn & vehicle mount/dismount keyframes (eliminates 8s slice_a lag)
+addMissionEventHandler ["EntityRespawned", {
+    params ["_newEntity", "_oldEntity"];
+    if (isNull _newEntity || { !isPlayer _newEntity }) exitWith {};
+    private _rp = getPosASL _newEntity;
+    ["player_respawn", createHashMapFromArray [
+        ["uid", getPlayerUID _newEntity],
+        ["name", name _newEntity],
+        ["dir", round (getDir _newEntity)],
+        ["pos", [round (_rp select 0), round (_rp select 1), round (_rp select 2)]]
+    ]] call mco_curator_fnc_enqueueEvent;
+}];
+
+["CAManBase", "GetInMan", {
+    params ["_unit", "", "_veh"];
+    if (!isServer || { isNull _unit } || { !isPlayer _unit } || { isNull _veh }) exitWith {};
+    private _vp = getPosASL _veh;
+    ["player_veh", createHashMapFromArray [
+        ["uid", getPlayerUID _unit],
+        ["name", name _unit],
+        ["in", true],
+        ["vh", typeOf _veh],
+        ["vid", netId _veh],
+        ["a", alive _unit],
+        ["u", _unit getVariable ["ACE_isUnconscious", false]],
+        ["dir", round (getDir _veh)],
+        ["pos", [round (_vp select 0), round (_vp select 1), round (_vp select 2)]]
+    ]] call mco_curator_fnc_enqueueEvent;
+}] call CBA_fnc_addClassEventHandler;
+
+["CAManBase", "GetOutMan", {
+    params ["_unit", "", "_veh"];
+    if (!isServer || { isNull _unit } || { !isPlayer _unit }) exitWith {};
+    private _up = getPosASL _unit;
+    ["player_veh", createHashMapFromArray [
+        ["uid", getPlayerUID _unit],
+        ["name", name _unit],
+        ["in", false],
+        ["vh", ""],
+        ["vid", ""],
+        ["a", alive _unit],
+        ["u", _unit getVariable ["ACE_isUnconscious", false]],
+        ["dir", round (getDir _unit)],
+        ["pos", [round (_up select 0), round (_up select 1), round (_up select 2)]]
+    ]] call mco_curator_fnc_enqueueEvent;
 }] call CBA_fnc_addClassEventHandler;
 
 // 2c. Live timed map markers (player-placed & dynamic mission markers with RGBA, direction, author)
@@ -644,6 +723,7 @@ addMissionEventHandler ["ExtensionCallback", {
         MCO_CURATOR_ShotThrottle = createHashMap;
         MCO_CURATOR_OrdThrottle = createHashMap;
         MCO_CURATOR_DirtyMarkers = createHashMap;
+        MCO_CURATOR_TaskStates = createHashMap;
         MCO_CURATOR_ZeusThrottle = createHashMap;
         MCO_CURATOR_BlastSeq = 0;
         MCO_CURATOR_MortarPauseUntil = -1;
@@ -676,6 +756,36 @@ addMissionEventHandler ["ExtensionCallback", {
 
     // Hold regular telemetry slices/events while waiting for new op's baseline scan
     if (MCO_CURATOR_ScanPending) exitWith {};
+
+    // Lightweight 2s task state diff check (eliminates 50s slice_c task-transition lag)
+    if (_now >= MCO_CURATOR_NextTaskCheck) then {
+        MCO_CURATOR_NextTaskCheck = _now + 2;
+        private _tIds = missionNamespace getVariable ["MCO_OP_Tasks", []];
+        if (_tIds isEqualTo []) then {
+            private _pl = call BIS_fnc_listPlayers;
+            if !(_pl isEqualTo []) then { _tIds = (_pl select 0) call BIS_fnc_tasksUnit; };
+        };
+        {
+            private _st = _x call BIS_fnc_taskState;
+            if (_st != "" && { (MCO_CURATOR_TaskStates getOrDefault [_x, ""]) != _st }) then {
+                MCO_CURATOR_TaskStates set [_x, _st];
+                private _desc = _x call BIS_fnc_taskDescription;
+                private _dest = _x call BIS_fnc_taskDestination;
+                private _tDescRaw = _desc param [0, ""];
+                private _tTitleRaw = _desc param [1, ""];
+                private _tDesc = if (_tDescRaw isEqualType []) then { _tDescRaw param [0, ""] } else { _tDescRaw };
+                private _tTitle = if (_tTitleRaw isEqualType []) then { _tTitleRaw param [0, ""] } else { _tTitleRaw };
+                private _dp = if (_dest isEqualType [] && { count _dest >= 2 }) then { [round (_dest select 0), round (_dest select 1)] } else { [] };
+                ["task_state", createHashMapFromArray [
+                    ["id", _x],
+                    ["state", _st],
+                    ["title", _tTitle],
+                    ["desc", _tDesc],
+                    ["pos", _dp]
+                ]] call mco_curator_fnc_enqueueEvent;
+            };
+        } forEach _tIds;
+    };
 
     // Slot priority 3: Flush event ring-buffer & coalesced dirty markers (at most every 2s)
     if ((count MCO_CURATOR_Events > 0 || { count MCO_CURATOR_DirtyMarkers > 0 }) && { _now >= MCO_CURATOR_NextEventFlush }) exitWith {

@@ -1662,6 +1662,105 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertFalse(ok_260)
         self.assertTrue(rsn_260.startswith("ai_cap_reached"))
 
+        # 9. Player unit_killed and ace_uncon immediately sync PlayerState without waiting for next slice_a
+        app.handle_ingest({
+            "k": "slice_a", "t": 190.0, "ep": "ep_25",
+            "p": [
+                {"uid": "p1", "n": "Ozan", "p": [4900, 16100, 40], "a": True, "u": False, "bl": 0.2},
+                {"uid": "p2", "n": "Kadircan B", "p": [5546, 21781, 295], "a": True, "u": False},
+            ],
+        })
+        # ace_uncon by uid updates pos + unconscious immediately
+        app.handle_ingest({
+            "k": "events", "t": 192.0, "ep": "ep_25",
+            "ev": [{"t": 191.5, "e": "ace_uncon", "d": {"uid": "p1", "name": "Ozan", "state": True, "pos": [4912, 16115, 41]}}],
+        })
+        self.assertTrue(app.wm.players["p1"].unconscious)
+        self.assertEqual(app.wm.players["p1"].pos, [4912.0, 16115.0, 41.0])
+        # unit_killed by name fallback (legacy recording without uid) flips alive=False and snaps pos immediately
+        app.handle_ingest({
+            "k": "events", "t": 193.0, "ep": "ep_25",
+            "ev": [
+                {"t": 192.5, "e": "unit_killed", "d": {"name": "Kadircan B", "side": "WEST", "player": True, "pos": [5540, 21772, 298]}},
+                {"t": 192.5, "e": "ace_uncon", "d": {"uid": "p2", "name": "Kadircan B", "state": False, "pos": [5540, 21772, 298]}},
+            ],
+        })
+        self.assertFalse(app.wm.players["p2"].alive)
+        self.assertFalse(app.wm.players["p2"].unconscious)
+        self.assertEqual(app.wm.players["p2"].pos, [5540.0, 21772.0, 298.0])
+        # Stale event older than latest slice_a must NOT revert alive state after respawn
+        app.handle_ingest({
+            "k": "slice_a", "t": 200.0, "ep": "ep_25",
+            "p": [{"uid": "p2", "n": "Kadircan B", "p": [20773, 7239, 29], "a": True, "u": False}],
+        })
+        app.handle_ingest({
+            "k": "events", "t": 201.0, "ep": "ep_25",
+            "ev": [{"t": 199.0, "e": "unit_killed", "d": {"uid": "p2", "name": "Kadircan B", "side": "WEST", "player": True, "pos": [5540, 21772, 298]}}],
+        })
+        self.assertTrue(app.wm.players["p2"].alive)
+        self.assertEqual(app.wm.players["p2"].pos, [20773.0, 7239.0, 29.0])
+
+        # 10. Event-driven sync for group kills/u-pruning, captives, vehicle shots/blasts, Zeus edits, player veh/respawn, killer/rocket anchors, and task_state
+        app.handle_ingest({
+            "k": "slice_b", "t": 210.0, "ep": "ep_25", "sw": 2, "fin": True,
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "n": 2, "eff": 2, "p": [5500, 16100, 50], "b": "AWARE", "vc": "CUP_I_Hilux_DSHKM_IND_G_F", "vmob": True, "vgun": True, "u": [[5500, 16100, 90, 0, "L"], [5502, 16101, 90, 0, "V"]]},
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "n": 3, "eff": 3, "p": [5200, 16100, 50], "b": "AWARE", "vc": "", "u": [[5200, 16100, 0, 0, "L"], [5215, 16105, 0, 0, ""], [5230, 16110, 0, 0, ""]]},
+            ],
+        })
+        app.wm.assets = [["CUP_I_Hilux_DSHKM_IND_G_F", [5500, 16100, 50], 2, 0, 0.0]]
+        app.handle_ingest({
+            "k": "slice_a", "t": 211.0, "ep": "ep_25",
+            "p": [
+                {"uid": "p1", "n": "Ozan", "p": [4900, 16100, 40], "a": True, "u": False, "vh": "", "vid": ""},
+                {"uid": "p2", "n": "Kadircan B", "p": [4905, 16100, 40], "a": False, "u": False, "spc": True},
+            ],
+            "spec": ["Kadircan B"],
+        })
+        app.handle_ingest({
+            "k": "events", "t": 215.0, "ep": "ep_25",
+            "ev": [
+                # Vehicle shot steers vehicle group pos + COMBAT immediately
+                {"t": 212.0, "e": "shot", "d": {"player": False, "gid": 1, "side": "GUER", "pos": [5530, 16120, 50]}},
+                # Multi-man foot squad shot flips COMBAT without jittering group leader pos
+                {"t": 212.2, "e": "shot", "d": {"player": False, "gid": 2, "side": "GUER", "pos": [5230, 16110, 50]}},
+                # Player AT launch anchors shooter pos & dir (while smoke landing pos does NOT!)
+                {"t": 212.5, "e": "ordnance", "d": {"k": "rocket", "player": True, "uid": "p1", "by": "Ozan", "dir": 75, "pos": [4920, 16108, 40]}},
+                {"t": 212.8, "e": "ordnance", "d": {"k": "smoke", "player": True, "uid": "p1", "by": "Ozan", "dir": 75, "pos": [4980, 16150, 40]}},
+                # Partial kill prunes nearest u entry and anchors killer pos
+                {"t": 213.0, "e": "unit_killed", "d": {"gid": 2, "side": "GUER", "player": False, "k_player": True, "k_uid": "p1", "k_name": "Ozan", "k_pos": [4924, 16110, 40], "pos": [5215, 16105, 50]}},
+                # Handcuff decrements effective count & marks u state=2
+                {"t": 213.2, "e": "ace_captive", "d": {"gid": 2, "state": True, "pos": [5230, 16110, 50]}},
+                # Vehicle blast marks vmob/vgun=False and removes from wm.assets
+                {"t": 213.5, "e": "blast", "d": {"id": "b_sync", "gid": 1, "cls": "CUP_I_Hilux_DSHKM_IND_G_F", "k_player": True, "lc": 0, "pos": [5535, 16125, 50]}},
+                # Player mount & respawn sync immediately
+                {"t": 214.0, "e": "player_veh", "d": {"uid": "p1", "name": "Ozan", "in": True, "vh": "B_MRAP_01_F", "vid": "2:99", "a": True, "u": False, "dir": 180, "pos": [4930, 16112, 40]}},
+                {"t": 214.2, "e": "player_respawn", "d": {"uid": "p2", "name": "Kadircan B", "dir": 90, "pos": [20777, 7239, 28]}},
+                # Immediate task_state resolves task without waiting 50s for slice_c
+                {"t": 214.5, "e": "task_state", "d": {"id": "t1", "state": "SUCCEEDED", "title": "Investigate Negades", "desc": "", "pos": [4900, 16100]}},
+            ],
+        })
+        self.assertEqual(app.wm.groups[1].behaviour, "COMBAT")
+        self.assertEqual(app.wm.groups[1].pos[:2], [5535.0, 16125.0])
+        self.assertFalse(app.wm.groups[1].veh_can_move)
+        self.assertFalse(app.wm.groups[1].veh_can_fire)
+        self.assertEqual(app.wm.assets, [])
+        self.assertEqual(app.wm.groups[2].behaviour, "COMBAT")
+        self.assertEqual(app.wm.groups[2].pos[:2], [5200.0, 16100.0])  # multi-man foot squad leader not jittered
+        self.assertEqual(app.wm.groups[2].count, 2)
+        self.assertEqual(app.wm.groups[2].captives, 1)
+        self.assertEqual(app.wm.groups[2].combat_effective, 1)
+        self.assertEqual(len(app.wm.groups[2].units), 2)
+        self.assertEqual(app.wm.groups[2].units[1][3], 2)
+        self.assertEqual(app.wm.players["p1"].vehicle, "B_MRAP_01_F")
+        self.assertEqual(app.wm.players["p1"].veh_id, "2:99")
+        self.assertEqual(app.wm.players["p1"].pos[:2], [4930.0, 16112.0])
+        self.assertTrue(app.wm.players["p2"].alive)
+        self.assertFalse(app.wm.players["p2"].spectator)
+        self.assertNotIn("Kadircan B", app.wm.spectators)
+        self.assertEqual(app.wm.tasks[0]["state"], "SUCCEEDED")
+        self.assertTrue(any(e["cat"] == "TASK" and "SUCCEEDED" in e["text"] for e in app.event_log))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

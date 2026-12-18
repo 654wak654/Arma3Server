@@ -21,7 +21,10 @@ switch (_step) do {
             _tIds = (_players select 0) call BIS_fnc_tasksUnit;
         };
         private _tasks = [];
+        if (!_arg) then { MCO_CURATOR_TaskStates = createHashMap; };
         {
+            private _st = _x call BIS_fnc_taskState;
+            if (_st != "") then { MCO_CURATOR_TaskStates set [_x, _st]; };
             private _desc = _x call BIS_fnc_taskDescription;
             private _dest = _x call BIS_fnc_taskDestination;
             private _tDescRaw = _desc param [0, ""];
@@ -29,7 +32,7 @@ switch (_step) do {
             private _tDesc = if (_tDescRaw isEqualType []) then { _tDescRaw param [0, ""] } else { _tDescRaw };
             private _tTitle = if (_tTitleRaw isEqualType []) then { _tTitleRaw param [0, ""] } else { _tTitleRaw };
             private _dp = if (_dest isEqualType [] && { count _dest >= 2 }) then { [round (_dest select 0), round (_dest select 1)] } else { [] };
-            _tasks pushBack [_x, _x call BIS_fnc_taskState, _tTitle, _tDesc, _dp];
+            _tasks pushBack [_x, _st, _tTitle, _tDesc, _dp];
         } forEach _tIds;
 
         private _basePos = getMarkerPos "respawn_west";
@@ -107,7 +110,8 @@ switch (_step) do {
                 [round (_p select 0), round (_p select 1), round (_p select 2)],
                 count (crew _x),
                 locked _x,
-                round ((damage _x) * 100) / 100
+                round ((damage _x) * 100) / 100,
+                netId _x
             ];
         } forEach _arg;
 

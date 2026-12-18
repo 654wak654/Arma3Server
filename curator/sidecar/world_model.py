@@ -201,6 +201,7 @@ class WorldModel:
         self.snapshot_id: int = 0
 
         self.players: dict[str, PlayerState] = {}
+        self._player_obs_t: dict[str, float] = {}
         self.spectators: list[str] = []
         self.fobs: list[list[Any]] = []
         self.rally_points: list[list[Any]] = []
@@ -250,6 +251,7 @@ class WorldModel:
         self.mission_time = 0.0
         self.snapshot_id = 0
         self.players.clear()
+        self._player_obs_t.clear()
         self.spectators.clear()
         self.fobs.clear()
         self.rally_points.clear()
@@ -281,6 +283,110 @@ class WorldModel:
 
     def is_enemy_side(self, sd: str) -> bool:
         return sd in self.enemy_sides
+
+    def _find_player(self, uid: str, name: str) -> PlayerState | None:
+        if uid and uid in self.players:
+            return self.players[uid]
+        if name:
+            for p in self.players.values():
+                if p.name == name:
+                    return p
+        return None
+
+    @staticmethod
+    def _valid_pos(pos: Any) -> list[float] | None:
+        if not isinstance(pos, list) or len(pos) < 2:
+            return None
+        x, y = float(pos[0]), float(pos[1])
+        if x == 0.0 and y == 0.0:
+            return None
+        return [x, y, float(pos[2])] if len(pos) > 2 else [x, y]
+
+    @staticmethod
+    def _prune_group_unit(units: list[list[Any]], pos: list[float] | None, target_count: int, max_dist: float = 25.0) -> None:
+        if not units:
+            return
+        if pos is not None:
+            best_i = -1
+            best_d = 1e9
+            for i, u in enumerate(units):
+                if isinstance(u, list) and len(u) >= 2:
+                    d = math.hypot(float(u[0]) - pos[0], float(u[1]) - pos[1])
+                    if d < best_d:
+                        best_d = d
+                        best_i = i
+            if best_i >= 0 and (best_d <= max_dist or len(units) > target_count):
+                units.pop(best_i)
+                return
+        if len(units) > target_count:
+            units.pop()
+
+    @staticmethod
+    def _set_group_unit_state(units: list[list[Any]], pos: list[float] | None, state: int, max_dist: float = 25.0) -> None:
+        if not units or pos is None:
+            return
+        best_i = -1
+        best_d = max_dist
+        for i, u in enumerate(units):
+            if isinstance(u, list) and len(u) >= 4:
+                d = math.hypot(float(u[0]) - pos[0], float(u[1]) - pos[1])
+                if d <= best_d:
+                    best_d = d
+                    best_i = i
+        if best_i >= 0:
+            units[best_i] = list(units[best_i])
+            units[best_i][3] = state
+
+    def _anchor_player_pos(
+        self,
+        uid: str,
+        name: str,
+        pos: list[float] | None,
+        et: float,
+        direction: int | None = None,
+    ) -> None:
+        if pos is None:
+            return
+        p = self._find_player(uid, name)
+        if p is None or not p.alive or et < self._player_obs_t.get(p.uid, -1.0):
+            return
+        p.pos = [pos[0], pos[1], pos[2] if len(pos) > 2 else p.pos[2]]
+        if direction is not None and not p.vehicle:
+            p.direction = direction
+        self._player_obs_t[p.uid] = et
+        if p.veh_id:
+            for c in self.players.values():
+                if c.uid != p.uid and c.alive and c.veh_id == p.veh_id and et >= self._player_obs_t.get(c.uid, -1.0):
+                    c.pos = [pos[0], pos[1], pos[2] if len(pos) > 2 else c.pos[2]]
+                    self._player_obs_t[c.uid] = et
+
+    def _apply_task_state(
+        self,
+        tid: str,
+        state: str,
+        title: str,
+        desc: str,
+        pos: Any,
+    ) -> dict[str, Any] | None:
+        if not tid or not state:
+            return None
+        pos_clean = list(pos) if isinstance(pos, list) and len(pos) >= 2 else []
+        for tk in self.tasks:
+            if tk["id"] == tid:
+                prev_st = tk["state"]
+                tk["state"] = state
+                if title and (not tk.get("title") or tk["title"] == tid):
+                    tk["title"] = title
+                if desc:
+                    tk["desc"] = desc
+                if pos_clean and not tk.get("pos"):
+                    tk["pos"] = pos_clean
+                if prev_st != state and state in ("SUCCEEDED", "FAILED"):
+                    return tk
+                return None
+        tk = {"id": tid, "state": state, "title": title or tid, "desc": desc, "pos": pos_clean}
+        self.tasks.append(tk)
+        return tk if state in ("SUCCEEDED", "FAILED") else None
 
     def _classify_radio(self, g: GroupState) -> str:
         """Hardware-first + role/faction-tier radio classification (per Milestone 0)."""
@@ -593,9 +699,11 @@ class WorldModel:
                     direction=int(pd.get("dir", 0)),
                     spectator=is_spec,
                 )
+                self._player_obs_t[uid] = t
             for gone in list(self.players.keys()):
                 if gone not in seen_uids:
                     del self.players[gone]
+                    self._player_obs_t.pop(gone, None)
             self.fobs = list(pkt.get("fobs", []))
             self.rally_points = list(pkt.get("rps", []))
             self._update_isolation_clock(t)
@@ -674,25 +782,73 @@ class WorldModel:
                         self.zeus_actions.pop(0)
                     if zgid >= 0:
                         self.zeus_touched_gids[zgid] = et
+                    if zgrp is not None and zgrp.count > 0 and et > zgrp.last_obs_t:
+                        zact = str(ed.get("act", ""))
+                        zcls = str(ed.get("cls") or "")
+                        zpos = self._valid_pos(ed.get("pos"))
+                        if zact == "object_deleted":
+                            if zgrp.veh_cls and zcls == zgrp.veh_cls:
+                                zgrp.veh_cls = ""
+                                zgrp.veh_cat = ""
+                                zgrp.veh_can_move = True
+                                zgrp.veh_can_fire = True
+                            else:
+                                zgrp.count = max(0, zgrp.count - 1)
+                                if zgrp.explicit_eff is not None:
+                                    zgrp.explicit_eff = max(0, min(zgrp.count, zgrp.explicit_eff - 1))
+                                self._prune_group_unit(zgrp.units, zpos, zgrp.count)
+                                if zgrp.count == 0:
+                                    zgrp.unconscious = 0
+                                    zgrp.captives = 0
+                                    zgrp.perceptions = []
+                                    zgrp.units = []
+                        elif zact == "object_edited" and zpos is not None and (zgrp.count == 1 or (zgrp.veh_cls and zcls == zgrp.veh_cls)):
+                            zgrp.pos = [zpos[0], zpos[1], zpos[2] if len(zpos) > 2 else zgrp.pos[2]]
                     signals.append({"type": "zeus_edit", "data": ed, "t": et})
                 elif ek == "unit_killed":
                     if ed.get("k_player") and self.is_enemy_side(str(ed.get("side", ""))):
                         self.first_stealth_hostile_event = True
                     kgid = int(ed.get("gid", -1))
                     kg = self.groups.get(kgid)
+                    vpos = self._valid_pos(ed.get("pos"))
+                    if ed.get("player"):
+                        kp = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
+                        if kp is not None and et >= self._player_obs_t.get(kp.uid, -1.0):
+                            kp.alive = False
+                            kp.unconscious = False
+                            kp.cardiac_arrest = False
+                            kp.cardiac_since = None
+                            kp.bleeding = 0.0
+                            kp.suppression = 0.0
+                            if vpos is not None:
+                                kp.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else kp.pos[2]]
+                            self._player_obs_t[kp.uid] = et
                     if kg is not None and not ed.get("player"):
                         if kg.count > 0 and et > kg.last_obs_t:
                             kg.count = max(0, kg.count - 1)
                             if kg.explicit_eff is not None:
                                 dec = 0 if ed.get("uc") else 1
                                 kg.explicit_eff = max(0, min(kg.count, kg.explicit_eff - dec))
+                            self._prune_group_unit(kg.units, vpos, kg.count)
                             if kg.count == 0:
+                                if vpos is not None:
+                                    kg.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else kg.pos[2]]
                                 kg.unconscious = 0
                                 kg.captives = 0
                                 kg.perceptions = []
                                 kg.units = []
                         if self.is_enemy_side(kg.side):
                             self._mark_combat_activity(kg, et, casualty=True)
+                    kpos = self._valid_pos(ed.get("k_pos"))
+                    if ed.get("k_player"):
+                        self._anchor_player_pos(str(ed.get("k_uid", "")), str(ed.get("k_name", "")), kpos, et)
+                    else:
+                        killer_gid = int(ed.get("k_gid", -1))
+                        kgrp = self.groups.get(killer_gid) if killer_gid >= 0 else None
+                        if kgrp is not None and kgrp.count > 0 and et > kgrp.last_obs_t:
+                            kgrp.behaviour = "COMBAT"
+                            if kpos is not None and (kgrp.veh_cls or kgrp.count == 1):
+                                kgrp.pos = [kpos[0], kpos[1], kpos[2] if len(kpos) > 2 else kgrp.pos[2]]
                     self.recent_kills.append({"t": et, **ed})
                     if len(self.recent_kills) > 30:
                         self.recent_kills.pop(0)
@@ -700,11 +856,22 @@ class WorldModel:
                 elif ek == "civ_killed":
                     cgid = int(ed.get("gid", -1))
                     cg = self.groups.get(cgid)
+                    vpos = self._valid_pos(ed.get("pos"))
                     if cg is not None and cg.count > 0 and et > cg.last_obs_t:
                         cg.count = max(0, cg.count - 1)
                         if cg.explicit_eff is not None:
                             dec = 0 if ed.get("uc") else 1
                             cg.explicit_eff = max(0, min(cg.count, cg.explicit_eff - dec))
+                        self._prune_group_unit(cg.units, vpos, cg.count)
+                        if cg.count == 0:
+                            if vpos is not None:
+                                cg.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else cg.pos[2]]
+                            cg.unconscious = 0
+                            cg.captives = 0
+                            cg.perceptions = []
+                            cg.units = []
+                    if ed.get("k_player"):
+                        self._anchor_player_pos(str(ed.get("k_uid", "")), str(ed.get("k_name", "")), self._valid_pos(ed.get("k_pos")), et)
                     self.recent_kills.append({"t": et, "civ": True, **ed})
                     if len(self.recent_kills) > 30:
                         self.recent_kills.pop(0)
@@ -718,17 +885,125 @@ class WorldModel:
                     )
                     if ed.get("k_player") and not at_base:
                         self.first_stealth_hostile_event = True
+                    vbpos = self._valid_pos(ed.get("pos"))
+                    bcls = str(ed.get("cls", ""))
+                    bgid = int(ed.get("gid", -1))
+                    bgrp = self.groups.get(bgid) if bgid >= 0 else None
+                    if bgrp is None and bcls and vbpos is not None:
+                        best_d = 30.0
+                        for g in self.groups.values():
+                            if g.count > 0 and g.veh_cls == bcls:
+                                d = math.hypot(g.pos[0] - vbpos[0], g.pos[1] - vbpos[1])
+                                if d <= best_d:
+                                    best_d = d
+                                    bgrp = g
+                    if bgrp is not None and bgrp.count > 0 and et > bgrp.last_obs_t:
+                        bgrp.veh_can_move = False
+                        bgrp.veh_can_fire = False
+                        if vbpos is not None:
+                            bgrp.pos = [vbpos[0], vbpos[1], vbpos[2] if len(vbpos) > 2 else bgrp.pos[2]]
+                    bvid = str(ed.get("vid", ""))
+                    if self.assets and (bvid or (bcls and vbpos is not None)):
+                        ref_pts: list[list[float]] = []
+                        if vbpos is not None:
+                            ref_pts.append(vbpos)
+                        if bgrp is not None and len(bgrp.start_pos) >= 2:
+                            ref_pts.append(bgrp.start_pos)
+
+                        def _asset_destroyed(a: Any) -> bool:
+                            if not isinstance(a, list) or len(a) < 2:
+                                return False
+                            if bvid and len(a) >= 6 and str(a[5]) == bvid:
+                                return True
+                            if bcls and str(a[0]) == bcls and isinstance(a[1], list) and len(a[1]) >= 2:
+                                return any(math.hypot(float(a[1][0]) - rp[0], float(a[1][1]) - rp[1]) <= 30.0 for rp in ref_pts)
+                            return False
+
+                        self.assets = [a for a in self.assets if not _asset_destroyed(a)]
                     signals.append({"type": "blast", "data": ed, "t": et})
                 elif ek == "shot":
                     sgid = int(ed.get("gid", -1))
                     sg = self.groups.get(sgid)
                     if sg is not None and self.is_enemy_side(sg.side):
                         self._mark_combat_activity(sg, et, casualty=False)
+                        if sg.count > 0 and et > sg.last_obs_t:
+                            sg.behaviour = "COMBAT"
+                            spos = self._valid_pos(ed.get("pos"))
+                            if spos is not None and (sg.veh_cls or sg.count == 1):
+                                sg.pos = [spos[0], spos[1], spos[2] if len(spos) > 2 else sg.pos[2]]
                     signals.append({"type": "shot", "data": ed, "t": et})
                 elif ek == "ace_uncon":
+                    up = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
+                    if up is not None and up.alive and et >= self._player_obs_t.get(up.uid, -1.0):
+                        up.unconscious = bool(ed.get("state", False))
+                        upos = self._valid_pos(ed.get("pos"))
+                        if upos is not None:
+                            up.pos = [upos[0], upos[1], upos[2] if len(upos) > 2 else up.pos[2]]
+                        self._player_obs_t[up.uid] = et
                     signals.append({"type": "ace_uncon", "data": ed, "t": et})
                 elif ek == "ace_captive":
+                    cgid = int(ed.get("gid", -1))
+                    cg = self.groups.get(cgid)
+                    if cg is not None and cg.count > 0 and et > cg.last_obs_t:
+                        cst = bool(ed.get("state", False))
+                        cg.captives = min(cg.count, cg.captives + 1) if cst else max(0, cg.captives - 1)
+                        if cg.explicit_eff is not None:
+                            cg.explicit_eff = max(0, min(cg.count, cg.explicit_eff + (-1 if cst else 1)))
+                        self._set_group_unit_state(cg.units, self._valid_pos(ed.get("pos")), 2 if cst else 0)
                     signals.append({"type": "ace_captive", "data": ed, "t": et})
+                elif ek == "player_respawn":
+                    rp = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
+                    if rp is not None and et >= self._player_obs_t.get(rp.uid, -1.0):
+                        rp.alive = True
+                        rp.unconscious = False
+                        rp.cardiac_arrest = False
+                        rp.cardiac_since = None
+                        rp.blood_volume = 6.0
+                        rp.bleeding = 0.0
+                        rp.open_wounds = 0
+                        rp.fracture = False
+                        rp.limping = False
+                        rp.pain = 0.0
+                        rp.suppression = 0.0
+                        rp.vehicle = ""
+                        rp.veh_id = ""
+                        rp.spectator = False
+                        rpos = self._valid_pos(ed.get("pos"))
+                        if rpos is not None:
+                            rp.pos = [rpos[0], rpos[1], rpos[2] if len(rpos) > 2 else rp.pos[2]]
+                        if "dir" in ed:
+                            rp.direction = int(ed["dir"])
+                        if rp.name in self.spectators:
+                            self.spectators = [s for s in self.spectators if s != rp.name]
+                        self._player_obs_t[rp.uid] = et
+                    signals.append({"type": "player_respawn", "data": ed, "t": et})
+                elif ek == "player_veh":
+                    vp = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
+                    if vp is not None and et >= self._player_obs_t.get(vp.uid, -1.0):
+                        if "a" in ed:
+                            vp.alive = bool(ed["a"])
+                        if "u" in ed:
+                            vp.unconscious = bool(ed["u"])
+                        in_v = bool(ed.get("in", False))
+                        vp.vehicle = str(ed.get("vh", "")) if in_v else ""
+                        vp.veh_id = str(ed.get("vid", "")) if in_v else ""
+                        vpos = self._valid_pos(ed.get("pos"))
+                        if vpos is not None:
+                            vp.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else vp.pos[2]]
+                        if "dir" in ed:
+                            vp.direction = int(ed["dir"])
+                        self._player_obs_t[vp.uid] = et
+                    signals.append({"type": "player_veh", "data": ed, "t": et})
+                elif ek == "task_state":
+                    resolved_tk = self._apply_task_state(
+                        str(ed.get("id", "")),
+                        str(ed.get("state", "")),
+                        _unwrap_task_str(ed.get("title", "")),
+                        _unwrap_task_str(ed.get("desc", "")),
+                        ed.get("pos"),
+                    )
+                    if resolved_tk is not None:
+                        signals.append({"type": "task_resolved", "task": resolved_tk, "t": et})
                 elif ek == "marker_set":
                     mid = str(ed.get("id", ""))
                     if mid:
@@ -740,6 +1015,24 @@ class WorldModel:
                         self._delete_marker(mid)
                         signals.append({"type": "marker_del", "data": ed, "t": et})
                 elif ek == "ordnance":
+                    if ed.get("k") in ("rocket", "mortar"):
+                        opos = self._valid_pos(ed.get("pos"))
+                        odir = int(ed["dir"]) if "dir" in ed else None
+                        if ed.get("player"):
+                            self._anchor_player_pos(str(ed.get("uid", "")), str(ed.get("by", "")), opos, et, direction=odir)
+                        else:
+                            ogid = int(ed.get("gid", -1))
+                            if ogid < 0:
+                                by_s = str(ed.get("by", ""))
+                                if by_s.startswith("G") and by_s[1:].isdigit():
+                                    ogid = int(by_s[1:])
+                            og = self.groups.get(ogid) if ogid >= 0 else None
+                            if og is not None and og.count > 0 and et > og.last_obs_t:
+                                og.behaviour = "COMBAT"
+                                if opos is not None and (og.veh_cls or og.count == 1):
+                                    og.pos = [opos[0], opos[1], opos[2] if len(opos) > 2 else og.pos[2]]
+                                    if odir is not None:
+                                        og.direction = odir
                     self.recent_ordnance.append({"t": et, **ed})
                     if len(self.recent_ordnance) > 40:
                         self.recent_ordnance.pop(0)
