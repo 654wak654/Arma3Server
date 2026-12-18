@@ -19,5 +19,5 @@ exec python3 /app/sidecar/server.py \
     --mode "${CURATOR_MODE:-SHADOW}" \
     --model "${CURATOR_MODEL:-gemini-4-neon}" \
     --thinking "${CURATOR_THINKING:-high}" \
-    --hat-b-model "${CURATOR_HAT_B_MODEL:-gemini-4-hydrogen}" \
+    --hat-b-model "${CURATOR_HAT_B_MODEL:-gemini-helium}" \
     --hat-b-thinking "${CURATOR_HAT_B_THINKING:-high}"

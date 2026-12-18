@@ -228,7 +228,7 @@ def main() -> int:
     ap.add_argument("recording", type=Path, help="Input .jsonl op recording")
     ap.add_argument("--model", default="gemini-4-neon")
     ap.add_argument("--thinking", default="high")
-    ap.add_argument("--hat-b-model", default="gemini-4-hydrogen")
+    ap.add_argument("--hat-b-model", default="gemini-helium")
     ap.add_argument("--hat-b-thinking", default="high")
     ap.add_argument("--seed", type=int, default=None, help="Override RNG seed (defaults to recording session_header / epoch seed)")
     ap.add_argument("--no-llm", action="store_true", help="Use deterministic mock brain (0 API calls)")

@@ -818,7 +818,7 @@
     }
 
     const llm = h.llm || {};
-    const mVal = `${llm.model || "gemini-4-hydrogen"}|${llm.thinking || "high"}`;
+    const mVal = `${llm.model || "gemini-helium"}|${llm.thinking || "high"}`;
     const sel = document.getElementById("modelSel");
     if ([...sel.options].some((o) => o.value === mVal)) sel.value = mVal;
 

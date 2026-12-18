@@ -1156,7 +1156,7 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                     app.llm.model = model
                     app.llm.thinking_level = thinking
                     if "hat_b_model" in body:
-                        app.llm.hat_b_model = str(body.get("hat_b_model") or "").strip() or "gemini-4-hydrogen"
+                        app.llm.hat_b_model = str(body.get("hat_b_model") or "").strip() or "gemini-helium"
                     if "hat_b_thinking" in body:
                         app.llm.hat_b_thinking_level = str(body.get("hat_b_thinking") or "").strip() or "high"
                     res = {
@@ -1216,7 +1216,7 @@ def main() -> int:
     ap.add_argument("--ingest-port", type=int, default=int(os.environ.get("CURATOR_INGEST_PORT", "18771")))
     ap.add_argument("--model", default=os.environ.get("CURATOR_MODEL", "gemini-4-neon"))
     ap.add_argument("--thinking", default=os.environ.get("CURATOR_THINKING", "high"))
-    ap.add_argument("--hat-b-model", default=os.environ.get("CURATOR_HAT_B_MODEL", "gemini-4-hydrogen"))
+    ap.add_argument("--hat-b-model", default=os.environ.get("CURATOR_HAT_B_MODEL", "gemini-helium"))
     ap.add_argument("--hat-b-thinking", default=os.environ.get("CURATOR_HAT_B_THINKING", "high"))
     ap.add_argument("--mode", default=os.environ.get("CURATOR_MODE", "SHADOW"))
     ap.add_argument("--token", default=os.environ.get("MCO_CURATOR_TOKEN", ""))

@@ -271,10 +271,10 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertIn("error", usage)
         self.assertEqual(parsed["actions"][0]["kind"], "noop")
 
-        # Verify split-hat routing, omit-to-hydrogen default, and per-hat official pricing
+        # Verify split-hat routing, omit-to-helium default, and per-hat official pricing
         sh = GeminiCuratorClient(model="gemini-4-neon", thinking_level="high", hat_b_model="", dry_mock=True)
         self.assertEqual(sh.model_for_hat("A"), ("gemini-4-neon", "high"))
-        self.assertEqual(sh.model_for_hat("B"), ("gemini-4-hydrogen", "high"))
+        self.assertEqual(sh.model_for_hat("B"), ("gemini-helium", "high"))
         sh._record_usage({"input": 1_000_000, "cached": 0, "output": 0, "thought": 0}, model=sh.model_for_hat("A")[0])
         sh._record_usage({"input": 1_000_000, "cached": 0, "output": 0, "thought": 0}, model=sh.model_for_hat("B")[0])
         self.assertAlmostEqual(sh.est_cost_usd, 4.50, places=4)
@@ -331,7 +331,7 @@ class TestCuratorRemediation(unittest.TestCase):
         )
         ok_b, rsn_b = app.decide_proposal("prop_4", True, "zeus@mcore.xyz")
         self.assertTrue(ok_b, rsn_b)
-        self.assertEqual(app.fsm.proposals[-1].model, "gemini-4-hydrogen [mock]")
+        self.assertEqual(app.fsm.proposals[-1].model, "gemini-helium [mock]")
 
         # Advance time +200s -> prop_2 is now stale (>120s) -> rejected!
         app.wm.mission_time = 350.0

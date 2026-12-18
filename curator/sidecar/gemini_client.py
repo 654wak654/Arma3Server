@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 # Official Gemini API Standard Paid pricing (USD per 1M tokens; output includes thinking tokens)
 MODEL_PRICING_PER_M = {
+    "gemini-helium": {"in": 1.50, "cached": 0.075, "out": 7.50},
     "gemini-4-hydrogen": {"in": 1.50, "cached": 0.075, "out": 7.50},
     "gemini-4-neon": {"in": 3.00, "cached": 0.15, "out": 15.00},
     "gemini-4-carbon": {"in": 4.00, "cached": 0.20, "out": 20.00},
@@ -34,7 +35,7 @@ MODEL_PRICING_PER_M = {
 
 def estimate_usage_cost(model: str, usage: dict[str, Any]) -> float:
     m_base = str(model).split(" ", 1)[0]
-    rates = MODEL_PRICING_PER_M.get(m_base, MODEL_PRICING_PER_M["gemini-4-hydrogen"])
+    rates = MODEL_PRICING_PER_M.get(m_base, MODEL_PRICING_PER_M["gemini-helium"])
     in_t = int(usage.get("input", 0) or 0)
     cached_t = int(usage.get("cached", 0) or 0)
     out_t = int(usage.get("output", 0) or 0)
@@ -174,7 +175,7 @@ class GeminiCuratorClient:
     ) -> None:
         self.model = model
         self.thinking_level = thinking_level
-        self.hat_b_model = (hat_b_model or "").strip() or "gemini-4-hydrogen"
+        self.hat_b_model = (hat_b_model or "").strip() or "gemini-helium"
         self.hat_b_thinking_level = (hat_b_thinking_level or "").strip() or "high"
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
         self.dry_mock = dry_mock
