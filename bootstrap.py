@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from logging import FileHandler, Formatter, StreamHandler, getLogger
 from os import getenv
 from pathlib import Path
-from shutil import copy2, copyfileobj, disk_usage, rmtree
+from shutil import copy2, copyfileobj, disk_usage, rmtree, which
 from subprocess import DEVNULL, run
 
 ROOT_PATH = Path(__file__).resolve().parent
@@ -34,6 +34,104 @@ def _resolve_dl_dir() -> Path:
 
 
 DL_DIR = _resolve_dl_dir()
+_NICE_CMD = ["nice", "-n", "10"] if (os.name == "posix" and which("nice")) else []
+
+
+def _parse_cpulist(text: str) -> set[int]:
+    ids: set[int] = set()
+    for part in text.strip().split(","):
+        if not part:
+            continue
+        if "-" in part:
+            lo, hi = part.split("-", 1)
+            ids.update(range(int(lo), int(hi) + 1))
+        else:
+            ids.add(int(part))
+    return ids
+
+
+def detect_cpu_topology() -> tuple[int, int]:
+    """Return (physical_cores, logical_cpus) available to this process."""
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        allowed = list(range(os.cpu_count() or 1))
+    logical = max(1, len(allowed))
+    allowed_set = set(allowed)
+
+    cores: set[frozenset[int]] = set()
+    sys_cpu = Path("/sys/devices/system/cpu")
+    for cpu in allowed:
+        topo = sys_cpu / f"cpu{cpu}" / "topology"
+        siblings: set[int] | None = None
+        for fname in ("core_cpus_list", "thread_siblings_list"):
+            path = topo / fname
+            if path.is_file():
+                try:
+                    siblings = _parse_cpulist(path.read_text(encoding="utf-8")) & allowed_set
+                    if siblings:
+                        break
+                except (OSError, ValueError):
+                    pass
+        if siblings:
+            cores.add(frozenset(siblings))
+
+    physical = len(cores) if cores else logical
+    return physical, logical
+
+
+def resolve_worker_counts() -> tuple[int, int, int, int]:
+    """Return (physical_cores, logical_cpus, download_workers, extract_workers).
+
+    On SMT hosts (logical > physical, e.g. Hetzner CCX33 / GCP c4d-standard-8 at
+    4P/8L), run 1 single-threaded 7z extractor per physical core so SMT siblings
+    stay free for HTTPS downloads, TCP softirq, and the Curator Docker build.
+    On non-SMT hosts (logical == physical), reserve 1 core for network/build I/O.
+    """
+    physical, logical = detect_cpu_topology()
+    extract_workers = max(1, physical) if logical > physical else max(1, physical - 1)
+    download_workers = max(4, min(8, logical))
+    return physical, logical, download_workers, extract_workers
+
+
+def _resolve_staging_budget(dl_dir: Path) -> int:
+    target = dl_dir.parent if dl_dir.parent.exists() else ROOT_PATH
+    try:
+        free = disk_usage(target).free
+    except OSError:
+        return 2 * 1024**3
+    cap = free // 2 if str(dl_dir).startswith("/dev/shm") else free // 4
+    return max(512 * 1024**2, min(4 * 1024**3, cap))
+
+
+class _StagingBudget:
+    """Bounds compressed archive bytes queued in DL_DIR ahead of 7z extraction."""
+
+    def __init__(self, max_bytes: int):
+        self._max = max(1, max_bytes)
+        self._used = 0
+        self._aborted = False
+        self._cond = threading.Condition()
+
+    def acquire(self, size: int, abort_event: threading.Event) -> int | None:
+        need = max(1, min(size, self._max))
+        with self._cond:
+            while not self._aborted and not abort_event.is_set() and self._used > 0 and self._used + need > self._max:
+                self._cond.wait(timeout=0.5)
+            if self._aborted or abort_event.is_set():
+                return None
+            self._used += need
+            return need
+
+    def release(self, amount: int) -> None:
+        with self._cond:
+            self._used = max(0, self._used - amount)
+            self._cond.notify_all()
+
+    def abort(self) -> None:
+        with self._cond:
+            self._aborted = True
+            self._cond.notify_all()
 
 logger = getLogger("bootstrap_logger")
 logger.setLevel("INFO")
@@ -254,49 +352,95 @@ def fetch_manifest(meta_url: str) -> tuple[str, list[tuple[str, int, bool]]]:
     return base_url, entries
 
 
-def download_and_extract_modfile(base_url: str, rel_path: str, is_raw: bool):
+def extract_modfile(
+    rel_path: str,
+    temp_path: Path,
+    reserved: int,
+    budget: _StagingBudget,
+    abort_event: threading.Event,
+):
+    target_path = ROOT_PATH / "mods" / rel_path
+    archive_rel = f"{rel_path}.7z"
+    stage_dir = TEMP_DIR / "ext" / rel_path
+    try:
+        if abort_event.is_set():
+            return
+        logger.info(f"Extracting '{archive_rel}'...")
+        rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        run(
+            [*_NICE_CMD, "7z", "x", "-mmt=1", str(temp_path), f"-o{stage_dir}", "-aoa"],
+            stdout=DEVNULL,
+            check=True,
+        )
+        temp_path.unlink(missing_ok=True)
+        extracted = [
+            p
+            for p in stage_dir.iterdir()
+            if p.is_file() and not p.name.lower().endswith(".chash")
+        ]
+        if len(extracted) != 1:
+            raise RuntimeError(
+                f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}"
+            )
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        extracted[0].replace(target_path)
+        if rel_path.endswith(".bikey"):
+            copy2(target_path, ROOT_PATH / "keys")
+    except BaseException:
+        abort_event.set()
+        budget.abort()
+        raise
+    finally:
+        temp_path.unlink(missing_ok=True)
+        rmtree(stage_dir, ignore_errors=True)
+        budget.release(reserved)
+
+
+def download_modfile(
+    base_url: str,
+    rel_path: str,
+    compressed_size: int,
+    is_raw: bool,
+    extract_pool: ThreadPoolExecutor,
+    budget: _StagingBudget,
+    abort_event: threading.Event,
+):
+    if abort_event.is_set():
+        return None
     target_path = ROOT_PATH / "mods" / rel_path
 
     if is_raw:
         url = f"{base_url}/{encode_url_path(rel_path)}"
         logger.info(f"Downloading '{rel_path}'...")
         http_download(url, target_path)
-    else:
-        archive_rel = f"{rel_path}.7z"
-        url = f"{base_url}/{encode_url_path(archive_rel)}"
-        temp_path = DL_DIR / "dl" / archive_rel
-        stage_dir = TEMP_DIR / "ext" / rel_path
+        if rel_path.endswith(".bikey"):
+            copy2(target_path, ROOT_PATH / "keys")
+        return None
 
+    reserved = budget.acquire(compressed_size, abort_event)
+    if reserved is None:
+        return None
+    archive_rel = f"{rel_path}.7z"
+    url = f"{base_url}/{encode_url_path(archive_rel)}"
+    temp_path = DL_DIR / "dl" / archive_rel
+    try:
         logger.info(f"Downloading '{archive_rel}'...")
         http_download(url, temp_path)
-
-        logger.info(f"Extracting '{archive_rel}'...")
-        rmtree(stage_dir, ignore_errors=True)
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            run(
-                ["7z", "x", str(temp_path), f"-o{stage_dir}", "-aoa"],
-                stdout=DEVNULL,
-                check=True,
-            )
-            temp_path.unlink(missing_ok=True)
-            extracted = [
-                p
-                for p in stage_dir.iterdir()
-                if p.is_file() and not p.name.lower().endswith(".chash")
-            ]
-            if len(extracted) != 1:
-                raise RuntimeError(
-                    f"Expected 1 extracted file for '{archive_rel}', got {[p.name for p in extracted]}"
-                )
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            extracted[0].replace(target_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
-            rmtree(stage_dir, ignore_errors=True)
-
-    if rel_path.endswith(".bikey"):
-        copy2(target_path, ROOT_PATH / "keys")
+        return extract_pool.submit(
+            extract_modfile,
+            rel_path,
+            temp_path,
+            reserved,
+            budget,
+            abort_event,
+        )
+    except BaseException:
+        temp_path.unlink(missing_ok=True)
+        budget.release(reserved)
+        abort_event.set()
+        budget.abort()
+        raise
 
 
 def build_and_stage_curator() -> bool:
@@ -388,21 +532,45 @@ if __name__ == "__main__":
         base_url, mod_entries = fetch_manifest(meta_url)
         logger.info(f"Syncing {len(mod_entries)} mod files from {base_url}...")
 
-        workers = min(8, (os.cpu_count() or 4) * 2)
+        physical, logical, download_workers, extract_workers = resolve_worker_counts()
+        staging_bytes = _resolve_staging_budget(DL_DIR)
+        nice_tag = ", nice 10" if _NICE_CMD else ""
+        logger.info(f"CPU topology: {physical} physical / {logical} logical -> {download_workers} download workers, {extract_workers} extract workers (7z -mmt=1{nice_tag}), {staging_bytes // (1024**2)} MiB staging budget.")
+
+        budget = _StagingBudget(staging_bytes)
+        abort_event = threading.Event()
         curator_ready = False
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            curator_future = executor.submit(build_and_stage_curator)
-            mod_futures = [
-                executor.submit(
-                    download_and_extract_modfile,
+        with (
+            ThreadPoolExecutor(max_workers=1) as curator_pool,
+            ThreadPoolExecutor(max_workers=extract_workers) as extract_pool,
+            ThreadPoolExecutor(max_workers=download_workers) as download_pool,
+        ):
+            curator_future = curator_pool.submit(build_and_stage_curator)
+            dl_futures = [
+                download_pool.submit(
+                    download_modfile,
                     base_url,
                     rel_path,
+                    compressed_size,
                     is_raw,
+                    extract_pool,
+                    budget,
+                    abort_event,
                 )
-                for rel_path, _, is_raw in mod_entries
+                for rel_path, compressed_size, is_raw in mod_entries
             ]
-            for future in as_completed(mod_futures):
-                future.result()
+            extract_futures = []
+            try:
+                for future in as_completed(dl_futures):
+                    ext_future = future.result()
+                    if ext_future is not None:
+                        extract_futures.append(ext_future)
+                for ext_future in as_completed(extract_futures):
+                    ext_future.result()
+            except BaseException:
+                abort_event.set()
+                budget.abort()
+                raise
             curator_ready = bool(curator_future.result())
         update_compose_profiles(ROOT_PATH / ".env", curator_ready)
     finally:
