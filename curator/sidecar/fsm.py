@@ -417,17 +417,24 @@ class CuratorFSM:
                 return True
         return False
 
-    def note_hat_b_signals(self, signals: list[dict[str, Any]]) -> None:
-        """Buffer transient Hat B civilian/combat cues so they are not dropped while Hat A is busy."""
-        now = self.wm.mission_time
+    @staticmethod
+    def _is_hat_b_signal(sig: dict[str, Any]) -> bool:
+        st = sig.get("type")
+        return st in ("civ_killed", "blast", "shot") or (
+            st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade")
+        )
+
+    def _prune_hat_b_signals(self, now: float) -> None:
         self._pending_hat_b_signals = [
             s for s in self._pending_hat_b_signals
             if 0.0 <= (now - float(s.get("t", now))) <= 60.0
         ]
+
+    def note_hat_b_signals(self, signals: list[dict[str, Any]]) -> None:
+        """Buffer transient Hat B civilian/combat cues so they are not dropped while Hat A is busy."""
+        self._prune_hat_b_signals(self.wm.mission_time)
         for sig in signals:
-            st = sig.get("type")
-            is_heavy_ord = st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade")
-            if st in ("civ_killed", "blast", "shot") or is_heavy_ord:
+            if self._is_hat_b_signal(sig):
                 self._pending_hat_b_signals.append(sig)
         if len(self._pending_hat_b_signals) > 24:
             self._pending_hat_b_signals = self._pending_hat_b_signals[-24:]
@@ -437,10 +444,7 @@ class CuratorFSM:
         if self.state in ("STAGING", "CONCLUDED"):
             return False
         now = self.wm.mission_time
-        self._pending_hat_b_signals = [
-            s for s in self._pending_hat_b_signals
-            if 0.0 <= (now - float(s.get("t", now))) <= 60.0
-        ]
+        self._prune_hat_b_signals(now)
         if (now - self.last_hat_b_call) < 25.0 and not has_urgent_note:
             return False
         if has_urgent_note:
@@ -457,38 +461,36 @@ class CuratorFSM:
             cand_signals = list(self._pending_hat_b_signals)
             seen_ids = {id(s) for s in cand_signals}
             for s in signals:
-                if id(s) not in seen_ids:
+                if id(s) not in seen_ids and self._is_hat_b_signal(s):
                     cand_signals.append(s)
             for sig in cand_signals:
                 st = sig.get("type")
-                is_heavy_ord = st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade")
-                if st in ("civ_killed", "blast", "shot") or is_heavy_ord:
-                    pos = sig.get("data", {}).get("pos")
-                    if not (pos and len(pos) >= 2):
-                        continue
-                    px, py = float(pos[0]), float(pos[1])
-                    if not any(
-                        math.hypot(g.pos[0] - px, g.pos[1] - py) <= 450.0
-                        for g in actionable_civs
-                    ):
-                        continue
-                    if st == "civ_killed":
-                        # Always allow escalation to flee_away unless already fled in this zone within 60s
-                        recently_fled = any(
-                            zm == "flee_away" and (now - zt) < 60.0 and math.hypot(zx - px, zy - py) <= 500.0
-                            for zx, zy, zt, zm in self._civ_react_zones
-                        )
-                        if not recently_fled:
-                            self._pending_hat_b_signals.clear()
-                            return True
-                    else:
-                        in_cooldown = any(
-                            math.hypot(zx - px, zy - py) <= 500.0
-                            for zx, zy, _, _ in self._civ_react_zones
-                        )
-                        if not in_cooldown:
-                            self._pending_hat_b_signals.clear()
-                            return True
+                pos = sig.get("data", {}).get("pos")
+                if not (pos and len(pos) >= 2):
+                    continue
+                px, py = float(pos[0]), float(pos[1])
+                if not any(
+                    math.hypot(g.pos[0] - px, g.pos[1] - py) <= 450.0
+                    for g in actionable_civs
+                ):
+                    continue
+                if st == "civ_killed":
+                    # Always allow escalation to flee_away unless already fled in this zone within 60s
+                    recently_fled = any(
+                        zm == "flee_away" and (now - zt) < 60.0 and math.hypot(zx - px, zy - py) <= 500.0
+                        for zx, zy, zt, zm in self._civ_react_zones
+                    )
+                    if not recently_fled:
+                        self._pending_hat_b_signals.clear()
+                        return True
+                else:
+                    in_cooldown = any(
+                        math.hypot(zx - px, zy - py) <= 500.0
+                        for zx, zy, _, _ in self._civ_react_zones
+                    )
+                    if not in_cooldown:
+                        self._pending_hat_b_signals.clear()
+                        return True
 
         # Rare isolated detour check (>1.2 km from all mission AI for >= 10 min)
         if self.wm.isolation_seconds >= 600.0 and (now - self.last_hat_b_call) >= 180.0:

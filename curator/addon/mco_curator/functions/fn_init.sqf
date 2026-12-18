@@ -54,6 +54,18 @@ MCO_CURATOR_HasSrRadio = {
     (((assignedItems _u) + (items _u)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0
 };
 
+MCO_CURATOR_GiveSrRadio = {
+    params ["_u", ["_grp", grpNull]];
+    if (isNull _u || { !alive _u }) exitWith { false };
+    if (isNull _grp) then { _grp = group _u; };
+    private _facL = toLowerANSI (faction _u);
+    if ("ind_l_f" in _facL || { "looter" in _facL }) exitWith { false };
+    private _radioCls = if (side _grp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
+    if !(isClass (configFile >> "CfgWeapons" >> _radioCls)) then { _radioCls = "ItemRadio"; };
+    _u linkItem _radioCls;
+    true
+};
+
 MCO_CURATOR_SendAudit = {
     params ["_aid", "_snapId", "_kind", "_ok", "_reason"];
     [createHashMapFromArray [

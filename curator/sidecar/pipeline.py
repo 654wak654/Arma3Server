@@ -347,9 +347,15 @@ class CuratorPipeline:
 
         wake_a = False
         wake_b = False
-        if not self.fsm.awaiting_resync and self.fsm.mode != "PAUSED" and not llm_busy and llm.is_ready and not llm.in_backoff():
-            if not (self.fsm.mode == "AUTO" and self.fsm.is_zeus_yielding()):
-                wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
+        if (
+            not self.fsm.awaiting_resync
+            and self.fsm.mode != "PAUSED"
+            and not (self.fsm.mode == "AUTO" and self.fsm.is_zeus_yielding())
+            and not llm_busy
+            and llm.is_ready
+            and not llm.in_backoff()
+        ):
+            wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
             if wake_a and not new_intel:
                 cand_payload = self.build_hat_a_payload(llm)
                 cand_digest = self.hat_a_digest(cand_payload)

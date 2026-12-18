@@ -666,6 +666,7 @@ class CuratorApp:
                     hat == "A"
                     and not self.fsm.awaiting_resync
                     and self.fsm.mode != "PAUSED"
+                    and not (self.fsm.mode == "AUTO" and self.fsm.is_zeus_yielding())
                     and self.llm.is_ready
                     and not self.llm.in_backoff()
                     and self.fsm.should_wake_hat_b([], has_urgent_note=False)

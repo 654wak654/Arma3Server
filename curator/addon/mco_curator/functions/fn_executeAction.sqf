@@ -302,15 +302,8 @@ switch (_kind) do {
                     _x enableAI "PATH";
                 } forEach _picks;
                 // Parent squad already passed _hasComms; ensure the detached recon pair carries a handheld SR radio to report back
-                private _scoutFacL = toLowerANSI (faction (leader _scoutGrp));
-                if (
-                    !("ind_l_f" in _scoutFacL)
-                    && { !("looter" in _scoutFacL) }
-                    && { ({ ([_x] call MCO_CURATOR_HasLrPack) || { [_x] call MCO_CURATOR_HasSrRadio } } count _picks) == 0 }
-                ) then {
-                    private _sRad = if (side _scoutGrp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
-                    if !(isClass (configFile >> "CfgWeapons" >> _sRad)) then { _sRad = "ItemRadio"; };
-                    (leader _scoutGrp) linkItem _sRad;
+                if (({ ([_x] call MCO_CURATOR_HasLrPack) || { [_x] call MCO_CURATOR_HasSrRadio } } count _picks) == 0) then {
+                    [leader _scoutGrp, _scoutGrp] call MCO_CURATOR_GiveSrRadio;
                 };
                 private _scoutGid = [_scoutGrp, false] call mco_curator_fnc_assignGid;
                 if (!isNil "MCO_OP_Groups") then { MCO_OP_Groups pushBack _scoutGrp; };
@@ -569,6 +562,8 @@ switch (_kind) do {
                 params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_arriveFn"];
                 if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
                 if (({ alive _x } count units _g) == 0) exitWith {};
+                // Clear any lingering GET OUT command (e.g. after immobilized-vehicle bailout) so taskAssault moves every unit
+                { if (alive _x && { vehicle _x isEqualTo _x }) then { _x doMove (getPosASL _x); }; } forEach (units _g);
                 _g setBehaviour "AWARE";
                 _g setSpeedMode "FULL";
                 [_g, _dest, true, 35] spawn lambs_wp_fnc_taskAssault;
@@ -594,12 +589,6 @@ switch (_kind) do {
                 // Immobilized vehicle: bail crew under smoke, then withdraw on foot
                 _grp leaveVehicle _v;
                 { unassignVehicle _x; doGetOut _x; } forEach (units _grp);
-                private _bailThenFoot = {
-                    params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_arriveFn", "_footFn"];
-                    if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
-                    { if (alive _x && { vehicle _x isEqualTo _x }) then { _x doMove (getPosASL _x); }; } forEach (units _g);
-                    [_g, _dest, _seq, _unstickFn, _consolidateFn, _arriveFn] call _footFn;
-                };
                 [
                     {
                         params ["_g", "", "_seq"];
@@ -607,10 +596,10 @@ switch (_kind) do {
                         || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }
                         || { ({ alive _x && { vehicle _x isNotEqualTo _x } } count units _g) == 0 }
                     },
-                    _bailThenFoot,
-                    [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive, _startFootWithdraw],
+                    _startFootWithdraw,
+                    [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive],
                     5,
-                    _bailThenFoot
+                    _startFootWithdraw
                 ] call CBA_fnc_waitUntilAndExecute;
             } else {
                 [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive] call _startFootWithdraw;

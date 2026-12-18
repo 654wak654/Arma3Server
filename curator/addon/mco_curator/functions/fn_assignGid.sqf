@@ -50,17 +50,8 @@ if !(str _gid in _roster) then {
                 } count _alive) > 0
             };
 
-            if (_isMortarCrew) then {
-                private _facL = toLowerANSI _fac;
-                if (
-                    !("ind_l_f" in _facL)
-                    && { !("looter" in _facL) }
-                    && { ({ ([_x] call MCO_CURATOR_HasLrPack) || { [_x] call MCO_CURATOR_HasSrRadio } } count _alive) == 0 }
-                ) then {
-                    private _radioCls = if (side _grp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
-                    if !(isClass (configFile >> "CfgWeapons" >> _radioCls)) then { _radioCls = "ItemRadio"; };
-                    _ldr linkItem _radioCls;
-                };
+            if (_isMortarCrew && { ({ ([_x] call MCO_CURATOR_HasLrPack) || { [_x] call MCO_CURATOR_HasSrRadio } } count _alive) == 0 }) then {
+                [_ldr, _grp] call MCO_CURATOR_GiveSrRadio;
             };
 
             if (!_hasExplicitHardware) then {
@@ -99,9 +90,7 @@ if !(str _gid in _roster) then {
                     if (_isLeaderRole) then { _chance = (_chance + 0.10) min 0.75; };
 
                     if (random 1 < _chance) then {
-                        private _radioCls = if (side _grp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
-                        if !(isClass (configFile >> "CfgWeapons" >> _radioCls)) then { _radioCls = "ItemRadio"; };
-                        _ldr linkItem _radioCls;
+                        [_ldr, _grp] call MCO_CURATOR_GiveSrRadio;
                     };
                 };
             };
