@@ -530,7 +530,7 @@ class CuratorApp:
                     if ok_flag:
                         self.fsm.ack_action_ok(aid)
                     else:
-                        self.fsm.rollback_dispatched(aid, picture=self.picture)
+                        self.fsm.rollback_dispatched(aid, picture=self.picture, unreachable=(rsn == "order_no_comms"))
                 self.log_event("AUDIT", f"SQF {'OK' if ok_flag else 'REJ'} {akind} ({rsn})", t=pkt.get("t"))
                 for pr in self.fsm.proposals:
                     if pr.action_id == aid and aid:
@@ -659,9 +659,23 @@ class CuratorApp:
                         {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": usage},
                     )
         finally:
+            wake_b_followup = False
             with self.lock:
                 self._llm_busy = False
+                if (
+                    hat == "A"
+                    and not self.fsm.awaiting_resync
+                    and self.fsm.mode != "PAUSED"
+                    and self.llm.is_ready
+                    and not self.llm.in_backoff()
+                    and self.fsm.should_wake_hat_b([], has_urgent_note=False)
+                ):
+                    self._llm_busy = True
+                    self.fsm.last_hat_b_call = self.wm.mission_time
+                    wake_b_followup = True
         self.broadcast_sse("state", self.ui_state())
+        if wake_b_followup:
+            threading.Thread(target=self._run_llm_turn, args=("B",), daemon=True).start()
 
     def _enqueue_zeus_notice_locked(self, tag: str, pr: Any) -> None:
         act = pr.action if isinstance(pr.action, dict) else {}

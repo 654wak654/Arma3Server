@@ -66,6 +66,12 @@ def is_fresh_visual(p: dict[str, Any], now: float, max_age: float, max_err: floa
     return (0.0 <= age <= max_age) and (err < max_err)
 
 
+def _unwrap_task_str(val: Any) -> str:
+    if isinstance(val, list):
+        return str(val[0]) if val else ""
+    return str(val) if val is not None else ""
+
+
 @dataclass
 class PlayerState:
     uid: str
@@ -282,10 +288,16 @@ class WorldModel:
             return "NONE"
         if g.has_lr_pack:
             return "LR"
-        if g.veh_cat in ("ARMORED_LR", "COMMAND_LR", "AIR_SENSOR", "UAV_SENSOR"):
-            return "LR"
-        if g.veh_cat == "ARMED_TECH" or g.has_veh_radio:
+        if g.has_veh_radio:
+            if g.veh_cat in ("ARMORED_LR", "COMMAND_LR", "AIR_SENSOR", "UAV_SENSOR"):
+                return "LR"
             return "SR" if g.tier == "LOW" else "LR"
+        if g.has_sr_radio is None:
+            # Legacy recording fallback (recordings without live srr/vr flags)
+            if g.veh_cat in ("ARMORED_LR", "COMMAND_LR", "AIR_SENSOR", "UAV_SENSOR"):
+                return "LR"
+            if g.veh_cat == "ARMED_TECH":
+                return "SR" if g.tier == "LOW" else "LR"
 
         # Physical inventory radio check (live srr from SQF) with fallback for legacy recordings
         if is_looter_faction(g.faction):
@@ -493,7 +505,13 @@ class WorldModel:
                         self.shout_range_m = min(shout_vals)
             self.markers = pkt.get("markers", [])
             self.tasks = [
-                {"id": tk[0], "state": tk[1], "title": tk[2], "desc": tk[3] if len(tk) > 3 else "", "pos": tk[4] if len(tk) > 4 else []}
+                {
+                    "id": tk[0],
+                    "state": tk[1],
+                    "title": _unwrap_task_str(tk[2]),
+                    "desc": _unwrap_task_str(tk[3]) if len(tk) > 3 else "",
+                    "pos": tk[4] if len(tk) > 4 else [],
+                }
                 for tk in pkt.get("tasks", [])
             ]
             # Restore raw MCO_CURATOR_Meta baseline on resync (unconfirmed at count=0 until scan_groups confirms live)
@@ -625,8 +643,8 @@ class WorldModel:
                     {
                         "id": tk[0],
                         "state": tk[1],
-                        "title": tk[2],
-                        "desc": prev_descs.get(tk[0], ""),
+                        "title": _unwrap_task_str(tk[2]),
+                        "desc": (_unwrap_task_str(tk[4]) if len(tk) > 4 and tk[4] else prev_descs.get(tk[0], "")),
                         "pos": tk[3] if len(tk) > 3 else [],
                     }
                     for tk in pkt.get("tasks", [])

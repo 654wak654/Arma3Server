@@ -50,6 +50,27 @@ HAT_B_ACTIONS = {
     "spawn_ambient_world",
 }
 
+_ACTION_ALLOWED_FIELDS: dict[str, set[str]] = {
+    "noop": {"kind", "reason"},
+    "relay_radio_intel": {"kind", "reason", "from_group", "to_group", "intel_id", "pos", "intel_kind", "source_gid", "delay_s"},
+    "dispatch_investigate": {"kind", "reason", "group_id", "pos", "mode"},
+    "task_maneuver_group": {"kind", "reason", "group_id", "order", "pos", "radius"},
+    "tactical_withdraw": {"kind", "reason", "group_id", "pos", "pop_smoke"},
+    "fire_signal_flare": {"kind", "reason", "pos", "color"},
+    "modulate_mortar": {"kind", "reason", "action", "pos", "rounds", "group_id"},
+    "civ_react_area": {"kind", "reason", "center_pos", "radius", "mood"},
+    "civ_divert_traffic": {"kind", "reason", "avoid_pos", "radius"},
+    "spawn_ambient_world": {"kind", "reason", "spawn_kind", "from_pos", "to_pos"},
+}
+
+
+def _strip_stray_action_fields(action: dict[str, Any], kind: str) -> None:
+    allowed = _ACTION_ALLOWED_FIELDS.get(kind)
+    if allowed is None:
+        return
+    for key in [k for k in action.keys() if k not in allowed]:
+        action.pop(key, None)
+
 
 @dataclass
 class ProposalRecord:
@@ -93,6 +114,7 @@ class CuratorFSM:
         self.last_hat_a_call: float = -999.0
         self.last_hat_b_call: float = -999.0
         self._civ_react_zones: list[tuple[float, float, float, str]] = []
+        self._pending_hat_b_signals: list[dict[str, Any]] = []
         self.proposals: list[ProposalRecord] = []
         self.bookmarks: list[dict[str, Any]] = []
         self.director_notes: list[dict[str, Any]] = []
@@ -111,6 +133,7 @@ class CuratorFSM:
         self.last_hat_a_call = -999.0
         self.last_hat_b_call = -999.0
         self._civ_react_zones.clear()
+        self._pending_hat_b_signals.clear()
         self.proposals.clear()
         self.bookmarks.clear()
         self.director_notes.clear()
@@ -192,7 +215,12 @@ class CuratorFSM:
             self.rollback_dispatched(aid, picture=picture)
         return expired
 
-    def rollback_dispatched(self, action_id: str, picture: CommanderPicture | None = None) -> None:
+    def rollback_dispatched(
+        self,
+        action_id: str,
+        picture: CommanderPicture | None = None,
+        unreachable: bool = False,
+    ) -> None:
         if not action_id:
             return
         meta = self._action_meta.pop(action_id, None)
@@ -214,6 +242,8 @@ class CuratorFSM:
                 g.last_ordered_pos = list(prev_pos) if prev_pos else None
         if picture is not None and meta.get("pic_snap"):
             picture.rollback_order(meta["pic_snap"])
+        if unreachable and picture is not None and gid >= 0:
+            picture.record_order_unreachable(gid, self.wm.mission_time)
         if meta.get("used_ambient") and self.wm.ambient_spawns_used > 0:
             self.wm.ambient_spawns_used -= 1
 
@@ -387,21 +417,49 @@ class CuratorFSM:
                 return True
         return False
 
+    def note_hat_b_signals(self, signals: list[dict[str, Any]]) -> None:
+        """Buffer transient Hat B civilian/combat cues so they are not dropped while Hat A is busy."""
+        now = self.wm.mission_time
+        self._pending_hat_b_signals = [
+            s for s in self._pending_hat_b_signals
+            if 0.0 <= (now - float(s.get("t", now))) <= 60.0
+        ]
+        for sig in signals:
+            st = sig.get("type")
+            is_heavy_ord = st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade")
+            if st in ("civ_killed", "blast", "shot") or is_heavy_ord:
+                self._pending_hat_b_signals.append(sig)
+        if len(self._pending_hat_b_signals) > 24:
+            self._pending_hat_b_signals = self._pending_hat_b_signals[-24:]
+
     def should_wake_hat_b(self, signals: list[dict[str, Any]], has_urgent_note: bool) -> bool:
-        """Wake Hat B only on combat near civilians, civ kills, or rare isolated long hikes."""
+        """Wake Hat B only on combat near actionable civilians, civ kills, or rare isolated long hikes."""
         if self.state in ("STAGING", "CONCLUDED"):
             return False
         now = self.wm.mission_time
+        self._pending_hat_b_signals = [
+            s for s in self._pending_hat_b_signals
+            if 0.0 <= (now - float(s.get("t", now))) <= 60.0
+        ]
         if (now - self.last_hat_b_call) < 25.0 and not has_urgent_note:
             return False
         if has_urgent_note:
+            self._pending_hat_b_signals.clear()
             return True
 
-        # Check civilian proximity to active combat/shots/blasts or civilian kills
+        # Check actionable (free, conscious, unlocked) civilian proximity to active combat/shots/blasts or civilian kills
         self._civ_react_zones = [z for z in self._civ_react_zones if 0.0 <= (now - z[2]) <= 240.0]
-        has_civs = any(g.side == "CIV" and g.count > 0 for g in self.wm.groups.values())
-        if has_civs:
-            for sig in signals:
+        actionable_civs = [
+            g for g in self.wm.groups.values()
+            if g.side == "CIV" and g.combat_effective > 0 and not g.locked
+        ]
+        if actionable_civs:
+            cand_signals = list(self._pending_hat_b_signals)
+            seen_ids = {id(s) for s in cand_signals}
+            for s in signals:
+                if id(s) not in seen_ids:
+                    cand_signals.append(s)
+            for sig in cand_signals:
                 st = sig.get("type")
                 is_heavy_ord = st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade")
                 if st in ("civ_killed", "blast", "shot") or is_heavy_ord:
@@ -410,8 +468,8 @@ class CuratorFSM:
                         continue
                     px, py = float(pos[0]), float(pos[1])
                     if not any(
-                        g.side == "CIV" and g.count > 0 and math.hypot(g.pos[0] - px, g.pos[1] - py) <= 450.0
-                        for g in self.wm.groups.values()
+                        math.hypot(g.pos[0] - px, g.pos[1] - py) <= 450.0
+                        for g in actionable_civs
                     ):
                         continue
                     if st == "civ_killed":
@@ -421,6 +479,7 @@ class CuratorFSM:
                             for zx, zy, zt, zm in self._civ_react_zones
                         )
                         if not recently_fled:
+                            self._pending_hat_b_signals.clear()
                             return True
                     else:
                         in_cooldown = any(
@@ -428,10 +487,12 @@ class CuratorFSM:
                             for zx, zy, _, _ in self._civ_react_zones
                         )
                         if not in_cooldown:
+                            self._pending_hat_b_signals.clear()
                             return True
 
         # Rare isolated detour check (>1.2 km from all mission AI for >= 10 min)
         if self.wm.isolation_seconds >= 600.0 and (now - self.last_hat_b_call) >= 180.0:
+            self._pending_hat_b_signals.clear()
             return True
         return False
 
@@ -448,6 +509,7 @@ class CuratorFSM:
             return False, "invalid_action_not_object"
         kind = str(action.get("kind") or "noop")
         if kind == "noop":
+            _strip_stray_action_fields(action, kind)
             return True, "noop"
 
         if hat == "A" and kind not in HAT_A_ACTIONS:
@@ -658,7 +720,7 @@ class CuratorFSM:
             action["spawn_kind"] = skind
             action["from_pos"] = from_pos
             action["to_pos"] = to_pos
-            if self.wm.total_ai >= 140:
+            if self.wm.total_ai >= 260:
                 return False, f"ai_cap_reached:{self.wm.total_ai}"
             if skind != "civ_vehicle":
                 if self.wm.min_dist_to_enemy_ai() <= 1200.0:
@@ -691,6 +753,7 @@ class CuratorFSM:
                 if math.hypot(rp[1] - from_pos[0], rp[2] - from_pos[1]) < 400.0:
                     return False, "spawn_too_close_to_rp"
 
+        _strip_stray_action_fields(action, kind)
         return True, "ok"
 
     def score_zeus_agreement(self) -> dict[str, Any]:

@@ -24,6 +24,7 @@ _SAFE_REJECT_PREFIXES = (
     "unknown_order",
     "bad_pos",
     "mortar_group_required",
+    "relay_no_comms:diff_faction",
 )
 
 
@@ -40,6 +41,7 @@ class CuratorPipeline:
         self.event_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
         self.last_hat_a_digest: str = ""
         self.last_hat_a_digest_t: float = -999.0
+        self._last_enemy_shot_log: dict[int, float] = {}
 
     def reset_for_epoch(self, epoch: str, world: str = "Altis", seed: int | None = None) -> int:
         s = seed if seed is not None else derive_epoch_seed(epoch, default=1337)
@@ -51,6 +53,7 @@ class CuratorPipeline:
         self.event_log.clear()
         self.last_hat_a_digest = ""
         self.last_hat_a_digest_t = -999.0
+        self._last_enemy_shot_log.clear()
         return s
 
     def sync_epoch_for_packet(
@@ -177,21 +180,46 @@ class CuratorPipeline:
     def build_hat_a_payload(self, llm: GeminiCuratorClient) -> dict[str, Any]:
         now = self.wm.mission_time
         self.fsm.maneuver_times = [t for t in self.fsm.maneuver_times if 0.0 <= (now - t) <= 300.0]
+        def _hist_entry(pr: ProposalRecord, status_lbl: str, safe_reason: str | None = None) -> dict[str, Any]:
+            act = pr.action if isinstance(pr.action, dict) else {}
+            kind = act.get("kind")
+            row: dict[str, Any] = {"t": int(pr.t), "status": status_lbl, "kind": kind}
+            if act.get("group_id") is not None:
+                row["gid"] = act.get("group_id")
+            if kind == "relay_radio_intel":
+                if act.get("from_group") is not None:
+                    row["from"] = act.get("from_group")
+                if act.get("to_group") is not None:
+                    row["to"] = act.get("to_group")
+                if act.get("intel_id"):
+                    row["intel_id"] = act.get("intel_id")
+            elif kind == "task_maneuver_group" and act.get("order"):
+                row["order"] = act.get("order")
+            elif kind == "dispatch_investigate" and act.get("mode"):
+                row["mode"] = act.get("mode")
+            elif kind == "modulate_mortar" and act.get("action"):
+                row["action"] = act.get("action")
+            elif kind == "fire_signal_flare" and act.get("color"):
+                row["color"] = act.get("color")
+            if safe_reason is not None:
+                row["reason"] = safe_reason
+            return row
+
         history = []
         for pr in self.fsm.proposals[-8:]:
             if pr.hat != "A":
                 continue
             if pr.status == "executed":
-                history.append({"t": int(pr.t), "status": "EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")})
+                history.append(_hist_entry(pr, "EXECUTED"))
             elif pr.status in ("shadow", "pending"):
-                history.append({"t": int(pr.t), "status": "PROPOSED_NOT_EXECUTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id")})
+                history.append(_hist_entry(pr, "PROPOSED_NOT_EXECUTED"))
             elif pr.status == "rejected":
                 raw_rsn = str(pr.guardrail_reason or "")
                 safe_rsn = next((p for p in _SAFE_REJECT_PREFIXES if raw_rsn.startswith(p)), None)
                 if safe_rsn is None and self.fsm.mode == "AUTO" and raw_rsn.startswith("order_no_comms"):
                     safe_rsn = "order_no_comms"
                 if safe_rsn is not None:
-                    history.append({"t": int(pr.t), "status": "REJECTED", "kind": pr.action.get("kind"), "gid": pr.action.get("group_id"), "reason": safe_rsn})
+                    history.append(_hist_entry(pr, "REJECTED", safe_rsn))
         active_notes = [n for n in self.fsm.director_notes[-3:] if (now - n["t"]) <= 600.0]
         return llm.build_hat_a_payload(
             self.picture,
@@ -248,6 +276,7 @@ class CuratorPipeline:
         self.picture.decay_jumpiness(self.wm.mission_time)
 
         transitions = self.fsm.update(new_intel, signals, self.picture)
+        self.fsm.note_hat_b_signals(signals)
 
         for sig in signals:
             st = sig.get("type", "")
@@ -274,9 +303,13 @@ class CuratorPipeline:
                     self.log_event("SHOT", f"WEST {tag} gunfire{self._place_suffix(spos)}", spos, sig.get("t"))
                 else:
                     gid = sd.get("gid", -1)
-                    grp = self.wm.groups.get(int(gid)) if gid is not None else None
-                    fac = grp.faction if grp else sd.get("side", "AI")
-                    self.log_event("SHOT", f"G{gid} ({fac}) fired{self._place_suffix(spos)}", spos, sig.get("t"))
+                    gid_int = int(gid) if gid is not None else -1
+                    et = float(sig.get("t") if sig.get("t") is not None else self.wm.mission_time)
+                    if (et - self._last_enemy_shot_log.get(gid_int, -999.0)) >= 60.0:
+                        self._last_enemy_shot_log[gid_int] = et
+                        grp = self.wm.groups.get(gid_int)
+                        fac = grp.faction if grp else sd.get("side", "AI")
+                        self.log_event("SHOT", f"G{gid_int} ({fac}) fired{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "ace_uncon":
                 self.log_event("ACE", f"{sd.get('name', 'Player')} {'unconscious' if sd.get('state') else 'conscious'}{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "ace_captive":

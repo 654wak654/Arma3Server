@@ -42,10 +42,26 @@ if !(str _gid in _roster) then {
         private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
         private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, 1.0] } else { 1.0 };
         if (_fCoef < 0.95) then {
-            private _hasExplicitHardware = ({
-                ([_x] call MCO_CURATOR_HasLrPack)
-                || { (vehicle _x isNotEqualTo _x) && { !isNil "TFAR_fnc_hasVehicleRadio" } && { (vehicle _x) call TFAR_fnc_hasVehicleRadio } }
-            } count _alive) > 0;
+            private _isMortarCrew = ({ (vehicle _x) isKindOf "StaticMortar" } count _alive) > 0;
+            private _hasExplicitHardware = _isMortarCrew || {
+                ({
+                    ([_x] call MCO_CURATOR_HasLrPack)
+                    || { (vehicle _x isNotEqualTo _x) && { !isNil "TFAR_fnc_hasVehicleRadio" } && { (vehicle _x) call TFAR_fnc_hasVehicleRadio } }
+                } count _alive) > 0
+            };
+
+            if (_isMortarCrew) then {
+                private _facL = toLowerANSI _fac;
+                if (
+                    !("ind_l_f" in _facL)
+                    && { !("looter" in _facL) }
+                    && { ({ ([_x] call MCO_CURATOR_HasLrPack) || { [_x] call MCO_CURATOR_HasSrRadio } } count _alive) == 0 }
+                ) then {
+                    private _radioCls = if (side _grp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
+                    if !(isClass (configFile >> "CfgWeapons" >> _radioCls)) then { _radioCls = "ItemRadio"; };
+                    _ldr linkItem _radioCls;
+                };
+            };
 
             if (!_hasExplicitHardware) then {
                 {

@@ -27,19 +27,25 @@ private _pos = getPosASL _ldr;
 private _uncon = { _x getVariable ["ACE_isUnconscious", false] } count _alive;
 private _cap = { _x getVariable ["ace_captives_isHandcuffed", false] } count _alive;
 
-private _isGarrison =
-    (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
-    || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
-private _locked =
-    (_grp getVariable ["mco_curator_locked", false])
-    || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
-    || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
-    || { _cap == count _alive };
-
 private _v = vehicle _ldr;
 private _swIdx = _alive findIf { (vehicle _x) isKindOf "StaticWeapon" };
 if (_swIdx >= 0 && { ((vehicle _ldr) isKindOf "StaticWeapon") || { count _alive <= 3 } }) then { _v = vehicle (_alive select _swIdx); };
 private _inVeh = _v isNotEqualTo _ldr;
+
+private _isGarrison =
+    (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
+    || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
+private _locked = if (_sd == civilian) then {
+    (_grp getVariable ["mco_curator_locked", false])
+    || { _cap == count _alive }
+    || { ({ captive _x } count _alive) == count _alive }
+    || { !_inVeh && { !(_ldr checkAIFeature "PATH") || { !(_ldr checkAIFeature "MOVE") } } }
+} else {
+    (_grp getVariable ["mco_curator_locked", false])
+    || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
+    || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
+    || { _cap == count _alive }
+};
 private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
 private _vehKind = if (!_inVeh) then { "" } else {
     if (_v isKindOf "StaticMortar") then { "STATIC_MORTAR" } else {
@@ -157,16 +163,35 @@ private _row = createHashMapFromArray [
 private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
 if (_includePercep && { _sd in _enemySides }) then {
     private _percep = [];
+    private _seenVehs = [];
     {
-        private _ka = _grp knowsAbout _x;
+        private _pv = vehicle _x;
+        private _kaU = _grp knowsAbout _x;
+        private _kaV = if (_pv isNotEqualTo _x) then { _grp knowsAbout _pv } else { 0 };
+        private _ka = _kaU max _kaV;
         if (_ka >= 0.5) then {
-            private _tk = _ldr targetKnowledge _x;
+            private _useVeh = false;
+            private _tk = [];
+            if (_kaV >= 0.5 && { _kaU < 0.5 }) then {
+                if (_pv in _seenVehs) then { continue };
+                _seenVehs pushBack _pv;
+                _useVeh = true;
+                _tk = _ldr targetKnowledge _pv;
+            } else {
+                _tk = _ldr targetKnowledge _x;
+                if (_kaV >= 0.5) then {
+                    private _tkV = _ldr targetKnowledge _pv;
+                    if ((_tkV select 2) > (_tk select 2) || { (_tkV select 2) == (_tk select 2) && { _kaV > _kaU } }) then {
+                        _useVeh = true;
+                        _tk = _tkV;
+                    };
+                };
+            };
             private _tp = _tk select 6;
             private _tSeen = _tk select 2;
             private _pErr = _tk select 5;
             private _seenAge = if (_tSeen > 0) then { round ((time - _tSeen) * 10) / 10 } else { -1 };
-            private _pv = vehicle _x;
-            private _pVeh = if (_pv isNotEqualTo _x && { _ka >= 2.2 } && { _pErr < 20 }) then { typeOf _pv } else { "" };
+            private _pVeh = if (_pv isNotEqualTo _x && { _pErr < 20 } && { _ka >= 2.2 || { _useVeh && { _ka >= 1.5 } } }) then { typeOf _pv } else { "" };
             _percep pushBack [
                 name _x,
                 round (_ka * 100) / 100,

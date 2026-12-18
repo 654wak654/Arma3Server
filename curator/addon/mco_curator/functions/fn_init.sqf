@@ -34,6 +34,8 @@ MCO_CURATOR_NextSliceC = CBA_missionTime + 20;
 MCO_CURATOR_NextEventFlush = CBA_missionTime + 2;
 MCO_CURATOR_ActiveSliceB = [];
 MCO_CURATOR_ActiveSweepId = 0;
+MCO_CURATOR_ScanPending = true;
+MCO_CURATOR_ScanTok = 0;
 
 // Shared server-side helpers (single source of truth across scan, slice, assignGid, and actions)
 MCO_CURATOR_EnemySides = {
@@ -255,6 +257,15 @@ MCO_CURATOR_QueueBlastLos = {
 // Helper: Queue chunked mission delta scan (used on op start, runId change, or resync)
 MCO_CURATOR_QueueFullScan = {
     params [["_isResync", false]];
+    MCO_CURATOR_ScanPending = false;
+    if (!_isResync) then {
+        // Clear buffered pre-scan startup marker/event chatter; scan_meta captures authoritative baseline
+        MCO_CURATOR_Events = [];
+        MCO_CURATOR_DirtyMarkers = createHashMap;
+        MCO_CURATOR_NextSliceA = CBA_missionTime + 8;
+        MCO_CURATOR_NextSliceB = CBA_missionTime + 15;
+        MCO_CURATOR_NextSliceC = CBA_missionTime + 25;
+    };
     private _q = MCO_CURATOR_WorkQueue;
     _q pushBack ["scan", ["meta", _isResync]];
 
@@ -307,6 +318,31 @@ MCO_CURATOR_QueueFullScan = {
     _q pushBack ["scan", ["done", _isResync]];
 };
 
+// Helper: Wait for scripted mission spawning to stabilize before queuing baseline scan
+MCO_CURATOR_ScheduleStableScan = {
+    params [["_minDelay", 4], ["_maxWait", 25]];
+    MCO_CURATOR_ScanPending = true;
+    MCO_CURATOR_ScanTok = MCO_CURATOR_ScanTok + 1;
+    private _tok = MCO_CURATOR_ScanTok;
+    private _deadline = CBA_missionTime + _maxWait;
+    private _poll = {
+        params ["_tok", "_deadline", "_prevSig", "_stableTicks", "_self"];
+        if (_tok != MCO_CURATOR_ScanTok) exitWith {};
+        private _sig = [
+            count allUnits,
+            count allGroups,
+            count (missionNamespace getVariable ["MCO_OP_Tasks", []]),
+            count allMapMarkers
+        ];
+        private _nextStable = if (_sig isEqualTo _prevSig) then { _stableTicks + 1 } else { 0 };
+        if (_nextStable >= 2 || { CBA_missionTime >= _deadline }) exitWith {
+            [false] call MCO_CURATOR_QueueFullScan;
+        };
+        [_self, [_tok, _deadline, _sig, _nextStable, _self], 2] call CBA_fnc_waitAndExecute;
+    };
+    [_poll, [_tok, _deadline, [], 0, _poll], _minDelay] call CBA_fnc_waitAndExecute;
+};
+
 // 1. EntityKilled MEH (unit deaths, civ kills, vehicle/objective destructions)
 addMissionEventHandler ["EntityKilled", {
     params ["_unit", "_killer", "_instigator"];
@@ -351,7 +387,14 @@ addMissionEventHandler ["EntityKilled", {
         ]] call mco_curator_fnc_enqueueEvent;
     } else {
         if (_unit isKindOf "Animal") exitWith {};
-        if ((_unit isKindOf "AllVehicles") || { _unit isKindOf "Building" } || { _unit in (missionNamespace getVariable ["MCO_OP_Objects", []]) }) then {
+        private _isRealStruct =
+            (_unit isKindOf "House_F")
+            && { !(_unit isKindOf "Wall_F") }
+            && { !(_unit isKindOf "Lamps_base_F") }
+            && { !(_unit isKindOf "PowerLines_base_F") }
+            && { !(_unit isKindOf "PowerLines_Small_base_F") }
+            && { private _ul = toLowerANSI (typeOf _unit); !("fence" in _ul) && { !("pole" in _ul) } };
+        if ((_unit isKindOf "AllVehicles") || { _isRealStruct } || { _unit in (missionNamespace getVariable ["MCO_OP_Objects", []]) }) then {
             // Coalesce blasts within 1.5s and 30m
             MCO_CURATOR_LastBlast params ["_lbPos", "_lbT"];
             private _coalesced = ((CBA_missionTime - _lbT) < 1.5) && { (_lbPos distance2D _pos) < 30 };
@@ -564,10 +607,8 @@ addMissionEventHandler ["ExtensionCallback", {
     };
 }];
 
-// 5. Queue initial static scan 8s after mission start (lets scripted ops finish spawning)
-[{
-    [false] call MCO_CURATOR_QueueFullScan;
-}, [], 8] call CBA_fnc_waitAndExecute;
+// 5. Queue initial static scan once mission startup spawning stabilizes
+[6, 20] call MCO_CURATOR_ScheduleStableScan;
 
 // 6. Single-Slot Frame Budgeter (runs 1 small <0.4ms chunk per 0.25s tick)
 [{
@@ -594,7 +635,7 @@ addMissionEventHandler ["ExtensionCallback", {
         MCO_CURATOR_ZeusThrottle = createHashMap;
         MCO_CURATOR_BlastSeq = 0;
         MCO_CURATOR_MortarPauseUntil = -1;
-        [{ [false] call MCO_CURATOR_QueueFullScan; }, [], 6] call CBA_fnc_waitAndExecute;
+        [4, 25] call MCO_CURATOR_ScheduleStableScan;
     };
 
     // Slot priority 1: Poll 1 incoming sidecar command (strictly 1 job per PFH tick)
@@ -620,6 +661,9 @@ addMissionEventHandler ["ExtensionCallback", {
             _jArg call mco_curator_fnc_scanChunk;
         };
     };
+
+    // Hold regular telemetry slices/events while waiting for new op's baseline scan
+    if (MCO_CURATOR_ScanPending) exitWith {};
 
     // Slot priority 3: Flush event ring-buffer & coalesced dirty markers (at most every 2s)
     if ((count MCO_CURATOR_Events > 0 || { count MCO_CURATOR_DirtyMarkers > 0 }) && { _now >= MCO_CURATOR_NextEventFlush }) exitWith {

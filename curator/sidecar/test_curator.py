@@ -1549,6 +1549,116 @@ class TestCuratorRemediation(unittest.TestCase):
             self.assertEqual(summary["seed"], 99)
             self.assertGreaterEqual(summary["llm_metrics"]["calls"], 1)
 
+    def test_25_live_campaign_fixes(self) -> None:
+        """Verify live-test campaign fixes: Hilux comms parity, SQF order_no_comms rollback, task array unwrap, Hat B detained/busy/sanitization, rich history, 260 AI cap, and shot log throttle."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app._llm_busy = True
+
+        # 1. Task title/desc array unwrap in scan_meta and slice_c
+        app.handle_ingest({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_25", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "FixTest25",
+            "run_id": 25, "has_mco_op": True, "base_pos": [20777, 7239],
+            "meta": {"epoch": "ep_25", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [],
+            "tasks": [["t1", "ASSIGNED", ["Investigate Negades"], ["Search town for intel"], [4900, 16100]]],
+        })
+        self.assertEqual(app.wm.tasks[0]["title"], "Investigate Negades")
+        self.assertEqual(app.wm.tasks[0]["desc"], "Search town for intel")
+
+        # 2. Hilux without TFAR vehicle radio or crew radio -> NONE (parity with SQF _hasComms);
+        #    Detained hostage civ (eff=0, lk=True) vs free civ (eff=2, lk=False)
+        app.handle_ingest({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_25",
+            "g": [
+                {"gid": 1, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 2, "p": [5500, 16100, 50], "lk": False, "vc": "CUP_I_Hilux_DSHKM_IND_G_F", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 2},
+                {"gid": 2, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [5200, 16100, 50], "lk": False, "vc": "", "lrp": True, "srr": True, "vr": False, "ldr": "I_G_Soldier_SL_F", "lt": "", "wp": 1},
+                {"gid": 3, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 4, "p": [5400, 16150, 50], "lk": False, "vc": "", "lrp": True, "srr": True, "vr": False, "ldr": "I_C_Soldier_Para_1_F", "lt": "", "wp": 1},
+                {"gid": 10, "sd": "CIV", "fac": "CIV_F", "n": 4, "eff": 0, "cap": 4, "p": [4100, 15500, 20], "lk": True, "vc": "", "ldr": "C_IDAP_Man_EOD_01_F", "lt": "", "wp": 1},
+                {"gid": 11, "sd": "CIV", "fac": "CIV_F", "n": 2, "eff": 2, "cap": 0, "p": [4900, 16100, 40], "lk": False, "vc": "", "ldr": "C_man_1", "lt": "", "wp": 1},
+            ],
+        })
+        app.handle_ingest({"k": "scan_done", "t": 102.0, "ep": "ep_25", "resync": False})
+        app.handle_ingest({
+            "k": "slice_a", "t": 120.0, "ep": "ep_25",
+            "p": [{"uid": "p1", "n": "Ozan", "p": [4200, 15550, 20], "a": True}],
+        })
+        self.assertEqual(app.wm.groups[1].radio_tier, "NONE")
+        self.assertFalse(app.picture.groups[1].believed_orderable)
+
+        # SQF order_no_comms audit marks group unreachable in CommanderPicture!
+        aid = app._dispatch_action_locked({"kind": "dispatch_investigate", "group_id": 2, "pos": [5000, 16100], "mode": "cautious_probe"}, app.wm.snapshot_id, 120.0)
+        self.assertTrue(app.picture.groups[2].believed_orderable)
+        app.handle_ingest({"k": "action_audit", "t": 122.0, "ep": "ep_25", "action_id": aid, "kind": "dispatch_investigate", "ok": False, "reason": "order_no_comms"})
+        self.assertFalse(app.picture.groups[2].believed_orderable)
+        self.assertEqual(app.picture.groups[2].status, "NO_RESPONSE")
+
+        # 3. slice_c unwraps array title and updates desc when provided
+        app.handle_ingest({
+            "k": "slice_c", "t": 130.0, "ep": "ep_25", "fps": 55, "ai": 190,
+            "tasks": [["t1", "ASSIGNED", ["Investigate Negades"], [4900, 16100], ["Updated task desc"]]],
+        })
+        self.assertEqual(app.wm.tasks[0]["title"], "Investigate Negades")
+        self.assertEqual(app.wm.tasks[0]["desc"], "Updated task desc")
+
+        # 4. Detained hostages (G10 @ 4100,15500) MUST NOT wake Hat B or appear in Hat B payload
+        app.fsm.state = "LIVING_WORLD"
+        r_hostage = app.pipeline.step({
+            "k": "events", "t": 140.0, "ep": "ep_25",
+            "ev": [{"t": 140.0, "e": "shot", "d": {"player": True, "sup": False, "heavy": False, "pos": [4110, 15510, 20]}}],
+        }, llm, llm_busy=False)
+        self.assertFalse(r_hostage["wake_b"])
+        hb_pl = llm.build_hat_b_payload(app.wm, app.fsm)
+        self.assertEqual([c["gid"] for c in hb_pl["civilian_groups"]], [11])
+
+        # 5. Transient civ_killed arriving while llm_busy=True is buffered and wakes Hat B once free,
+        #    and survives >24 intervening enemy gunfire events in build_hat_b_payload!
+        r_busy = app.pipeline.step({
+            "k": "events", "t": 160.0, "ep": "ep_25",
+            "ev": [{"t": 160.0, "e": "civ_killed", "d": {"gid": 11, "pos": [4910, 16110, 40], "k_player": True}}],
+        }, llm, llm_busy=True)
+        self.assertFalse(r_busy["wake_b"])
+        # Flood 30 enemy shots from G2/G3 (also testing #13b enemy SHOT event_log 60s throttle!)
+        shot_evs = [{"t": 161.0 + i * 0.5, "e": "shot", "d": {"player": False, "gid": 2, "side": "GUER", "pos": [5200, 16100, 50]}} for i in range(30)]
+        app.pipeline.step({"k": "events", "t": 176.0, "ep": "ep_25", "ev": shot_evs}, llm, llm_busy=True)
+        g2_shot_logs = [e for e in app.event_log if e["cat"] == "SHOT" and "G2 " in e["text"]]
+        self.assertEqual(len(g2_shot_logs), 1)
+        # Now llm becomes free -> buffered civ_killed wakes Hat B immediately and appears in Hat B payload!
+        r_free = app.pipeline.step({"k": "slice_a", "t": 180.0, "ep": "ep_25", "p": [{"uid": "p1", "n": "Ozan", "p": [4900, 16100, 40], "a": True}]}, llm, llm_busy=False)
+        self.assertTrue(r_free["wake_b"])
+        hb_pl2 = llm.build_hat_b_payload(app.wm, app.fsm)
+        self.assertTrue(any(e["e"] == "civ_killed" for e in hb_pl2["recent_local_events"]))
+
+        # 6. Action field sanitizer strips leaked cross-kind fields + fallback rationale handles empty/"wait"
+        dirty_civ = {"kind": "civ_react_area", "center_pos": [4900, 16100], "radius": 300, "mood": "flee_away", "from_pos": [0, 0], "spawn_kind": "civ_vehicle"}
+        ok_dc, rsn_dc = app.fsm.validate_action("B", dirty_civ, app.wm.snapshot_id)
+        self.assertTrue(ok_dc, rsn_dc)
+        self.assertNotIn("from_pos", dirty_civ)
+        self.assertNotIn("spawn_kind", dirty_civ)
+        self.assertGreaterEqual(len(llm._fallback_rationale([dirty_civ])), 15)
+
+        # 7. Rich FOW-safe recent_history records relay from/to/intel_id & diff_faction safe rejection
+        app.pipeline.materialize_proposals(
+            "A",
+            {"rationale": "Relay test", "actions": [{"kind": "relay_radio_intel", "from_group": 2, "to_group": 3, "intel_id": "acou_9"}]},
+            20, llm, snap_id=app.wm.snapshot_id, t_snap=182.0, fsm_st="ACTIVE_CONTACT", dist_intel=[], gt="",
+        )
+        # Force an executed relay proposal to verify from/to/intel_id fields in recent_history
+        app.fsm.proposals[-1].status = "executed"
+        ha_pl = app.pipeline.build_hat_a_payload(llm)
+        self.assertTrue(any(h.get("kind") == "relay_radio_intel" and h.get("from") == 2 and h.get("to") == 3 and h.get("intel_id") == "acou_9" for h in ha_pl["recent_history"]))
+
+        # 8. Raised 260 AI cap allows ambient civ_vehicle at 190 AI and blocks at 260 AI
+        app.wm.total_ai = 190
+        ok_190, rsn_190 = app.fsm.validate_action("B", {"kind": "spawn_ambient_world", "spawn_kind": "civ_vehicle", "from_pos": [6000, 16100], "to_pos": [7000, 16100]}, app.wm.snapshot_id)
+        self.assertTrue(ok_190, rsn_190)
+        app.wm.total_ai = 260
+        ok_260, rsn_260 = app.fsm.validate_action("B", {"kind": "spawn_ambient_world", "spawn_kind": "civ_vehicle", "from_pos": [6000, 16100], "to_pos": [7000, 16100]}, app.wm.snapshot_id)
+        self.assertFalse(ok_260)
+        self.assertTrue(rsn_260.startswith("ai_cap_reached"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

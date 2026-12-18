@@ -52,7 +52,7 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Prefer `noop` when existing squads + LAMBS Danger are already contesting well or no credible new intel arrived.
 - Respect faction tier psychology: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops follow road/compound doctrine; HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays.
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
-- For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
+- For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `from_group` and `to_group` MUST share the same `faction` (distinct factions such as `IND_G_F` vs `IND_C_F` do not share a radio net unless within 60 m shout range), both must have radios, and never re-relay an `intel_id` already sent to the same `to_group` in `recent_history`; `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
 - For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle; never `dispatch_investigate` a group already in `COMBAT` / `Contact!` / `Holding!` / `Flanking` / `Suppressing`.
 - `fire_support` lists static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (with mortar `group_id` whenever >1 mortar exists) for live mortars (check `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
 - Hard guardrails (orders violating these will be rejected): skip groups with `cd_s > 0`; at most `maneuver_budget_5m_cap` (2) maneuver orders per 5 minutes (`maneuver_budget_5m_used`); never issue `cqb_clear` or `defend_garrison` to vehicle crews; for `tactical_withdraw`, `pos` MUST be a fallback point away from the threat inside `in_leash`.
@@ -69,7 +69,7 @@ You ONLY manage one-way civilian realism and rare, non-homing ambient terrain li
 - Enemy AI NEVER reacts to civilians.
 - Long 15-30 minute silent player hikes are normal Arma gameplay -> default to `noop`!
 - `spawn_ambient_world` requires `from_pos` >650 m from players (>400 m from FOBs/RPs); `civ_vehicle` ambient traffic may be proposed anytime a road corridor is clear, whereas `enemy_scout_pair`/`enemy_road_patrol` require isolation >1.2 km from all mission AI for >=15 min (rarity budget tracked in `ambient_enemy_spawns_used`) AND a strictly NON-HOMING point-A-to-point-B route (`to_pos` >650 m from players, chord >350 m clear of players — prefer `road_corridors`).
-- Populate `actions` first (at most 1 action, usually `noop`), then write `rationale` matching strictly the emitted action."""
+- Populate `actions` first (at most 1 action, usually `noop`), including ONLY the fields that belong to your chosen `kind` (omit unrelated fields like `from_pos`/`to_pos`/`spawn_kind` on `civ_react_area` or `noop`). Then write a clear 1-2 sentence `rationale` (at least 20 characters, never blank or a single word like "wait") explaining why you chose that action or `noop`."""
 
 HAT_A_SCHEMA = {
     "type": "object",
@@ -139,22 +139,22 @@ HAT_B_SCHEMA = {
                         "type": "string",
                         "enum": ["noop", "civ_react_area", "civ_divert_traffic", "spawn_ambient_world"],
                     },
-                    "reason": {"type": "string"},
-                    "center_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-                    "avoid_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-                    "radius": {"type": "number"},
-                    "mood": {"type": "string", "enum": ["shelter_indoors", "flee_away", "resume_calm"]},
-                    "spawn_kind": {"type": "string", "enum": ["civ_vehicle", "enemy_scout_pair", "enemy_road_patrol"]},
-                    "from_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-                    "to_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                    "reason": {"type": "string", "description": "Short reason tag for noop or action."},
+                    "center_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "ONLY for civ_react_area."},
+                    "avoid_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "ONLY for civ_divert_traffic."},
+                    "radius": {"type": "number", "description": "ONLY for civ_react_area (80-600) or civ_divert_traffic (150-800)."},
+                    "mood": {"type": "string", "enum": ["shelter_indoors", "flee_away", "resume_calm"], "description": "ONLY for civ_react_area."},
+                    "spawn_kind": {"type": "string", "enum": ["civ_vehicle", "enemy_scout_pair", "enemy_road_patrol"], "description": "ONLY for spawn_ambient_world."},
+                    "from_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "ONLY for spawn_ambient_world."},
+                    "to_pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "ONLY for spawn_ambient_world."},
                 },
                 "required": ["kind"],
             },
         },
         "rationale": {
             "type": "string",
-            "minLength": 1,
-            "description": "Non-empty concise explanation matching strictly the emitted action.",
+            "minLength": 12,
+            "description": "1-2 concrete sentences (>= 20 chars) explaining strictly the emitted action or noop; never empty or single-word.",
         },
     },
     "required": ["actions", "rationale"],
@@ -282,14 +282,19 @@ class GeminiCuratorClient:
         sector_desc = wm.atlas.describe_pos(c[0], c[1]) if (c and wm.atlas) else ""
         sector_lc = wm.atlas.landcover_summary(c[0], c[1]) if (c and wm.atlas) else ""
 
-        raw_local_events = [
-            ev for ev in wm.recent_events[-24:]
+        all_matching_events = [
+            ev for ev in wm.recent_events[-80:]
             if (
                 ev.get("e") in ("civ_killed", "blast", "shot")
                 or (ev.get("e") == "ordnance" and ev.get("d", {}).get("k") in ("mortar", "rocket", "grenade"))
             )
             and (now - float(ev.get("t", 0.0))) <= 600.0
-        ][-12:]
+        ]
+        # Keep the 12 most recent events while ensuring recent civ_killed events are never crowded out by gunfire
+        raw_local_events = all_matching_events[-12:]
+        civ_kill_evs = [ev for ev in all_matching_events[:-12] if ev.get("e") == "civ_killed"][-2:]
+        if civ_kill_evs:
+            raw_local_events = civ_kill_evs + raw_local_events[-(12 - len(civ_kill_evs)):]
 
         anchor = None
         for ev in reversed(raw_local_events):
@@ -312,14 +317,14 @@ class GeminiCuratorClient:
         civ_rows: list[tuple[float, dict[str, Any]]] = []
         civ_vehicles_near = 0
         for g in wm.groups.values():
-            if g.side != "CIV" or g.count <= 0:
+            if g.side != "CIV" or g.combat_effective <= 0 or g.locked:
                 continue
             d_anc = math.hypot(g.pos[0] - anchor[0], g.pos[1] - anchor[1]) if anchor else 0.0
             if g.veh_cls and anchor and d_anc <= 800.0:
                 civ_vehicles_near += 1
             row: dict[str, Any] = {
                 "gid": g.gid,
-                "n": g.count,
+                "n": g.combat_effective,
                 "pos": [int(g.pos[0]), int(g.pos[1])],
                 "veh": g.veh_cls,
             }
@@ -420,6 +425,9 @@ class GeminiCuratorClient:
                 parsed = {"rationale": "Invalid JSON root", "actions": [{"kind": "noop", "reason": "bad_json"}]}
             if "actions" not in parsed or not isinstance(parsed["actions"], list):
                 parsed["actions"] = [{"kind": "noop", "reason": "empty_actions"}]
+            rat_txt = str(parsed.get("rationale") or "").strip()
+            if len(rat_txt) < 8:
+                parsed["rationale"] = self._fallback_rationale(parsed["actions"])
             return parsed, ms, usage
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
@@ -437,6 +445,29 @@ class GeminiCuratorClient:
                 ms,
                 {"error": self.last_error, "backoff_s": int(wait_s)},
             )
+
+    def _fallback_rationale(self, actions: list[Any]) -> str:
+        parts: list[str] = []
+        for act in actions[:2]:
+            if not isinstance(act, dict):
+                continue
+            kind = str(act.get("kind") or "noop")
+            rsn = str(act.get("reason") or "").strip()
+            if kind == "noop":
+                parts.append(f"Holding ({rsn})" if rsn else "Holding with no intervention needed")
+            elif kind == "civ_react_area":
+                mood = act.get("mood") or "shelter_indoors"
+                pos = act.get("center_pos") or act.get("pos")
+                parts.append(f"Civilian reaction {mood} near {pos}" if pos else f"Civilian reaction {mood}")
+            elif kind == "civ_divert_traffic":
+                pos = act.get("avoid_pos") or act.get("pos")
+                parts.append(f"Diverting civilian traffic away from {pos}" if pos else "Diverting civilian traffic")
+            elif kind == "spawn_ambient_world":
+                parts.append(f"Spawning ambient {act.get('spawn_kind') or 'civ_vehicle'}")
+            else:
+                gid = act.get("group_id")
+                parts.append(f"Issued {kind}" + (f" to G{gid}" if gid is not None else ""))
+        return "; ".join(parts) + "." if parts else "Holding with no intervention needed."
 
     def _extract_retry_after(self, exc: Exception) -> float | None:
         hdrs = getattr(exc, "headers", None)

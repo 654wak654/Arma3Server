@@ -24,8 +24,12 @@ switch (_step) do {
         {
             private _desc = _x call BIS_fnc_taskDescription;
             private _dest = _x call BIS_fnc_taskDestination;
+            private _tDescRaw = _desc param [0, ""];
+            private _tTitleRaw = _desc param [1, ""];
+            private _tDesc = if (_tDescRaw isEqualType []) then { _tDescRaw param [0, ""] } else { _tDescRaw };
+            private _tTitle = if (_tTitleRaw isEqualType []) then { _tTitleRaw param [0, ""] } else { _tTitleRaw };
             private _dp = if (_dest isEqualType [] && { count _dest >= 2 }) then { [round (_dest select 0), round (_dest select 1)] } else { [] };
-            _tasks pushBack [_x, _x call BIS_fnc_taskState, _desc param [1, ""], _desc param [0, ""], _dp];
+            _tasks pushBack [_x, _x call BIS_fnc_taskState, _tTitle, _tDesc, _dp];
         } forEach _tIds;
 
         private _basePos = getMarkerPos "respawn_west";

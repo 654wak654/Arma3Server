@@ -99,11 +99,11 @@ private _canReceiveIntel = {
 private _unstickGrp = {
     params ["_grp", ["_stance", "AUTO"]];
     _grp enableAttack true;
+    _grp setVariable ["lambs_main_currentTactic", ""];
     {
         if (
             alive _x
             && { !isPlayer _x }
-            && { vehicle _x isEqualTo _x }
             && { !(_x getVariable ["ACE_isUnconscious", false]) }
             && { lifeState _x isNotEqualTo "INCAPACITATED" }
             && { !(captive _x) }
@@ -111,13 +111,18 @@ private _unstickGrp = {
             && { !(_x getVariable ["ace_captives_isSurrendering", false]) }
             && { isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) }
         ) then {
-            if (!isNil "MCO_OP_UnstickUnit") then {
-                [_x, _stance] call MCO_OP_UnstickUnit;
-            } else {
-                [_x, ""] remoteExec ["switchMove", 0];
-                _x setUnitPos _stance;
-                _x forceSpeed -1;
+            if (vehicle _x isEqualTo _x) then {
+                if (!isNil "MCO_OP_UnstickUnit") then {
+                    [_x, _stance] call MCO_OP_UnstickUnit;
+                } else {
+                    [_x, ""] remoteExec ["switchMove", 0];
+                    _x setUnitPos _stance;
+                    _x forceSpeed -1;
+                };
             };
+            _x enableAI "TARGET";
+            _x enableAI "AUTOTARGET";
+            _x enableAI "WEAPONAIM";
             _x enableAI "FIREWEAPON";
         };
     } forEach (units _grp);
@@ -217,17 +222,25 @@ switch (_kind) do {
                     };
                 };
             };
-            // Only reveal real players that the intel source (or rebroadcaster) genuinely knows about
+            // Only reveal real players (or their occupied vehicles) that the intel source or rebroadcaster genuinely knows about
             if (_intelKind == "contact" && { _pos isNotEqualTo [] }) then {
-                private _players = (call BIS_fnc_listPlayers) select {
-                    alive _x
-                    && { side group _x == west }
-                    && { ((!isNull _sg && { (_sg knowsAbout _x) >= 1.0 }) || { (_fg knowsAbout _x) >= 1.0 }) }
-                    && { (_x distance2D _pos) <= 450 }
-                };
-                if !(_players isEqualTo []) then {
+                private _targets = [];
+                {
+                    private _pv = vehicle _x;
+                    private _kaU = (if (!isNull _sg) then { _sg knowsAbout _x } else { 0 }) max (_fg knowsAbout _x);
+                    private _kaV = if (_pv isNotEqualTo _x) then {
+                        (if (!isNull _sg) then { _sg knowsAbout _pv } else { 0 }) max (_fg knowsAbout _pv)
+                    } else {
+                        0
+                    };
+                    private _tgt = if (_kaV > _kaU) then { _pv } else { _x };
+                    if ((_kaU max _kaV) >= 1.0 && { (_tgt distance2D _pos) <= 450 }) then {
+                        _targets pushBackUnique _tgt;
+                    };
+                } forEach ((call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } });
+                if !(_targets isEqualTo []) then {
                     private _effRev = if (_inVeh) then { _revealVal max 2.2 } else { _revealVal };
-                    { _tg reveal [_x, _effRev]; } forEach (_players select [0, 3]);
+                    { _tg reveal [_x, _effRev]; } forEach (_targets select [0, 3]);
                 };
             };
             if (_pos isNotEqualTo []) then {
@@ -281,7 +294,24 @@ switch (_kind) do {
                 _scoutGrp setVariable ["mco_curator_origin", "scout_split"];
                 _scoutGrp setVariable ["mco_curator_radioRolled", true];
                 _picks joinSilent _scoutGrp;
-                { _x enableAI "PATH"; } forEach _picks;
+                {
+                    if (!isNil "lambs_main_fnc_removeEventhandlers") then {
+                        [_x, _x getVariable ["lambs_wp_eventhandlers", []]] call lambs_main_fnc_removeEventhandlers;
+                    };
+                    _x setVariable ["lambs_wp_eventhandlers", nil];
+                    _x enableAI "PATH";
+                } forEach _picks;
+                // Parent squad already passed _hasComms; ensure the detached recon pair carries a handheld SR radio to report back
+                private _scoutFacL = toLowerANSI (faction (leader _scoutGrp));
+                if (
+                    !("ind_l_f" in _scoutFacL)
+                    && { !("looter" in _scoutFacL) }
+                    && { ({ ([_x] call MCO_CURATOR_HasLrPack) || { [_x] call MCO_CURATOR_HasSrRadio } } count _picks) == 0 }
+                ) then {
+                    private _sRad = if (side _scoutGrp == east) then { "TFAR_fadak" } else { "TFAR_anprc148jem" };
+                    if !(isClass (configFile >> "CfgWeapons" >> _sRad)) then { _sRad = "ItemRadio"; };
+                    (leader _scoutGrp) linkItem _sRad;
+                };
                 private _scoutGid = [_scoutGrp, false] call mco_curator_fnc_assignGid;
                 if (!isNil "MCO_OP_Groups") then { MCO_OP_Groups pushBack _scoutGrp; };
                 { _x addCuratorEditableObjects [_picks, false]; } forEach allCurators;
@@ -391,7 +421,24 @@ switch (_kind) do {
                 [_grp, _pos, _rad min 150, 21] spawn lambs_wp_fnc_taskCQB;
             };
             case "assault_pos": {
-                [_grp, _pos, false, 20] spawn lambs_wp_fnc_taskAssault;
+                if ((vehicle (leader _grp)) isEqualTo (leader _grp)) then {
+                    [_grp, _pos, false, 20] spawn lambs_wp_fnc_taskAssault;
+                } else {
+                    _grp setBehaviourStrong "AWARE";
+                    _grp setCombatMode "RED";
+                    _grp setSpeedMode "FULL";
+                    private _wpA = _grp addWaypoint [_pos, 20];
+                    _wpA setWaypointType "MOVE";
+                    _wpA setWaypointBehaviour "AWARE";
+                    _wpA setWaypointCombatMode "RED";
+                    _wpA setWaypointSpeed "FULL";
+                    _wpA setWaypointCompletionRadius 35;
+                    private _wpS = _grp addWaypoint [_pos, 35];
+                    _wpS setWaypointType "SAD";
+                    _wpS setWaypointBehaviour "COMBAT";
+                    _wpS setWaypointCombatMode "RED";
+                    _wpS setWaypointSpeed "NORMAL";
+                };
             };
             case "defend_garrison": {
                 [_grp, _pos, _rad min 120, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
@@ -431,26 +478,25 @@ switch (_kind) do {
         private _orderSeq = [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
-        _grp setBehaviour "AWARE";
-        _grp setSpeedMode "FULL";
-        [_grp, _pos, true, 25] spawn lambs_wp_fnc_taskAssault;
+        private _v = vehicle (leader _grp);
+        private _onFoot = (_v isEqualTo (leader _grp));
 
-        // Once retreating group reaches fallback point (or after 240s timeout), garrison nearby buildings or dig in with GUARD
-        private _onArrive = {
-            params ["_g", "_dest", "_seq"];
+        // Consolidate after withdrawal: garrison nearby buildings on foot or dig in with GUARD
+        private _consolidate = {
+            params ["_g", "_dest", "_seq", "_unstickFn"];
             if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
             if (({ alive _x } count units _g) == 0) exitWith {};
             if (_g getVariable ["mco_curator_locked", false]) exitWith {};
+            [_g, "AUTO"] call _unstickFn;
             private _l = leader _g;
-            private _onFoot = (vehicle _l) isEqualTo _l;
-            private _blds = if (_onFoot) then {
+            private _foot = (vehicle _l) isEqualTo _l;
+            private _blds = if (_foot) then {
                 nearestObjects [_dest, ["House", "Building"], 90] select {
                     damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
                 }
             } else {
                 []
             };
-            _g = [_g, true, true] call lambs_wp_fnc_taskReset;
             if !(_blds isEqualTo []) then {
                 [_g, _dest, 90, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
                 _g setBehaviour "AWARE";
@@ -463,19 +509,113 @@ switch (_kind) do {
                 _wp setWaypointBehaviour "AWARE";
             };
         };
-        [
-            {
-                params ["_g", "_dest", "_seq"];
-                isNull _g
-                || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }
-                || { ({ alive _x } count units _g) == 0 }
-                || { ((leader _g) distance2D _dest) <= 55 }
-            },
-            _onArrive,
-            [_grp, _pos, _orderSeq],
-            240,
-            _onArrive
-        ] call CBA_fnc_waitUntilAndExecute;
+
+        // Drain any lingering LAMBS taskAssault per-unit PFH before garrisoning so doAssaultUnitReset cannot wipe garrison EHs
+        private _onArrive = {
+            params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn"];
+            if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
+            if (({ alive _x } count units _g) == 0) exitWith {};
+            if (_g getVariable ["mco_curator_locked", false]) exitWith {};
+            _g = [_g, true, true] call lambs_wp_fnc_taskReset;
+            private _stillAssault = ({ alive _x && { _x getVariable ["lambs_wp_taskAssault", false] } } count units _g) > 0;
+            if (_stillAssault) then {
+                private _finish = {
+                    params ["_g2", "_d2", "_s2", "_u2", "_c2"];
+                    [_g2, _d2, _s2, _u2] call _c2;
+                };
+                [
+                    {
+                        params ["_g2", "", "_s2"];
+                        isNull _g2
+                        || { (_g2 getVariable ["mco_curator_orderSeq", 0]) != _s2 }
+                        || { ({ alive _x && { _x getVariable ["lambs_wp_taskAssault", false] } } count units _g2) == 0 }
+                    },
+                    _finish,
+                    [_g, _dest, _seq, _unstickFn, _consolidateFn],
+                    5,
+                    _finish
+                ] call CBA_fnc_waitUntilAndExecute;
+            } else {
+                [_g, _dest, _seq, _unstickFn] call _consolidateFn;
+            };
+        };
+
+        if (!_onFoot && { canMove _v }) then {
+            _grp setBehaviourStrong "AWARE";
+            _grp setCombatMode "BLUE";
+            _grp enableAttack false;
+            _grp setSpeedMode "FULL";
+            private _wpW = _grp addWaypoint [_pos, 25];
+            _wpW setWaypointType "MOVE";
+            _wpW setWaypointBehaviour "AWARE";
+            _wpW setWaypointCombatMode "BLUE";
+            _wpW setWaypointSpeed "FULL";
+            _wpW setWaypointCompletionRadius 45;
+            [
+                {
+                    params ["_g", "_dest", "_seq"];
+                    isNull _g
+                    || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }
+                    || { ({ alive _x } count units _g) == 0 }
+                    || { ((leader _g) distance2D _dest) <= 65 }
+                },
+                _onArrive,
+                [_grp, _pos, _orderSeq, _unstickGrp, _consolidate],
+                240,
+                _onArrive
+            ] call CBA_fnc_waitUntilAndExecute;
+        } else {
+            private _startFootWithdraw = {
+                params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_arriveFn"];
+                if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
+                if (({ alive _x } count units _g) == 0) exitWith {};
+                _g setBehaviour "AWARE";
+                _g setSpeedMode "FULL";
+                [_g, _dest, true, 35] spawn lambs_wp_fnc_taskAssault;
+                [
+                    {
+                        params ["_g2", "", "_s2", "", "", "_minT"];
+                        isNull _g2
+                        || { (_g2 getVariable ["mco_curator_orderSeq", 0]) != _s2 }
+                        || { ({ alive _x } count units _g2) == 0 }
+                        || {
+                            (CBA_missionTime >= _minT)
+                            && { ({ alive _x && { _x getVariable ["lambs_wp_taskAssault", false] } } count units _g2) == 0 }
+                            && { (_g2 getVariable ["lambs_wp_taskAssaultMembers", []]) isEqualTo [] }
+                        }
+                    },
+                    _arriveFn,
+                    [_g, _dest, _seq, _unstickFn, _consolidateFn, CBA_missionTime + 4],
+                    240,
+                    _arriveFn
+                ] call CBA_fnc_waitUntilAndExecute;
+            };
+            if (!_onFoot) then {
+                // Immobilized vehicle: bail crew under smoke, then withdraw on foot
+                _grp leaveVehicle _v;
+                { unassignVehicle _x; doGetOut _x; } forEach (units _grp);
+                private _bailThenFoot = {
+                    params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_arriveFn", "_footFn"];
+                    if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
+                    { if (alive _x && { vehicle _x isEqualTo _x }) then { _x doMove (getPosASL _x); }; } forEach (units _g);
+                    [_g, _dest, _seq, _unstickFn, _consolidateFn, _arriveFn] call _footFn;
+                };
+                [
+                    {
+                        params ["_g", "", "_seq"];
+                        isNull _g
+                        || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }
+                        || { ({ alive _x && { vehicle _x isNotEqualTo _x } } count units _g) == 0 }
+                    },
+                    _bailThenFoot,
+                    [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive, _startFootWithdraw],
+                    5,
+                    _bailThenFoot
+                ] call CBA_fnc_waitUntilAndExecute;
+            } else {
+                [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive] call _startFootWithdraw;
+            };
+        };
 
         [true, "tactical_withdraw_ordered"] call _audit;
     };
@@ -738,7 +878,7 @@ switch (_kind) do {
         private _fromPos = [_cmd getOrDefault ["from_pos", []]] call _toPos3;
         private _toPos = [_cmd getOrDefault ["to_pos", []]] call _toPos3;
         if (_fromPos isEqualTo [] || { _toPos isEqualTo [] }) exitWith { [false, "bad_pos"] call _audit; };
-        if (count allUnits >= 140) exitWith { [false, "ai_cap_reached"] call _audit; };
+        if (count allUnits >= 260) exitWith { [false, "ai_cap_reached"] call _audit; };
 
         // Pick faction-authentic enemy classes from live mission units (never mismatched)
         private _eSide = east;
@@ -900,17 +1040,22 @@ switch (_kind) do {
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
 
-        // Live safety check: abort if group had fresh visual contact with players in last 30s
+        // Live safety check: abort if group had fresh visual contact with players (or their vehicles) in last 30s
         private _players = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
         private _ldr = leader _grp;
         private _freshContact = false;
         {
-            if ((_grp knowsAbout _x) >= 1.5) then {
-                private _tk = _ldr targetKnowledge _x;
-                private _tSeen = _tk select 2;
-                private _pErr = _tk select 5;
-                if (_tSeen > 0 && { (time - _tSeen) <= 30 } && { _pErr < 25 }) exitWith { _freshContact = true; };
-            };
+            private _pv = vehicle _x;
+            private _cands = if (_pv isNotEqualTo _x) then { [_x, _pv] } else { [_x] };
+            {
+                if ((_grp knowsAbout _x) >= 1.5) then {
+                    private _tk = _ldr targetKnowledge _x;
+                    private _tSeen = _tk select 2;
+                    private _pErr = _tk select 5;
+                    if (_tSeen > 0 && { (time - _tSeen) <= 30 } && { _pErr < 25 }) exitWith { _freshContact = true; };
+                };
+            } forEach _cands;
+            if (_freshContact) exitWith {};
         } forEach _players;
         if (_freshContact) exitWith {
             [false, "still_in_contact"] call _audit;
@@ -922,7 +1067,10 @@ switch (_kind) do {
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
-        { _grp forgetTarget _x; } forEach _players;
+        {
+            _grp forgetTarget _x;
+            if ((vehicle _x) isNotEqualTo _x) then { _grp forgetTarget (vehicle _x); };
+        } forEach _players;
         _grp setBehaviourStrong "AWARE";
         _grp setCombatMode "YELLOW";
         _grp setSpeedMode "LIMITED";
