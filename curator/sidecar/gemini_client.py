@@ -61,8 +61,8 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Never touch LOCKED, FIRE_SUPPORT (with maneuver orders), or in-transit SCRIPTED_QRF groups.
 - Sector anchoring: keep forces tied to their own objective/sector; do NOT pull patrols or vehicles >2 km away to chase a distant site blackout, especially LOW-tier militias.
 - Aircraft wrecks: do NOT pull a site's perimeter patrol off an active ground threat axis just to inspect a downed aircraft/helicopter crash unless no other ground contact is nearby.
-- When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile; let already-engaged squads finish their fight naturally.
-- Populate `actions` first with every concrete order you intend (at most 2, or a single `noop`), then write `rationale` summarizing strictly those emitted `actions` — never describe an order in `rationale` that is omitted from `actions`."""
+- When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile (avoid both maneuver orders and contact relays to unengaged reserves); let already-engaged squads finish their fight naturally.
+- Populate `actions` first with every concrete order you intend (at most 2, or a single `noop`), then write a concrete 1-2 sentence `rationale` (>= 20 chars, never blank or placeholder text) summarizing strictly those emitted `actions` — never describe an order in `rationale` that is omitted from `actions`."""
 
 HAT_B_SYSTEM = """You are the Living World Steward inside an Arma 3 semi-realism milsim operation.
 You ONLY manage one-way civilian realism and rare, non-homing ambient terrain life:
@@ -118,8 +118,8 @@ HAT_A_SCHEMA = {
         },
         "rationale": {
             "type": "string",
-            "minLength": 1,
-            "description": "Non-empty concise operational explanation matching ONLY the actions emitted in `actions`.",
+            "minLength": 12,
+            "description": "1-2 concrete sentences (>= 20 chars) summarizing strictly the actions emitted in `actions`; never empty or placeholder text.",
         },
     },
     "required": ["actions", "rationale"],
@@ -165,7 +165,7 @@ HAT_B_SCHEMA = {
 class GeminiCuratorClient:
     def __init__(
         self,
-        model: str = "gemini-4-neon",
+        model: str = "gemini-helium",
         thinking_level: str = "high",
         hat_b_model: str | None = None,
         hat_b_thinking_level: str | None = None,
@@ -427,7 +427,7 @@ class GeminiCuratorClient:
             if "actions" not in parsed or not isinstance(parsed["actions"], list):
                 parsed["actions"] = [{"kind": "noop", "reason": "empty_actions"}]
             rat_txt = str(parsed.get("rationale") or "").strip()
-            if len(rat_txt) < 8:
+            if len(rat_txt) < 12 or rat_txt.lower() in ("placeholder", "n/a", "none", "ok", "done"):
                 parsed["rationale"] = self._fallback_rationale(parsed["actions"])
             return parsed, ms, usage
         except Exception as exc:

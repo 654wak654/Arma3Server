@@ -237,7 +237,7 @@ def _render_index_html(static_dir: Path) -> bytes:
 class CuratorApp:
     def __init__(
         self,
-        model: str = "gemini-4-neon",
+        model: str = "gemini-helium",
         thinking: str = "high",
         hat_b_model: str | None = None,
         hat_b_thinking: str | None = None,
@@ -1214,7 +1214,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=int(os.environ.get("CURATOR_PORT", "18770")))
     ap.add_argument("--ingest-host", default=os.environ.get("CURATOR_INGEST_BIND", "127.0.0.1"))
     ap.add_argument("--ingest-port", type=int, default=int(os.environ.get("CURATOR_INGEST_PORT", "18771")))
-    ap.add_argument("--model", default=os.environ.get("CURATOR_MODEL", "gemini-4-neon"))
+    ap.add_argument("--model", default=os.environ.get("CURATOR_MODEL", "gemini-helium"))
     ap.add_argument("--thinking", default=os.environ.get("CURATOR_THINKING", "high"))
     ap.add_argument("--hat-b-model", default=os.environ.get("CURATOR_HAT_B_MODEL", "gemini-helium"))
     ap.add_argument("--hat-b-thinking", default=os.environ.get("CURATOR_HAT_B_THINKING", "high"))

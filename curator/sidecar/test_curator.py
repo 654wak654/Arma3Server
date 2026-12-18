@@ -271,7 +271,10 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertIn("error", usage)
         self.assertEqual(parsed["actions"][0]["kind"], "noop")
 
-        # Verify split-hat routing, omit-to-helium default, and per-hat official pricing
+        # Verify default all-helium routing, explicit split-hat override, and per-hat official pricing
+        dh = GeminiCuratorClient(dry_mock=True)
+        self.assertEqual(dh.model_for_hat("A"), ("gemini-helium", "high"))
+        self.assertEqual(dh.model_for_hat("B"), ("gemini-helium", "high"))
         sh = GeminiCuratorClient(model="gemini-4-neon", thinking_level="high", hat_b_model="", dry_mock=True)
         self.assertEqual(sh.model_for_hat("A"), ("gemini-4-neon", "high"))
         self.assertEqual(sh.model_for_hat("B"), ("gemini-helium", "high"))
@@ -316,7 +319,7 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertFalse(ok3)
         self.assertTrue(rsn3.startswith("group_cooldown"))
 
-        # Advance time +105s -> still within 120s Assistant approval window (Neon high headroom)
+        # Advance time +105s -> still within 120s Assistant approval window (high-thinking headroom)
         app.wm.mission_time = 255.0
         app.pipeline.materialize_proposals(
             "B",

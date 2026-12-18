@@ -6,7 +6,7 @@ CuratorPipeline.step() used by live server.py, with epoch-derived / recorded RNG
 seeds, counterfactual history hygiene, and a deterministic decision-stream digest.
 
 Usage:
-    python3 replay.py <recording.jsonl[.gz]> [--model gemini-4-neon] [--thinking high]
+    python3 replay.py <recording.jsonl[.gz]> [--model gemini-helium] [--thinking high]
                                              [--seed SEED] [--no-llm] [--out replay_out.jsonl]
 """
 
@@ -27,7 +27,7 @@ from pipeline import CuratorPipeline
 
 def run_replay(
     recording_path: Path,
-    model: str = "gemini-4-neon",
+    model: str = "gemini-helium",
     thinking: str = "high",
     hat_b_model: str | None = None,
     hat_b_thinking: str | None = None,
@@ -226,7 +226,7 @@ def run_replay(
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline MCo AI Curator Replay Harness")
     ap.add_argument("recording", type=Path, help="Input .jsonl op recording")
-    ap.add_argument("--model", default="gemini-4-neon")
+    ap.add_argument("--model", default="gemini-helium")
     ap.add_argument("--thinking", default="high")
     ap.add_argument("--hat-b-model", default="gemini-helium")
     ap.add_argument("--hat-b-thinking", default="high")
