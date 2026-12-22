@@ -1,3 +1,9 @@
 .env
 
 configs/profiles/
+curator/.venv/
+curator/node_modules/
+curator/.ruff_cache/
+curator/sidecar/static/*.js
+curator/sidecar/__pycache__/
+curator/tools/__pycache__/

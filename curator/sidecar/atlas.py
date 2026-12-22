@@ -9,9 +9,11 @@ import heapq
 import json
 import math
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
+from schemas import RoadRouteResult, VehicleTrait
 
 CURATOR_ROOT = Path(__file__).resolve().parent.parent
 MAPS_DIR = CURATOR_ROOT / "maps"
@@ -31,10 +33,10 @@ class ModpackCatalog:
         self.factions: dict[str, dict[str, Any]] = data.get("factions", {})
         self.lr_backpacks: set[str] = {b.lower() for b in data.get("lr_backpacks", [])}
         self.vehicles: dict[str, str] = data.get("vehicles", {})
-        self.vehicle_traits: dict[str, dict[str, Any]] = data.get("vehicle_traits", {})
+        self.vehicle_traits: dict[str, VehicleTrait] = data.get("vehicle_traits", {})
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "ModpackCatalog":
+    def load(cls, path: Path | None = None) -> ModpackCatalog:
         p = path or (DATA_DIR / "modpack.json")
         if not p.is_file():
             return cls({})
@@ -61,7 +63,7 @@ class ModpackCatalog:
             return ""
         return self.vehicles.get(cls_name, "")
 
-    def vehicle_trait(self, cls_name: str) -> dict[str, Any]:
+    def vehicle_trait(self, cls_name: str) -> VehicleTrait:
         if not cls_name:
             return {}
         return self.vehicle_traits.get(cls_name, {})
@@ -86,7 +88,7 @@ class ModpackCatalog:
 
 
 class IslandAtlas:
-    _cache: dict[str, "IslandAtlas"] = {}
+    _cache: ClassVar[dict[str, IslandAtlas]] = {}
 
     def __init__(self, raw: dict[str, Any]) -> None:
         self.world: str = raw.get("world", "Unknown")
@@ -125,7 +127,7 @@ class IslandAtlas:
         self._route_cache: dict[tuple[int, int], tuple[float, int, bool] | None] = {}
 
     @classmethod
-    def load(cls, world_name: str) -> "IslandAtlas | None":
+    def load(cls, world_name: str) -> IslandAtlas | None:
         key = world_name.lower()
         cached = cls._cache.get(key)
         if cached is not None:
@@ -164,13 +166,13 @@ class IslandAtlas:
         """Compute local terrain slope angle in degrees via central difference on the heightmap."""
         if self.nx < 3 or self.ny < 3 or not self.elev:
             return 0.0
-        ix = max(1, min(self.nx - 2, int(round(x / self.step))))
-        iy = max(1, min(self.ny - 2, int(round(y / self.step))))
+        ix = max(1, min(self.nx - 2, round(x / self.step)))
+        iy = max(1, min(self.ny - 2, round(y / self.step)))
         dz_dx = (self.elev[iy * self.nx + (ix + 1)] - self.elev[iy * self.nx + (ix - 1)]) / (2.0 * self.step)
         dz_dy = (self.elev[(iy + 1) * self.nx + ix] - self.elev[(iy - 1) * self.nx + ix]) / (2.0 * self.step)
         return round(math.degrees(math.atan(math.hypot(dz_dx, dz_dy))), 1)
 
-    def max_slope_along(self, pos_a: list[float], pos_b: list[float]) -> float:
+    def max_slope_along(self, pos_a: Sequence[float], pos_b: Sequence[float]) -> float:
         """Maximum terrain slope (degrees) sampled along the straight segment from pos_a to pos_b."""
         if not self.elev:
             return 0.0
@@ -193,9 +195,9 @@ class IslandAtlas:
         if self.nx < 3 or self.ny < 3 or not self.elev:
             return None
         base_z = self.elevation_at(x, y)
-        r_cells = max(2, int(math.ceil(max_dist / self.step)))
-        cx = int(round(x / self.step))
-        cy = int(round(y / self.step))
+        r_cells = max(2, math.ceil(max_dist / self.step))
+        cx = round(x / self.step)
+        cy = round(y / self.step)
         best_score = -1e9
         best_hit: tuple[float, float, float, float] | None = None
         for iy in range(max(1, cy - r_cells), min(self.ny - 1, cy + r_cells + 1)):
@@ -219,10 +221,10 @@ class IslandAtlas:
             return None
         hx, hy, hd, hgain = best_hit
         return {
-            "pos": [int(round(hx)), int(round(hy))],
-            "dist_m": int(round(hd)),
+            "pos": [round(hx), round(hy)],
+            "dist_m": round(hd),
             "brg": bearing_str(hx - x, hy - y),
-            "d_elev_m": int(round(hgain)),
+            "d_elev_m": round(hgain),
         }
 
     def nearby_landmarks(self, x: float, y: float, max_dist: float = 500.0, limit: int = 3) -> list[str]:
@@ -245,7 +247,7 @@ class IslandAtlas:
                 out.append(f"{tag} {int(round(d / 20.0) * 20)}m {brg}")
         return out
 
-    def terrain_los_fallback(self, pos_a: list[float], pos_b: list[float]) -> bool:
+    def terrain_los_fallback(self, pos_a: Sequence[float], pos_b: Sequence[float]) -> bool:
         """Offline replay fallback: terrain raymarch against pre-baked heightmap."""
         if not self.elev:
             return True
@@ -292,8 +294,8 @@ class IslandAtlas:
     def landcover_summary(self, x: float, y: float) -> str:
         if self.lc_nx == 0 or not self.trees:
             return "unknown"
-        ix = max(0, min(self.lc_nx - 1, int(round(x / self.lc_step))))
-        iy = max(0, min(self.lc_ny - 1, int(round(y / self.lc_step))))
+        ix = max(0, min(self.lc_nx - 1, round(x / self.lc_step)))
+        iy = max(0, min(self.lc_ny - 1, round(y / self.lc_step)))
         idx = iy * self.lc_nx + ix
         t_cnt = self.trees[idx]
         h_cnt = self.houses[idx]
@@ -311,7 +313,7 @@ class IslandAtlas:
             parts.append("wooded")
         if not parts:
             parts.append("open terrain")
-        parts.append(f"{int(round(elev))}m ASL")
+        parts.append(f"{round(elev)}m ASL")
         return ", ".join(parts)
 
     def _ensure_road_index(self) -> None:
@@ -326,7 +328,7 @@ class IslandAtlas:
         grid: dict[tuple[int, int], list[int]] = {}
 
         def get_node(px: float, py: float, rtype: int) -> int:
-            q = (int(round(px / 25.0)), int(round(py / 25.0)))
+            q = (round(px / 25.0), round(py / 25.0))
             nid = key_to_id.get(q)
             if nid is not None:
                 nx, ny, nt = nodes[nid]
@@ -370,7 +372,7 @@ class IslandAtlas:
         if not self._road_nodes:
             return None
         cx, cy = int(x // 500), int(y // 500)
-        span = max(1, int(math.ceil(max_dist / 500.0)))
+        span = max(1, math.ceil(max_dist / 500.0))
         best_d = max_dist
         best_nid = -1
         for dx in range(-span, span + 1):
@@ -384,7 +386,7 @@ class IslandAtlas:
         if best_nid < 0:
             return None
         nx, ny, nt = self._road_nodes[best_nid]
-        return (round(best_d, 1), nt, [int(round(nx)), int(round(ny))], best_nid)
+        return (round(best_d, 1), nt, [round(nx), round(ny)], best_nid)
 
     def road_summary(self, x: float, y: float, max_dist: float = 350.0) -> str:
         hit = self.nearest_road(x, y, max_dist=max_dist)
@@ -396,7 +398,7 @@ class IslandAtlas:
             return f"on {rname}"
         return f"{int(round(d / 10.0) * 10)}m to {rname}"
 
-    def road_route(self, pos_a: list[float], pos_b: list[float], max_dist: float = 5500.0) -> dict[str, Any] | None:
+    def road_route(self, pos_a: Sequence[float], pos_b: Sequence[float], max_dist: float = 5500.0) -> RoadRouteResult | None:
         """Bounded Dijkstra between nearest road nodes of pos_a and pos_b."""
         ha = self.nearest_road(float(pos_a[0]), float(pos_a[1]), max_dist=350.0)
         hb = self.nearest_road(float(pos_b[0]), float(pos_b[1]), max_dist=350.0)
@@ -404,14 +406,13 @@ class IslandAtlas:
             return None
         na, nb = ha[3], hb[3]
         if na == nb:
-            return {"road_m": int(round(ha[0] + hb[0])), "via": ROAD_TYPE_NAMES.get(min(ha[1], hb[1]), "track"), "bridge": False}
+            return {"road_m": round(ha[0] + hb[0]), "via": ROAD_TYPE_NAMES.get(min(ha[1], hb[1]), "track"), "bridge": False}
         ck = (na, nb) if na < nb else (nb, na)
-        miss = object()
-        cached = self._route_cache.get(ck, miss)
-        if cached is not miss:
+        if ck in self._route_cache:
+            cached = self._route_cache[ck]
             if cached is None:
                 return None
-            return {"road_m": int(round(cached[0] + ha[0] + hb[0])), "via": ROAD_TYPE_NAMES.get(cached[1], "track"), "bridge": cached[2]}
+            return {"road_m": round(cached[0] + ha[0] + hb[0]), "via": ROAD_TYPE_NAMES.get(cached[1], "track"), "bridge": cached[2]}
 
         best: dict[int, float] = {na: 0.0}
         pq: list[tuple[float, int, int, bool]] = [(0.0, na, 0, False)]
@@ -436,7 +437,7 @@ class IslandAtlas:
         self._route_cache[ck] = found
         if found is None:
             return None
-        return {"road_m": int(round(found[0] + ha[0] + hb[0])), "via": ROAD_TYPE_NAMES.get(found[1], "track"), "bridge": found[2]}
+        return {"road_m": round(found[0] + ha[0] + hb[0]), "via": ROAD_TYPE_NAMES.get(found[1], "track"), "bridge": found[2]}
 
     def corridor_candidates(self, x: float, y: float, min_dist: float = 800.0, max_dist: float = 1800.0, limit: int = 3) -> list[dict[str, Any]]:
         """Find non-homing A->B road corridors near a coarse sector for ambient world spawns."""
@@ -444,7 +445,7 @@ class IslandAtlas:
         if not self._road_nodes:
             return []
         cx, cy = int(x // 500), int(y // 500)
-        span = max(2, int(math.ceil(max_dist / 500.0)))
+        span = max(2, math.ceil(max_dist / 500.0))
         ring_nodes: list[tuple[float, int, int]] = []
         for dx in range(-span, span + 1):
             for dy in range(-span, span + 1):
@@ -471,7 +472,7 @@ class IslandAtlas:
         for i in range(len(picked)):
             if picked[i] in used:
                 continue
-            ax, ay, art = self._road_nodes[picked[i]]
+            ax, ay, _art = self._road_nodes[picked[i]]
             for j in range(i + 1, len(picked)):
                 if picked[j] in used:
                     continue
@@ -489,8 +490,8 @@ class IslandAtlas:
                     used.add(picked[i])
                     used.add(picked[j])
                     out.append({
-                        "from_pos": [int(round(ax)), int(round(ay))],
-                        "to_pos": [int(round(bx)), int(round(by))],
+                        "from_pos": [round(ax), round(ay)],
+                        "to_pos": [round(bx), round(by)],
                         "via": rt["via"],
                         "road_m": rt["road_m"],
                     })
@@ -503,7 +504,7 @@ class IslandAtlas:
         """Return compact browser-ready payload (downsampled 150m grid for instant Canvas draw)."""
         if self._raw_for_ui is not None:
             return self._raw_for_ui
-        stride = max(1, int(round(150 / self.step)))
+        stride = max(1, round(150 / self.step))
         ds_nx = (self.nx + stride - 1) // stride
         ds_ny = (self.ny + stride - 1) // stride
         ds_elev = array.array("h")

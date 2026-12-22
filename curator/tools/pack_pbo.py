@@ -64,11 +64,11 @@ def pack_pbo(src_dir: Path, out_pbo: Path) -> None:
 
     out_pbo.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_pbo.with_suffix(out_pbo.suffix + ".tmp")
-    with open(tmp, "wb") as f:
+    with tmp.open("wb") as f:
         f.write(buf)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, out_pbo)
+    tmp.replace(out_pbo)
     if hasattr(os, "sync"):
         os.sync()
     print(f"Packed {out_pbo} ({len(files)} files, {len(buf):,} bytes, prefix={prefix})")

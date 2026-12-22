@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import random
@@ -9,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from atlas import IslandAtlas, ModpackCatalog
-
+from schemas import AceMedicalSummary, PerceptionEntry
 
 ENEMY_SIDES = ("EAST", "GUER", "INDEP")
 TIER_CHECKIN_CALM = {"LOW": 1050.0, "NORM": 480.0, "HIGH": 240.0, "SUPER": 180.0}
@@ -46,7 +47,7 @@ def derive_epoch_seed(epoch: str, default: int = 1337) -> int:
     return int(hashlib.sha256(epoch.encode("utf-8")).hexdigest()[:8], 16)
 
 
-def perception_seen_age(p: dict[str, Any], now: float) -> float:
+def perception_seen_age(p: PerceptionEntry, now: float) -> float:
     sat = p.get("seen_at")
     if sat is not None:
         sat_f = float(sat)
@@ -60,7 +61,7 @@ def perception_seen_age(p: dict[str, Any], now: float) -> float:
     return now - last_seen
 
 
-def is_fresh_visual(p: dict[str, Any], now: float, max_age: float, max_err: float = 25.0) -> bool:
+def is_fresh_visual(p: PerceptionEntry, now: float, max_age: float, max_err: float = 25.0) -> bool:
     age = perception_seen_age(p, now)
     err = float(p.get("pos_error", 0.0))
     return (0.0 <= age <= max_age) and (err < max_err)
@@ -140,7 +141,7 @@ class GroupState:
     role: str = "MOBILE_RESERVE"
     radio_tier: str = "NONE"
     site_id: str = ""
-    perceptions: list[dict[str, Any]] = field(default_factory=list)
+    perceptions: list[PerceptionEntry] = field(default_factory=list)
     last_order_time: float = -999.0
     last_ordered_pos: list[float] | None = None
     last_sweep_seen: int = -1
@@ -573,9 +574,7 @@ class WorldModel:
         zgid = int(ed.get("gid", -1))
         if zgid >= 0:
             zgrp = self.groups.get(zgid)
-            if zgrp is not None and zgrp.side == "WEST":
-                return False
-            return True
+            return not (zgrp is not None and zgrp.side == "WEST")
         if str(ed.get("act", "")) == "waypoint_placed":
             return True
         cls_l = str(ed.get("cls") or "").lower()
@@ -588,10 +587,11 @@ class WorldModel:
         if cls_l.startswith(("mco_", "b_", "land_", "flagpole", "box_", "cargo", "sign_")):
             return False
         pos = ed.get("pos") or []
-        if (self.base_pos[0] != 0 or self.base_pos[1] != 0) and len(pos) >= 2:
-            if math.hypot(float(pos[0]) - self.base_pos[0], float(pos[1]) - self.base_pos[1]) <= 500.0:
-                return False
-        return True
+        return not (
+            (self.base_pos[0] != 0 or self.base_pos[1] != 0)
+            and len(pos) >= 2
+            and math.hypot(float(pos[0]) - self.base_pos[0], float(pos[1]) - self.base_pos[1]) <= 500.0
+        )
 
     def ingest_packet(self, pkt: dict[str, Any]) -> list[dict[str, Any]]:
         """Apply one SQF packet and return list of high-level derived signals."""
@@ -644,10 +644,8 @@ class WorldModel:
                     for key in ("lambs_share_range", "lambs_radio_shout"):
                         val = pkt.get(key)
                         if val is not None:
-                            try:
+                            with contextlib.suppress(TypeError, ValueError):
                                 shout_vals.append(max(0.0, float(val)))
-                            except (TypeError, ValueError):
-                                pass
                     if shout_vals:
                         self.shout_range_m = min(shout_vals)
             self.markers = pkt.get("markers", [])
@@ -1034,16 +1032,24 @@ class WorldModel:
                         if bgrp is not None and len(bgrp.start_pos) >= 2:
                             ref_pts.append(bgrp.start_pos)
 
-                        def _asset_destroyed(a: Any) -> bool:
-                            if not isinstance(a, list) or len(a) < 2:
-                                return False
-                            if bvid and len(a) >= 6 and str(a[5]) == bvid:
-                                return True
-                            if bcls and str(a[0]) == bcls and isinstance(a[1], list) and len(a[1]) >= 2:
-                                return any(math.hypot(float(a[1][0]) - rp[0], float(a[1][1]) - rp[1]) <= 30.0 for rp in ref_pts)
-                            return False
-
-                        self.assets = [a for a in self.assets if not _asset_destroyed(a)]
+                        self.assets = [
+                            a
+                            for a in self.assets
+                            if not (
+                                isinstance(a, list)
+                                and len(a) >= 2
+                                and (
+                                    (bvid and len(a) >= 6 and str(a[5]) == bvid)
+                                    or (
+                                        bcls
+                                        and str(a[0]) == bcls
+                                        and isinstance(a[1], list)
+                                        and len(a[1]) >= 2
+                                        and any(math.hypot(float(a[1][0]) - rp[0], float(a[1][1]) - rp[1]) <= 30.0 for rp in ref_pts)
+                                    )
+                                )
+                            )
+                        ]
                     signals.append({"type": "blast", "data": ed, "t": et})
                 elif ek == "shot":
                     spos = self._valid_pos(ed.get("pos"))
@@ -1375,9 +1381,9 @@ class WorldModel:
             existing.origin = str(gd["orig"])
 
         if "k" in gd:
-            perceps = []
+            perceps: list[PerceptionEntry] = []
             for row in gd["k"]:
-                p_entry = {
+                p_entry: PerceptionEntry = {
                     "target": str(row[0]),
                     "knows": float(row[1]),
                     "known_by_grp": bool(row[2]),
@@ -1410,7 +1416,7 @@ class WorldModel:
             now = self.mission_time
             active_percep = [
                 p for p in existing.perceptions
-                if p["knows"] >= 1.5 and is_fresh_visual(p, now, 45.0)
+                if p.get("knows", 0.0) >= 1.5 and is_fresh_visual(p, now, 45.0)
             ]
             if active_percep:
                 min_d = 9999.0
@@ -1549,7 +1555,7 @@ class WorldModel:
                     best = d
         return best
 
-    def ace_medical_summary(self) -> dict[str, Any]:
+    def ace_medical_summary(self) -> AceMedicalSummary:
         active_p = [p for p in self.players.values() if not p.spectator]
         specs = max(len(self.spectators), sum(1 for p in self.players.values() if p.spectator))
         total = max(1, len(active_p) + specs)

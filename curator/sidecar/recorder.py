@@ -22,6 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from schemas import R2Config
 
 CURATOR_ROOT = Path(__file__).resolve().parent.parent
 RECORDINGS_DIR = CURATOR_ROOT / "recordings"
@@ -49,7 +50,7 @@ def _sigv4_put(
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid S3_ENDPOINT: {endpoint!r}")
 
-    now = dt.datetime.now(dt.timezone.utc)
+    now = dt.datetime.now(dt.UTC)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
 
@@ -99,7 +100,7 @@ def _sigv4_put(
         resp.read()
 
 
-def r2_config_from_env() -> dict[str, Any] | None:
+def r2_config_from_env() -> R2Config | None:
     endpoint = os.environ.get("S3_ENDPOINT", "").strip()
     bucket = os.environ.get("S3_BUCKET", "").strip()
     access_key = os.environ.get("S3_ACCESS_KEY", "").strip()
@@ -118,7 +119,7 @@ def r2_config_from_env() -> dict[str, Any] | None:
     }
 
 
-def upload_recording_to_r2(path: Path, cfg: dict[str, Any], *, retries: int = 2) -> bool:
+def upload_recording_to_r2(path: Path, cfg: R2Config, *, retries: int = 2) -> bool:
     """Gzip a finished .jsonl recording and upload to R2; writes .uploaded sidecar marker on success."""
     marker = Path(str(path) + ".uploaded")
     if marker.exists() or not path.is_file():
@@ -160,7 +161,7 @@ class OpRecorder:
         self,
         out_dir: Path | None = None,
         enabled: bool = True,
-        r2_cfg: dict[str, Any] | None = None,
+        r2_cfg: R2Config | None = None,
         auto_upload: bool | None = None,
     ) -> None:
         self.out_dir = out_dir or RECORDINGS_DIR
@@ -195,7 +196,7 @@ class OpRecorder:
                 cand = self.out_dir / f"{base_stem}_{suffix}.jsonl"
                 continue
             try:
-                self._fp = open(cand, "x", encoding="utf-8", buffering=1)
+                self._fp = cand.open("x", encoding="utf-8", buffering=1)
                 self.path = cand
                 break
             except FileExistsError:
@@ -232,12 +233,12 @@ class OpRecorder:
         self._fp.flush()
         self._fp.close()
         try:
-            os.rename(old_path, cand)
+            old_path.rename(cand)
             self.path = cand
             self._is_placeholder_name = False
         except OSError:
             pass
-        self._fp = open(self.path, "a", encoding="utf-8", buffering=1)
+        self._fp = self.path.open("a", encoding="utf-8", buffering=1)
         return self.path
 
     def write(self, rec_type: str, mission_time: float, payload: dict[str, Any]) -> None:

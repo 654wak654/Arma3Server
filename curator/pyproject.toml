@@ -1,0 +1,78 @@
+[dependency-groups]
+dev = [
+    "ruff>=0.17.0",
+    "ty>=1.5.0",
+    "google-genai>=3.10.0",
+]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+src = ["sidecar", "tools"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # Pyflakes
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "A",    # flake8-builtins
+    "C4",   # flake8-comprehensions
+    "SIM",  # flake8-simplify
+    "PIE",  # flake8-pie
+    "RET",  # flake8-return
+    "PTH",  # flake8-pathlib
+    "ANN",  # flake8-annotations
+    "PLE",  # Pylint errors
+    "PLW",  # Pylint warnings
+    "FURB", # refurb
+    "RUF",  # Ruff-specific rules
+]
+ignore = [
+    "E501",   # line length (long LLM prompts & Arma fixture rows)
+    "ANN401", # allow Any at dynamic JSON/SQF wire boundaries
+    "RUF001", # intentional Unicode glyphs (×, –, ·) in UI/log strings
+    "RUF002", # intentional Unicode glyphs in docstrings
+    "RUF003", # intentional Unicode glyphs in comments
+    "SIM108", # allow readable multi-line if/else over forced ternaries
+]
+
+[tool.ruff.lint.isort]
+known-first-party = [
+    "atlas",
+    "c2_engine",
+    "capture_tiles",
+    "commander_picture",
+    "extract_atlas",
+    "fsm",
+    "gemini_client",
+    "pack_pbo",
+    "pipeline",
+    "recorder",
+    "replay",
+    "schemas",
+    "server",
+    "world_model",
+]
+
+[tool.ruff.format]
+line-ending = "auto"
+
+[tool.ty.environment]
+python-version = "3.13"
+root = ["sidecar", "tools"]
+
+[tool.ty.src]
+include = ["sidecar", "tools"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.ty.rules]
+possibly-unresolved-reference = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"
+unused-ignore-comment = "error"
+redundant-cast = "warn"

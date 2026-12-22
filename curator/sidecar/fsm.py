@@ -68,7 +68,7 @@ def _strip_stray_action_fields(action: dict[str, Any], kind: str) -> None:
     allowed = _ACTION_ALLOWED_FIELDS.get(kind)
     if allowed is None:
         return
-    for key in [k for k in action.keys() if k not in allowed]:
+    for key in [k for k in action if k not in allowed]:
         action.pop(key, None)
 
 
@@ -412,10 +412,10 @@ class CuratorFSM:
         now = self.wm.mission_time
         if new_intel and (now - self.last_hat_a_call) >= 12.0:
             return True
-        if self.state in ("ALERT_INVESTIGATING", "ACTIVE_CONTACT", "REORGANIZE", "ENDGAME_CONTEST"):
-            if (now - self.last_hat_a_call) >= 75.0:
-                return True
-        return False
+        return (
+            self.state in ("ALERT_INVESTIGATING", "ACTIVE_CONTACT", "REORGANIZE", "ENDGAME_CONTEST")
+            and (now - self.last_hat_a_call) >= 75.0
+        )
 
     @staticmethod
     def _is_hat_b_signal(sig: dict[str, Any]) -> bool:
@@ -584,9 +584,13 @@ class CuratorFSM:
                 return False, "maneuver_budget_5m_exceeded"
             # No-Dogpile ceiling: block committing unengaged reserves onto critical casualties
             ace_band = self.wm.ace_medical_summary()["band"]
-            if ace_band == "CRITICAL_CASUALTIES" and kind in ("task_maneuver_group", "dispatch_investigate") and g.lambs_tactic != "Contact!":
-                if action.get("order") in ("hunt_area", "assault_pos", "cqb_clear", "creep_flank") or kind == "dispatch_investigate":
-                    return False, "no_dogpile_critical_casualties"
+            if (
+                ace_band == "CRITICAL_CASUALTIES"
+                and kind in ("task_maneuver_group", "dispatch_investigate")
+                and g.lambs_tactic != "Contact!"
+                and (action.get("order") in ("hunt_area", "assault_pos", "cqb_clear", "creep_flank") or kind == "dispatch_investigate")
+            ):
+                return False, "no_dogpile_critical_casualties"
 
         elif kind == "relay_radio_intel":
             fg_id = _safe_int(action.get("from_group"), -1)
@@ -651,11 +655,12 @@ class CuratorFSM:
             if m_act not in ("illum", "smoke", "suppress", "pause"):
                 return False, f"invalid_mortar_action:{m_act}"
             action["action"] = m_act
+            m_pos: list[float] | None = None
             if m_act != "pause":
-                pos = _safe_pos2(action.get("pos"), self.wm.world_size)
-                if pos is None:
+                m_pos = _safe_pos2(action.get("pos"), self.wm.world_size)
+                if m_pos is None:
                     return False, "bad_pos"
-                action["pos"] = pos
+                action["pos"] = m_pos
             mgid = _safe_int(action.get("group_id"), -1)
             picked_mortar = None
             if mgid >= 0:
@@ -673,14 +678,14 @@ class CuratorFSM:
                 ]
                 if not live_mortars:
                     return False, "no_live_mortar"
-                if m_act != "pause":
+                if m_act != "pause" and m_pos is not None:
                     ready = [g for g in live_mortars if g.veh_can_fire and g.mortar_ammo != 0]
                     if not ready:
                         return False, "mortar_out_of_ammo" if any(g.veh_can_fire for g in live_mortars) else "mortar_disabled"
                     in_rng = []
                     for g in ready:
                         mr = self.wm.catalog.vehicle_trait(g.veh_cls).get("mortar_range")
-                        if not mr or len(mr) != 2 or (float(mr[0]) <= math.hypot(pos[0] - g.pos[0], pos[1] - g.pos[1]) <= float(mr[1])):
+                        if not mr or len(mr) != 2 or (float(mr[0]) <= math.hypot(m_pos[0] - g.pos[0], m_pos[1] - g.pos[1]) <= float(mr[1])):
                             in_rng.append(g)
                     if not in_rng:
                         return False, "mortar_out_of_range"
@@ -691,14 +696,14 @@ class CuratorFSM:
                     action["group_id"] = picked_mortar.gid
                 else:
                     return False, "mortar_group_required"
-            if m_act != "pause" and picked_mortar is not None:
+            if m_act != "pause" and picked_mortar is not None and m_pos is not None:
                 if not picked_mortar.veh_can_fire:
                     return False, "mortar_disabled"
                 if picked_mortar.mortar_ammo == 0:
                     return False, "mortar_out_of_ammo"
                 m_rng = self.wm.catalog.vehicle_trait(picked_mortar.veh_cls).get("mortar_range")
                 if m_rng and len(m_rng) == 2:
-                    d_m = math.hypot(pos[0] - picked_mortar.pos[0], pos[1] - picked_mortar.pos[1])
+                    d_m = math.hypot(m_pos[0] - picked_mortar.pos[0], m_pos[1] - picked_mortar.pos[1])
                     if d_m < float(m_rng[0]) or d_m > float(m_rng[1]):
                         return False, f"mortar_out_of_range:{int(d_m)}m"
 

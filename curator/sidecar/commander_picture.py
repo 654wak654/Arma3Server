@@ -154,7 +154,7 @@ class CommanderPicture:
                 bg.site_id = g.site_id
                 if has_comms and g.combat_effective > 0:
                     bg.believed_eff = g.combat_effective
-                    bg.believed_pos = [int(round(g.pos[0])), int(round(g.pos[1]))]
+                    bg.believed_pos = [round(g.pos[0]), round(g.pos[1])]
                     bg.radio = g.radio_tier
                     bg.tactic = g.lambs_tactic or g.lambs_task or g.behaviour
                     bg.veh = g.veh_cat or g.veh_cls
@@ -173,13 +173,13 @@ class CommanderPicture:
             # Initial scan baseline (or resync discovery): silent groups start at baseline start OOB
             if is_resync and not has_comms:
                 eff = g.start_count
-                pos2 = [int(round(g.start_pos[0])), int(round(g.start_pos[1]))]
+                pos2 = [round(g.start_pos[0]), round(g.start_pos[1])]
                 tactic = "AWARE"
                 status = "UNKNOWN"
             else:
                 eff = g.combat_effective if g.confirmed else g.start_count
                 pos_src = g.pos if g.confirmed else g.start_pos
-                pos2 = [int(round(pos_src[0])), int(round(pos_src[1]))]
+                pos2 = [round(pos_src[0]), round(pos_src[1])]
                 tactic = (g.lambs_tactic or g.lambs_task or g.behaviour) if g.confirmed else "AWARE"
                 status = "ACTIVE" if eff > 0 else "NO_RESPONSE"
 
@@ -193,7 +193,7 @@ class CommanderPicture:
                 start_count=g.start_count,
                 believed_eff=eff,
                 believed_pos=pos2,
-                start_pos=[int(round(g.start_pos[0])), int(round(g.start_pos[1]))],
+                start_pos=[round(g.start_pos[0]), round(g.start_pos[1])],
                 veh=g.veh_cat or g.veh_cls,
                 veh_cls=g.veh_cls,
                 tactic=tactic,
@@ -229,7 +229,7 @@ class CommanderPicture:
             bs = BelievedSite(
                 site_id=sid,
                 name=sc.name,
-                pos=[int(round(sc.pos[0])), int(round(sc.pos[1]))],
+                pos=[round(sc.pos[0]), round(sc.pos[1])],
                 terrain=lc,
                 faction=sc.faction,
                 tier=sc.tier,
@@ -265,7 +265,7 @@ class CommanderPicture:
         bs = BelievedSite(
             site_id=sid,
             name=sc.name,
-            pos=[int(round(sc.pos[0])), int(round(sc.pos[1]))],
+            pos=[round(sc.pos[0]), round(sc.pos[1])],
             terrain=lc,
             faction=sc.faction,
             tier=sc.tier,
@@ -306,8 +306,8 @@ class CommanderPicture:
                 radio=g.radio_tier,
                 start_count=g.start_count,
                 believed_eff=g.combat_effective,
-                believed_pos=[int(round(g.pos[0])), int(round(g.pos[1]))],
-                start_pos=[int(round(g.start_pos[0])), int(round(g.start_pos[1]))],
+                believed_pos=[round(g.pos[0]), round(g.pos[1])],
+                start_pos=[round(g.start_pos[0]), round(g.start_pos[1])],
                 veh=g.veh_cat or g.veh_cls,
                 veh_cls=g.veh_cls,
                 tactic=g.lambs_tactic or g.lambs_task or g.behaviour,
@@ -359,7 +359,7 @@ class CommanderPicture:
                 if item.sender_eff is not None:
                     bg.believed_eff = item.sender_eff
                 if item.sender_pos is not None:
-                    bg.believed_pos = [int(round(item.sender_pos[0])), int(round(item.sender_pos[1]))]
+                    bg.believed_pos = [round(item.sender_pos[0]), round(item.sender_pos[1])]
                     bg.ordered_pos = None
                 if item.sender_radio:
                     bg.radio = item.sender_radio
@@ -398,9 +398,8 @@ class CommanderPicture:
             self._raise_site_jumpiness(item.source_site, "JUMPY", now)
         elif item.kind == "acoustic":
             self._raise_site_jumpiness(item.source_site, "JUMPY", now)
-        elif item.kind == "missed_checkin":
-            if item.reported_pos:
-                self._raise_nearby_jumpiness(item.reported_pos, item.faction, 2000.0, "JUMPY", now)
+        elif item.kind == "missed_checkin" and item.reported_pos:
+            self._raise_nearby_jumpiness(item.reported_pos, item.faction, 2000.0, "JUMPY", now)
 
     def apply_checkin_update(self, upd: dict[str, Any], wm: WorldModel | None = None) -> None:
         """Update HQ belief from a scheduled site radio check-in (OK or MISSED)."""
@@ -428,8 +427,8 @@ class CommanderPicture:
                         radio=str(r.get("radio") or wg.radio_tier),
                         start_count=wg.start_count,
                         believed_eff=int(r["eff"]),
-                        believed_pos=[int(round(r["pos"][0])), int(round(r["pos"][1]))],
-                        start_pos=[int(round(wg.start_pos[0])), int(round(wg.start_pos[1]))],
+                        believed_pos=[round(r["pos"][0]), round(r["pos"][1])],
+                        start_pos=[round(wg.start_pos[0]), round(wg.start_pos[1])],
                         veh=wg.veh_cat or wg.veh_cls,
                         veh_cls=str(r.get("veh_cls") or wg.veh_cls),
                         tactic=str(r.get("tactic") or wg.behaviour),
@@ -454,7 +453,7 @@ class CommanderPicture:
                 if gid in reported_map:
                     r = reported_map[gid]
                     bg.believed_eff = int(r["eff"])
-                    bg.believed_pos = [int(round(r["pos"][0])), int(round(r["pos"][1]))]
+                    bg.believed_pos = [round(r["pos"][0]), round(r["pos"][1])]
                     bg.ordered_pos = None
                     bg.radio = str(r.get("radio") or bg.radio)
                     bg.tactic = str(r.get("tactic") or bg.tactic)
@@ -507,7 +506,7 @@ class CommanderPicture:
         bg.last_order_time = now
         bg.tactic = kind
         if pos and len(pos) >= 2:
-            bg.ordered_pos = [int(round(pos[0])), int(round(pos[1]))]
+            bg.ordered_pos = [round(pos[0]), round(pos[1])]
         return prev
 
     def rollback_order(self, snap: dict[str, Any] | None) -> None:
@@ -601,7 +600,7 @@ class CommanderPicture:
             for d, ob in nbrs[:3]:
                 entry: dict[str, Any] = {
                     "site_id": ob.site_id,
-                    "dist_m": int(round(d)),
+                    "dist_m": round(d),
                     "brg": bearing_str(ob.pos[0] - bs.pos[0], ob.pos[1] - bs.pos[1]),
                 }
                 if self.atlas is not None:
@@ -639,7 +638,7 @@ class CommanderPicture:
                 s_obj["neighbors"] = nbr_rows
             sites_view.append(s_obj)
 
-        recent_intel = [
+        recent_intel: list[dict[str, Any]] = [
             {
                 "id": it["id"],
                 "age_s": int(max(0.0, now - it["t"])),
@@ -651,15 +650,17 @@ class CommanderPicture:
             }
             for it in self.intel_log[-10:]
         ]
-        latest_intel_pos = None
+        latest_intel_pos: list[float] | None = None
         for it in reversed(recent_intel):
-            if it.get("kind") == "contact" and it.get("pos") and len(it["pos"]) >= 2:
-                latest_intel_pos = it["pos"]
+            pos_val = it.get("pos")
+            if it.get("kind") == "contact" and isinstance(pos_val, list) and len(pos_val) >= 2:
+                latest_intel_pos = [float(pos_val[0]), float(pos_val[1])]
                 break
         if latest_intel_pos is None:
             for it in reversed(recent_intel):
-                if it.get("pos") and len(it["pos"]) >= 2:
-                    latest_intel_pos = it["pos"]
+                pos_val = it.get("pos")
+                if isinstance(pos_val, list) and len(pos_val) >= 2:
+                    latest_intel_pos = [float(pos_val[0]), float(pos_val[1])]
                     break
 
         maneuverable = []
@@ -692,7 +693,7 @@ class CommanderPicture:
                         fs_obj["mortar_range"] = m_range
                 if latest_intel_pos is not None:
                     d_i = math.hypot(latest_intel_pos[0] - bg.believed_pos[0], latest_intel_pos[1] - bg.believed_pos[1])
-                    fs_obj["dist_to_intel_m"] = int(round(d_i))
+                    fs_obj["dist_to_intel_m"] = round(d_i)
                     if m_range is not None and len(m_range) == 2:
                         fs_obj["in_range"] = float(m_range[0]) <= d_i <= float(m_range[1])
                 fire_support.append(fs_obj)
@@ -733,14 +734,14 @@ class CommanderPicture:
                 is_veh = bool(bg.veh) and bg.veh not in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG")
                 max_leash = sector_leash_m(bg.tier, is_veh)
                 ti: dict[str, Any] = {
-                    "dist_m": int(round(d_cur)),
+                    "dist_m": round(d_cur),
                     "brg": bearing_str(latest_intel_pos[0] - bg.believed_pos[0], latest_intel_pos[1] - bg.believed_pos[1]),
                     "in_leash": max(d_cur, d_home) <= max_leash,
                 }
                 if self.atlas is not None:
                     e_grp = self.atlas.elevation_at(bg.believed_pos[0], bg.believed_pos[1])
                     e_int = self.atlas.elevation_at(latest_intel_pos[0], latest_intel_pos[1])
-                    ti["d_elev_m"] = int(round(e_int - e_grp))
+                    ti["d_elev_m"] = round(e_int - e_grp)
                     ti["los"] = self.atlas.terrain_los_fallback(bg.believed_pos, latest_intel_pos)
                     if self.atlas.max_slope_along(bg.believed_pos, latest_intel_pos) > 22.0:
                         ti["steep"] = True

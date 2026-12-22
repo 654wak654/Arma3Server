@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import contextlib
 import gzip
 import hashlib
 import hmac
@@ -31,6 +32,7 @@ import threading
 import time
 import traceback
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,14 +43,15 @@ from atlas import IslandAtlas, ModpackCatalog
 from fsm import ProposalRecord
 from gemini_client import GeminiCuratorClient, estimate_usage_cost
 from pipeline import CuratorPipeline
-from recorder import OpRecorder, RECORDINGS_DIR
+from recorder import RECORDINGS_DIR, OpRecorder
+from schemas import HealthSummary, ReplayFrameBundle, UiSnapshot
 
 
-def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500) -> dict[str, Any]:
+def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500) -> ReplayFrameBundle:
     """Reconstruct map-ready UI keyframes from a recorded .jsonl stream."""
     pipe = CuratorPipeline(catalog, seed=1337, mode="REPLAY")
     llm = GeminiCuratorClient(dry_mock=True)
-    frames: list[dict[str, Any]] = []
+    frames: list[UiSnapshot] = []
     recorded_seed: int | None = None
     world = "Altis"
     op_name = fp.stem
@@ -57,7 +60,7 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
     rep_cost = 0.0
     rep_calls = 0
 
-    def snapshot() -> dict[str, Any]:
+    def snapshot() -> UiSnapshot:
         s_lats = sorted(rep_lats)
         p50 = s_lats[len(s_lats) // 2] if s_lats else 0
         p95 = s_lats[min(len(s_lats) - 1, int(len(s_lats) * 0.95))] if s_lats else 0
@@ -82,8 +85,8 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
 
     opener = gzip.open if fp.suffix == ".gz" else open
     with opener(fp, "rt", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
+        for raw_line in f:
+            line = raw_line.strip()
             if not line:
                 continue
             try:
@@ -231,7 +234,18 @@ def _render_index_html(static_dir: Path) -> bytes:
         ver = _asset_version(static_dir, m.group(2))
         return f"{m.group(1)}{m.group(2)}?v={ver}{m.group(3)}" if ver else m.group(0)
 
-    return ASSET_TAG_RE.sub(_add_ver, html).encode("utf-8")
+    rendered = ASSET_TAG_RE.sub(_add_ver, html)
+    imports: dict[str, str] = {}
+    for js_file in sorted(static_dir.glob("*.js")):
+        if js_file.name == "app.js":
+            continue
+        ver = _asset_version(static_dir, js_file.name)
+        if ver:
+            imports[f"/{js_file.name}"] = f"/{js_file.name}?v={ver}"
+    if imports and "</head>" in rendered:
+        imap = json.dumps({"imports": imports}, separators=(",", ":"))
+        rendered = rendered.replace("</head>", f'  <script type="importmap">{imap}</script>\n</head>', 1)
+    return rendered.encode("utf-8")
 
 
 class CuratorApp:
@@ -375,21 +389,17 @@ class CuratorApp:
     def log_event(self, cat: str, text: str, pos: list[Any] | None = None, t: float | None = None) -> None:
         self.pipeline.log_event(cat, text, pos, t)
 
-    def broadcast_sse(self, event_name: str, data: dict[str, Any]) -> None:
+    def broadcast_sse(self, event_name: str, data: Mapping[str, Any]) -> None:
         msg = f"event: {event_name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
         with self.lock:
             for q in self.sse_clients:
                 try:
                     q.put_nowait(msg)
                 except queue.Full:
-                    try:
+                    with contextlib.suppress(queue.Empty):
                         q.get_nowait()
-                    except queue.Empty:
-                        pass
-                    try:
+                    with contextlib.suppress(queue.Full):
                         q.put_nowait(msg)
-                    except queue.Full:
-                        pass
 
     def drain_commands_ndjson(self, ack_cseq: int | None = None) -> str:
         lines: list[str] = []
@@ -424,7 +434,7 @@ class CuratorApp:
             while self._inflight_cmds and (now_w - self._inflight_cmds[0][1]) > 60.0:
                 self._inflight_cmds.popleft()
 
-            for cseq, _, cmd in list(self._inflight_cmds):
+            for _cseq, _, cmd in list(self._inflight_cmds):
                 if len(lines) >= 16:
                     break
                 enc = json.dumps(cmd, separators=(",", ":"))
@@ -442,7 +452,7 @@ class CuratorApp:
 
     def handle_heartbeat(self, body: dict[str, Any], ack_cseq: int | None = None) -> str:
         push_health = False
-        health_payload: dict[str, Any] = {}
+        health_payload: HealthSummary | None = None
         with self.lock:
             now_w = time.time()
             was_disc = not self.arma_connected
@@ -462,7 +472,7 @@ class CuratorApp:
                 self._last_health_key = hkey
                 self._last_health_push = now_w
                 push_health = True
-        if push_health:
+        if push_health and health_payload is not None:
             self.broadcast_sse("health", health_payload)
         return self.drain_commands_ndjson(ack_cseq=ack_cseq)
 
@@ -801,7 +811,7 @@ class CuratorApp:
         self.broadcast_sse("state", self.ui_state())
         return bm
 
-    def health_summary(self) -> dict[str, Any]:
+    def health_summary(self) -> HealthSummary:
         with self.lock:
             stale = (time.time() - self.last_arma_wall) > 12.0 if self.last_arma_wall > 0 else True
             arma_ok = self.arma_connected and not stale
@@ -823,10 +833,10 @@ class CuratorApp:
                 "llm": self.llm.metrics(),
             }
 
-    def ui_state(self) -> dict[str, Any]:
+    def ui_state(self) -> UiSnapshot:
         with self.lock:
             return self.pipeline.ui_snapshot(
-                health=self.health_summary(),
+                health=dict(self.health_summary()),
                 recording_file=self.recorder.path.name if self.recorder.path else "",
             )
 
@@ -844,17 +854,17 @@ def _decode_jwt_payload(token: str) -> dict[str, Any] | None:
         return None
 
 
-def make_handler(app: CuratorApp, role: str = "ui"):
+def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def log_message(self, fmt: str, *args: Any) -> None:
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Keep stdout crisp; log only errors
             if args and str(args[1]).startswith(("4", "5")):
-                sys.stderr.write(f"[HTTP:{role}] {self.address_string()} - {fmt % args}\n")
+                sys.stderr.write(f"[HTTP:{role}] {self.address_string()} - {format % args}\n")
 
         def _has_cf_headers(self) -> bool:
-            return any(k.lower().startswith("cf-") for k in self.headers.keys())
+            return any(k.lower().startswith("cf-") for k in self.headers)
 
         def _verify_cf_access(self) -> tuple[bool, dict[str, Any] | None]:
             jwt_hdr = self.headers.get("Cf-Access-Jwt-Assertion", "").strip()
@@ -897,9 +907,8 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                 return False, 403, "cross_site_blocked"
             origin = self.headers.get("Origin", "").strip()
             host = self.headers.get("Host", "").strip().lower()
-            if origin and host:
-                if urlparse(origin).netloc.lower() != host:
-                    return False, 403, "origin_mismatch"
+            if origin and host and urlparse(origin).netloc.lower() != host:
+                return False, 403, "origin_mismatch"
             return True, 200, "ok"
 
         def _read_json(self) -> dict[str, Any]:
@@ -1007,8 +1016,8 @@ def make_handler(app: CuratorApp, role: str = "ui"):
                     frames = []
                     opener = gzip.open if fp.suffix == ".gz" else open
                     with opener(fp, "rt", encoding="utf-8") as f:
-                        for line in f:
-                            line = line.strip()
+                        for raw_line in f:
+                            line = raw_line.strip()
                             if line:
                                 try:
                                     frames.append(json.loads(line))

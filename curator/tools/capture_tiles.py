@@ -20,6 +20,7 @@ import argparse
 import array
 import base64
 import concurrent.futures
+import contextlib
 import datetime as dt
 import gzip
 import hashlib
@@ -37,7 +38,6 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
-
 
 TOOLS_DIR = Path(__file__).resolve().parent
 CURATOR_DIR = TOOLS_DIR.parent
@@ -136,7 +136,7 @@ class R2Client:
         extra_headers: dict[str, str] | None = None,
         timeout_s: float = 30.0,
     ) -> bytes:
-        now = dt.datetime.now(dt.timezone.utc)
+        now = dt.datetime.now(dt.UTC)
         amz_date = now.strftime("%Y%m%dT%H%M%SZ")
         date_stamp = now.strftime("%Y%m%d")
 
@@ -294,7 +294,7 @@ class ElevationMask:
         self.elev = elev
 
     @classmethod
-    def from_atlas(cls, atlas_path: Path) -> "ElevationMask":
+    def from_atlas(cls, atlas_path: Path) -> ElevationMask:
         raw = json.loads(gzip.decompress(atlas_path.read_bytes()).decode("utf-8"))
         g = raw["grid"]
         arr = array.array("h")
@@ -531,10 +531,8 @@ def upload_tiles_to_r2(
     pref = prefix.strip("/")
     meta_key = f"{pref}/{world}/meta.json"
     existing_r2: dict[str, Any] = {}
-    try:
+    with contextlib.suppress(Exception):
         existing_r2 = json.loads(r2.get_object(meta_key, timeout_s=15.0).decode("utf-8"))
-    except Exception:
-        pass
 
     layer_dir = out_dir / layer
     files: list[tuple[str, Path]] = []
@@ -642,7 +640,7 @@ def capture_world_tiles(
     world = str(world_raw).strip().lower()
     world_size = int(world_size)
     rw, rh = int(rw), int(rh)
-    grid_tiers = sorted(((float(zm), int(round(st))) for zm, st in grid_cfg if st > 0), key=lambda t: t[0])
+    grid_tiers = sorted(((float(zm), round(st)) for zm, st in grid_cfg if st > 0), key=lambda t: t[0])
 
     resolved_max_zoom = max_zoom if max_zoom > 0 else auto_max_zoom(world_size)
     resolved_min_zoom = min(min_zoom, resolved_max_zoom)
@@ -751,9 +749,8 @@ def capture_world_tiles(
                         tw = min(bx, n - tx0)
                         wx0 = tx0 * tile_m
                         wx1 = (tx0 + tw) * tile_m
-                        if mask and z >= 4:
-                            if not mask.has_land_or_coast(wx0, wy0, wx1, wy1, pad=max(450.0, tile_m)):
-                                continue
+                        if mask and z >= 4 and not mask.has_land_or_coast(wx0, wy0, wx1, wy1, pad=max(450.0, tile_m)):
+                            continue
                         keep: list[tuple[int, int, int, int, Path]] = []
                         for dy in range(th):
                             for dx in range(tw):
@@ -761,9 +758,8 @@ def capture_world_tiles(
                                 ty = ty0 + dy
                                 twx0, twx1 = tx * tile_m, (tx + 1) * tile_m
                                 twy1, twy0 = world_size - ty * tile_m, world_size - (ty + 1) * tile_m
-                                if mask and z >= 4:
-                                    if not mask.has_land_or_coast(twx0, twy0, twx1, twy1, pad=max(250.0, tile_m * 0.5)):
-                                        continue
+                                if mask and z >= 4 and not mask.has_land_or_coast(twx0, twy0, twx1, twy1, pad=max(250.0, tile_m * 0.5)):
+                                    continue
                                 out_p = layer_dir / str(z) / str(tx) / f"{ty}.webp"
                                 if resume and out_p.is_file() and out_p.stat().st_size > 100:
                                     continue
@@ -815,10 +811,10 @@ def capture_world_tiles(
                     px1 = ((pts[1][0] - szx) / szw) * rw
                     py1 = ((pts[1][1] - szy) / szh) * rh
 
-                    cx0 = int(round(px0))
-                    cy0 = int(round(py0))
-                    cw = int(round(px1 - px0))
-                    ch = int(round(py1 - py0))
+                    cx0 = round(px0)
+                    cy0 = round(py0)
+                    cw = round(px1 - px0)
+                    ch = round(py1 - py0)
                     if cx0 < warn_x or cy0 < warn_top or (cx0 + cw) > (rw - warn_x) or (cy0 + ch) > (rh - warn_bot):
                         print(f"  WARN z={z} block ({tx0},{ty0}) crop=({cx0},{cy0},{cw}x{ch}) close to UI edge!", flush=True)
 
@@ -868,7 +864,7 @@ def capture_world_tiles(
     low_built = build_low_zoom_tiles(layer_dir, lowest_native_z, quality)
     total_tiles_written += low_built
     ocean_hex = sample_ocean_color(layer_dir, lowest_native_z, world_size, mask)
-    for z in range(0, lowest_native_z):
+    for z in range(lowest_native_z):
         native_grid_zooms[str(z)] = native_grid_zooms.get(str(lowest_native_z), 10000)
 
     meta_new = {

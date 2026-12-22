@@ -1,0 +1,7 @@
+.venv/
+node_modules/
+.ruff_cache/
+sidecar/static/*.js
+recordings/
+**/__pycache__/
+*.pyc

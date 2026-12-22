@@ -7,6 +7,7 @@ works out of the box even in a zero-pip environment.
 
 from __future__ import annotations
 
+import importlib
 import json
 import math
 import os
@@ -17,6 +18,7 @@ import urllib.request
 from typing import TYPE_CHECKING, Any
 
 from commander_picture import CommanderPicture
+from schemas import GeminiMetrics
 
 if TYPE_CHECKING:
     from fsm import CuratorFSM
@@ -183,7 +185,7 @@ class GeminiCuratorClient:
         self.sdk_client: Any = None
         if not dry_mock and self.api_key:
             try:
-                from google import genai  # type: ignore
+                genai: Any = importlib.import_module("google.genai")
                 self.sdk_client = genai.Client(api_key=self.api_key)
             except Exception:
                 self.sdk_client = None
@@ -212,7 +214,7 @@ class GeminiCuratorClient:
     def in_backoff(self) -> bool:
         return time.monotonic() < self.backoff_until_wall
 
-    def metrics(self) -> dict[str, Any]:
+    def metrics(self) -> GeminiMetrics:
         p50 = int(statistics.median(self.latencies_ms)) if self.latencies_ms else 0
         if len(self.latencies_ms) >= 2:
             s = sorted(self.latencies_ms)
@@ -236,7 +238,7 @@ class GeminiCuratorClient:
             "est_cost_usd": round(self.est_cost_usd, 4),
             "configured": bool(self.api_key) or self.dry_mock,
             "mock_mode": self.dry_mock,
-            "backoff_s": max(0, int(round(self.backoff_until_wall - time.monotonic()))),
+            "backoff_s": max(0, round(self.backoff_until_wall - time.monotonic())),
         }
 
     def build_hat_a_payload(
@@ -330,7 +332,7 @@ class GeminiCuratorClient:
                 "veh": g.veh_cls,
             }
             if anchor is not None:
-                row["dist_m"] = int(round(d_anc))
+                row["dist_m"] = round(d_anc)
             civ_rows.append((d_anc, row))
         civ_rows.sort(key=lambda item: (item[0], item[1]["gid"]))
         civ_clusters = [row for _, row in civ_rows[:20]]
@@ -424,11 +426,13 @@ class GeminiCuratorClient:
                 return {"rationale": "Malformed JSON response", "actions": [{"kind": "noop", "reason": "bad_json"}]}, ms, usage
             if not isinstance(parsed, dict):
                 parsed = {"rationale": "Invalid JSON root", "actions": [{"kind": "noop", "reason": "bad_json"}]}
-            if "actions" not in parsed or not isinstance(parsed["actions"], list):
-                parsed["actions"] = [{"kind": "noop", "reason": "empty_actions"}]
+            raw_actions = parsed.get("actions")
+            if not isinstance(raw_actions, list):
+                raw_actions = [{"kind": "noop", "reason": "empty_actions"}]
+                parsed["actions"] = raw_actions
             rat_txt = str(parsed.get("rationale") or "").strip()
             if len(rat_txt) < 12 or rat_txt.lower() in ("placeholder", "n/a", "none", "ok", "done"):
-                parsed["rationale"] = self._fallback_rationale(parsed["actions"])
+                parsed["rationale"] = self._fallback_rationale(raw_actions)
             return parsed, ms, usage
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)

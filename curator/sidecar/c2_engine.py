@@ -15,16 +15,15 @@ from typing import Any
 
 from atlas import bearing_str
 from world_model import (
-    GroupState,
     JUMPINESS_DECAY_STEPS,
     JUMPINESS_ORDER,
     TIER_CHECKIN_CALM,
     TIER_CHECKIN_JUMPY,
+    GroupState,
     WorldModel,
     is_looter_faction,
     perception_seen_age,
 )
-
 
 RELAY_DELAYS = {
     "LOW": (30.0, 75.0),
@@ -144,7 +143,7 @@ class C2Engine:
         if src.gid == dst.gid or src.combat_effective <= 0 or dst.combat_effective <= 0:
             return False, "dead"
         shout_r = self.wm.shout_range_m
-        shout_tag = f"shout_{int(round(shout_r))}m"
+        shout_tag = f"shout_{round(shout_r)}m"
         # Multi-faction isolation: Looters never share a net; distinct factions don't share radio net
         if src.faction != dst.faction:
             if src.side != dst.side:
@@ -300,7 +299,7 @@ class C2Engine:
                 self._process_blast(bid, binfo, now)
 
         # 2. Advance pending relay timers (cancel if observer died or lost comms!)
-        for rid, rel in list(self.pending_relays.items()):
+        for _rid, rel in list(self.pending_relays.items()):
             if rel.cancelled or rel.delivered:
                 continue
             grp = self.wm.groups.get(rel.from_gid)
@@ -417,7 +416,7 @@ class C2Engine:
                 continue
             confirmed = []
             for p in g.perceptions:
-                if p["knows"] < 1.5:
+                if p.get("knows", 0.0) < 1.5:
                     continue
                 age = perception_seen_age(p, now)
                 pos_err = float(p.get("pos_error", 0.0))
@@ -425,7 +424,7 @@ class C2Engine:
                 active_combat = (
                     bool(p.get("known_by_grp"))
                     and g.behaviour == "COMBAT"
-                    and p["knows"] >= 3.0
+                    and p.get("knows", 0.0) >= 3.0
                     and (0.0 <= age <= 120.0)
                     and (pos_err < 25.0)
                     and ((now - g.last_combat_activity) <= 45.0)
@@ -440,12 +439,12 @@ class C2Engine:
             if not self.group_can_reach_command(g):
                 if (now - self._last_isolated_log_by_gid.get(g.gid, -999.0)) >= 60.0:
                     self._last_isolated_log_by_gid[g.gid] = now
-                    best_iso = max(confirmed, key=lambda p: p["knows"])
+                    best_iso = max(confirmed, key=lambda p: p.get("knows", 0.0))
                     place = self.wm.atlas.describe_pos(g.pos[0], g.pos[1]) if self.wm.atlas else ""
                     self.last_step_logs.append({
                         "t": now,
                         "cat": "CONTACT",
-                        "text": f"G{g.gid} ({g.faction}, {g.radio_tier}) spotted {best_iso['target']} (knows={best_iso['knows']:.1f}) {('near ' + place + ' ') if place else ''}— no comms to call HQ",
+                        "text": f"G{g.gid} ({g.faction}, {g.radio_tier}) spotted {best_iso.get('target', '')} (knows={best_iso.get('knows', 0.0):.1f}) {('near ' + place + ' ') if place else ''}— no comms to call HQ",
                         "pos": [round(g.pos[0]), round(g.pos[1])],
                     })
                 continue
@@ -455,14 +454,14 @@ class C2Engine:
             for rel in self.pending_relays.values():
                 if not rel.delivered and not rel.cancelled and rel.from_gid == g.gid and rel.kind == "acoustic_fire":
                     rel.cancelled = True
-            best = max(confirmed, key=lambda p: p["knows"])
+            best = max(confirmed, key=lambda p: p.get("knows", 0.0))
             lo, hi = RELAY_DELAYS.get(g.tier, (12.0, 30.0))
             delay = self.rng.uniform(lo, hi)
             place = self.wm.atlas.describe_pos(g.pos[0], g.pos[1]) if self.wm.atlas else ""
             self.last_step_logs.append({
                 "t": now,
                 "cat": "RELAY",
-                "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) spotted {best['target']} {('near ' + place + ' ') if place else ''}— calling HQ (ETA {int(delay)}s)",
+                "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) spotted {best.get('target', '')} {('near ' + place + ' ') if place else ''}— calling HQ (ETA {int(delay)}s)",
                 "pos": [round(g.pos[0]), round(g.pos[1])],
             })
 
@@ -470,9 +469,13 @@ class C2Engine:
             if g.radio_tier == "SR":
                 pairs = []
                 for other in self.wm.groups.values():
-                    if other.gid != g.gid and other.faction == g.faction and other.combat_effective > 0:
-                        if math.hypot(g.pos[0] - other.pos[0], g.pos[1] - other.pos[1]) <= 2600.0:
-                            pairs.append([self._pair_key(g.gid, other.gid), [g.pos[0], g.pos[1], g.pos[2] + 1.8], [other.pos[0], other.pos[1], other.pos[2] + 1.8]])
+                    if (
+                        other.gid != g.gid
+                        and other.faction == g.faction
+                        and other.combat_effective > 0
+                        and math.hypot(g.pos[0] - other.pos[0], g.pos[1] - other.pos[1]) <= 2600.0
+                    ):
+                        pairs.append([self._pair_key(g.gid, other.gid), [g.pos[0], g.pos[1], g.pos[2] + 1.8], [other.pos[0], other.pos[1], other.pos[2] + 1.8]])
                 if pairs:
                     self.pending_los_commands.append({
                         "op": "los_batch",
@@ -506,8 +509,8 @@ class C2Engine:
                 faction=g.faction,
                 tier=g.tier,
                 deliver_at=now + delay,
-                raw_pos=list(best["pos_asl"]),
-                engine_error=float(best["pos_error"]),
+                raw_pos=list(best.get("pos_asl", [0.0, 0.0, 0.0])),
+                engine_error=float(best.get("pos_error", 0.0)),
                 target_count_true=len(confirmed),
                 kind="visual_contact",
                 origin=g.origin,
@@ -598,9 +601,8 @@ class C2Engine:
             if (now - last_a) < 60.0 or (now - last_v) < 30.0:
                 continue
             eff_hear_r = base_hear_r
-            if self.wm.atlas is not None and d > 120.0:
-                if not self.wm.atlas.terrain_los_fallback(g.pos, spos):
-                    eff_hear_r = base_hear_r * 0.65
+            if self.wm.atlas is not None and d > 120.0 and not self.wm.atlas.terrain_los_fallback(g.pos, spos):
+                eff_hear_r = base_hear_r * 0.65
             if d <= eff_hear_r:
                 candidates.append((d, g))
 
@@ -648,7 +650,7 @@ class C2Engine:
         if rel.kind == "visual_contact":
             veh_tag = f" ({', '.join(rel.observed_vehs)})" if rel.observed_vehs else ""
             if rel.tier == "LOW":
-                est_cnt = max(2, int(round(rel.target_count_true * self.rng.uniform(1.2, 2.5))))
+                est_cnt = max(2, round(rel.target_count_true * self.rng.uniform(1.2, 2.5)))
                 low_veh = f" with {', '.join(rel.observed_vehs)}" if rel.observed_vehs else ""
                 distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: 'Hostiles{low_veh} spotted ~{dist}m {brg} near {place}! Looks like {est_cnt}+ fighters!'"
             elif rel.tier == "NORM":
@@ -687,7 +689,7 @@ class C2Engine:
             ground_truth_text=truth,
             origin=rel.origin,
             sender_eff=grp.combat_effective,
-            sender_pos=[int(round(grp.pos[0])), int(round(grp.pos[1]))],
+            sender_pos=[round(grp.pos[0]), round(grp.pos[1])],
             sender_radio=grp.radio_tier,
             sender_tactic=grp.lambs_tactic or grp.lambs_task or grp.behaviour,
             sender_role=grp.role,

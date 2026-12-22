@@ -1,0 +1,13 @@
+{
+  "name": "mco-curator-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "watch": "tsc --watch"
+  },
+  "devDependencies": {
+    "typescript": "^7.1.2"
+  }
+}

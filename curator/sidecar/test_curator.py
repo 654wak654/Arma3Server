@@ -974,6 +974,7 @@ class TestCuratorRemediation(unittest.TestCase):
         import gzip
         import tempfile
         from unittest import mock
+
         import recorder
 
         pipe = CuratorPipeline(self.catalog, mode="SHADOW", seed=16)
@@ -990,10 +991,12 @@ class TestCuratorRemediation(unittest.TestCase):
         uploaded: list[tuple[str, bytes]] = []
 
         def fake_put(**kwargs: object) -> None:
-            uploaded.append((str(kwargs["key"]), bytes(kwargs["body"])))  # type: ignore[arg-type]
+            body = kwargs["body"]
+            assert isinstance(body, (bytes, bytearray))
+            uploaded.append((str(kwargs["key"]), bytes(body)))
 
         with tempfile.TemporaryDirectory() as td:
-            cfg = {
+            cfg: recorder.R2Config = {
                 "endpoint": "https://acct.r2.cloudflarestorage.com",
                 "bucket": "mts2",
                 "access_key": "ak",
@@ -1105,6 +1108,7 @@ class TestCuratorRemediation(unittest.TestCase):
         """Verify sidecar-restart _cseq fast-forward, first-packet epoch adoption, Assistant replay audit link, PAUSED guard, and SSE drop-oldest."""
         import queue as q_mod
         import tempfile
+
         from server import build_replay_frames
 
         with tempfile.TemporaryDirectory() as td:
@@ -1804,11 +1808,11 @@ class TestCuratorRemediation(unittest.TestCase):
 
         # Stray schema fields stripped even on rejected actions (e.g., zeus_touched / group_dead)
         rej_withdraw = {"kind": "tactical_withdraw", "group_id": 12, "pos": [20587, 8456], "pop_smoke": True, "rounds": 0}
-        ok_rw, rsn_rw = pipe.fsm.validate_action("A", rej_withdraw, pipe.wm.snapshot_id)
+        ok_rw, _rsn_rw = pipe.fsm.validate_action("A", rej_withdraw, pipe.wm.snapshot_id)
         self.assertFalse(ok_rw)
         self.assertNotIn("rounds", rej_withdraw)
         rej_relay = {"kind": "relay_radio_intel", "from_group": 12, "to_group": 4, "intel_id": r_miss2["new_intel"][0].intel_id, "delay_s": 8, "pop_smoke": False, "rounds": 0}
-        ok_rr, rsn_rr = pipe.fsm.validate_action("A", rej_relay, pipe.wm.snapshot_id)
+        ok_rr, _rsn_rr = pipe.fsm.validate_action("A", rej_relay, pipe.wm.snapshot_id)
         self.assertFalse(ok_rr)
         self.assertNotIn("pop_smoke", rej_relay)
         self.assertNotIn("rounds", rej_relay)
@@ -1836,6 +1840,7 @@ class TestCuratorRemediation(unittest.TestCase):
 
         # 12. Cold-RESYNC placeholder recording rename (op -> real opName when scan_meta arrives)
         import tempfile
+
         from recorder import OpRecorder
 
         with tempfile.TemporaryDirectory() as td:

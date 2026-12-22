@@ -49,7 +49,7 @@ def run_replay(
     rec_out = None
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        rec_out = open(out_path, "w", encoding="utf-8", buffering=1)
+        rec_out = out_path.open("w", encoding="utf-8", buffering=1)
 
     def emit(rec_type: str, t: float, data: dict[str, Any]) -> None:
         if rec_out is not None:
@@ -122,8 +122,8 @@ def run_replay(
 
     opener = gzip.open if recording_path.suffix == ".gz" else open
     with opener(recording_path, "rt", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
+        for raw_line in f:
+            line = raw_line.strip()
             if not line:
                 continue
             try:

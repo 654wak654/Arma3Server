@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import collections
-from dataclasses import asdict
 import hashlib
 import json
+from dataclasses import asdict
 from typing import Any
 
 from atlas import IslandAtlas, ModpackCatalog
@@ -13,6 +13,7 @@ from c2_engine import C2Engine
 from commander_picture import CommanderPicture
 from fsm import CuratorFSM, ProposalRecord
 from gemini_client import GeminiCuratorClient
+from schemas import EventLogEntry, PipelineStepResult, UiSnapshot
 from world_model import WorldModel, derive_epoch_seed
 
 _SAFE_REJECT_PREFIXES = (
@@ -38,7 +39,7 @@ class CuratorPipeline:
         self.picture = CommanderPicture()
         self.fsm = CuratorFSM(self.wm, self.c2)
         self.fsm.mode = mode
-        self.event_log: collections.deque[dict[str, Any]] = collections.deque(maxlen=150)
+        self.event_log: collections.deque[EventLogEntry] = collections.deque(maxlen=150)
         self.last_hat_a_digest: str = ""
         self.last_hat_a_digest_t: float = -999.0
         self._last_enemy_shot_log: dict[int, float] = {}
@@ -92,7 +93,7 @@ class CuratorPipeline:
         mode_override: str | None = None,
         op_name_fallback: str = "",
         recording_file: str = "",
-    ) -> dict[str, Any]:
+    ) -> UiSnapshot:
         """Canonical UI state payload shared identically by live server.py and replay keyframes."""
         return {
             "world": self.wm.world,
@@ -136,7 +137,7 @@ class CuratorPipeline:
                     "veh_cls": g.veh_cls,
                     "veh_id": g.veh_id,
                     "site": g.site_id,
-                    "knows_max": max((p["knows"] for p in g.perceptions), default=0.0),
+                    "knows_max": max((p.get("knows", 0.0) for p in g.perceptions), default=0.0),
                 }
                 for g in self.wm.groups.values()
                 if g.count > 0
@@ -151,7 +152,7 @@ class CuratorPipeline:
                     "faction": r.faction,
                     "tier": r.tier,
                     "kind": r.kind,
-                    "eta_s": max(0, int(round(r.deliver_at - self.wm.mission_time))),
+                    "eta_s": max(0, round(r.deliver_at - self.wm.mission_time)),
                 }
                 for r in self.c2.pending_relays.values()
                 if not r.cancelled and not r.delivered
@@ -267,7 +268,7 @@ class CuratorPipeline:
         *,
         llm_busy: bool = False,
         allow_stand_downs: bool = True,
-    ) -> dict[str, Any]:
+    ) -> PipelineStepResult:
         """Advance WorldModel -> C2Engine -> CommanderPicture -> CuratorFSM for one telemetry packet."""
         signals = self.wm.ingest_packet(pkt)
         new_intel = self.c2.step(signals)
@@ -314,7 +315,8 @@ class CuratorPipeline:
                 else:
                     gid = sd.get("gid", -1)
                     gid_int = int(gid) if gid is not None else -1
-                    et = float(sig.get("t") if sig.get("t") is not None else self.wm.mission_time)
+                    sig_t = sig.get("t")
+                    et = float(sig_t) if isinstance(sig_t, (int, float)) else self.wm.mission_time
                     if (et - self._last_enemy_shot_log.get(gid_int, -999.0)) >= 60.0:
                         self._last_enemy_shot_log[gid_int] = et
                         grp = self.wm.groups.get(gid_int)
@@ -344,16 +346,15 @@ class CuratorPipeline:
             self.log_event("FOW", it.distorted_text, it.reported_pos, it.t)
 
         stand_downs: list[dict[str, Any]] = []
-        if allow_stand_downs and any(sig.get("type") == "oob_sweep_done" for sig in signals):
-            if not self.fsm.is_zeus_yielding():
-                for sd in self.wm.collect_due_stand_downs():
-                    executed = self.fsm.mode in ("ASSISTANT", "AUTO")
-                    self.log_event(
-                        "STAND_DOWN",
-                        f"G{sd['group_id']} stand-down ({round(sd['quiet_s']/60, 1)}m quiet, intensity={sd['intensity']}) -> AWARE {sd['duty']}{'' if executed else ' [shadow]'}",
-                        sd.get("home_pos"),
-                    )
-                    stand_downs.append({**sd, "executed": executed})
+        if allow_stand_downs and any(sig.get("type") == "oob_sweep_done" for sig in signals) and not self.fsm.is_zeus_yielding():
+            for sd in self.wm.collect_due_stand_downs():
+                executed = self.fsm.mode in ("ASSISTANT", "AUTO")
+                self.log_event(
+                    "STAND_DOWN",
+                    f"G{sd['group_id']} stand-down ({round(sd['quiet_s']/60, 1)}m quiet, intensity={sd['intensity']}) -> AWARE {sd['duty']}{'' if executed else ' [shadow]'}",
+                    sd.get("home_pos"),
+                )
+                stand_downs.append({**sd, "executed": executed})
 
         wake_a = False
         wake_b = False
@@ -441,7 +442,8 @@ class CuratorPipeline:
                     self.picture.record_order_unreachable(ogid, self.wm.mission_time)
 
             if hat == "B" and ok and isinstance(act, dict) and act.get("kind") in ("civ_react_area", "civ_divert_traffic"):
-                zpos = act.get("center_pos") or act.get("avoid_pos")
+                raw_zpos = act.get("center_pos") or act.get("avoid_pos")
+                zpos = [float(raw_zpos[0]), float(raw_zpos[1])] if isinstance(raw_zpos, list) and len(raw_zpos) >= 2 else None
                 zmood = str(act.get("mood") or "divert")
                 self.fsm.record_civ_zone(zpos, zmood, self.wm.mission_time)
 

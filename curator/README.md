@@ -10,7 +10,8 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 - `data/modpack.json` — Static MCo faction tiers (`mco_factionCoefNamespace`), LR radio backpacks, vehicle categories, and per-classname `vehicle_traits` (AT/AA/TI/seats/amphib/ballistic mortar ranges).
 - `ext/` — Dual-target C++17 native extension (`mco_curator_x64.so` on Linux via `dlopen(libcurl.so.4)` with persistent keep-alive handle and `1.5 s` worker heartbeat, `mco_curator_x64.dll` on Windows via WinHTTP) serving both Curator sidecar IPC and `mts2.mcore.xyz` script fetching.
 - `addon/mco_curator/` — Server-only SQF addon (`-serverMod=@mco_curator`) providing both the Curator single-slot frame budgeter (`MCO_CURATOR_Meta`, monotonic `mco_curator_gid`, `8 s` Slice A with `assignedTeam`/heading/vehicle IDs, unified `fn_serializeGroup.sqf` Slice B with zoomed enemy units & readiness flags, `50 s` Slice C, throttled event ring-buffer with `EntityKilled` killer/weapon attribution, timed map markers, and special ordnance FX, batched `terrainIntersectASL`, 10 LLM actions + deterministic `stand_down_group`) and `mco_fnc_fetchScript`.
-- `sidecar/` — Python sidecar daemon (`server.py`, `pipeline.py`, `commander_picture.py`, `atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py` with immediate `.jsonl.gz` R2 upload to `mts2/curator-recordings/` for `taf/debrief/`, `replay.py`, `test_curator.py`, and `static/` Two-Map Tactical Dashboard sharing byte-identical `tactical_gfx.js` with `taf/debrief/`).
+- `sidecar/` — Python sidecar daemon (`server.py`, `pipeline.py`, `schemas.py`, `commander_picture.py`, `atlas.py`, `world_model.py`, `c2_engine.py`, `fsm.py`, `gemini_client.py`, `recorder.py` with immediate `.jsonl.gz` R2 upload to `mts2/curator-recordings/` for `taf/debrief/`, `replay.py`, `test_curator.py`, and `static/` Two-Map Tactical Dashboard).
+- `ts/` — Strict TypeScript 7 frontend sources (`tactical_gfx.ts` shared byte-identically with `taf/debrief/ts/tactical_gfx.ts`, plus `app.ts`), compiled by `npm run build` (and the Docker `node:26-slim` stage) into gitignored `sidecar/static/*.js` ES modules.
 - `tools/` — `extract_atlas.py` + `capture_tiles.py` (pre-bakes new islands' machine atlas, modpack catalog, and native multi-scale in-game map tiles via `mco_dev_bridge`) and `pack_pbo.py` (pure-Python Arma 3 PBO packer).
 
 ## Quick Start (Local Windows Experimentation on `ozan-pc`)
@@ -24,7 +25,9 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 
 2. **Start the Python Sidecar & Dark Tactical Dashboard:**
    ```bash
-   cd Arma3Server/curator/sidecar
+   cd Arma3Server/curator
+   npm ci && npm run build   # compiles ts/*.ts -> sidecar/static/*.js (needed once locally; Docker builds automatically)
+   cd sidecar
    # Optional: pip install -r requirements.txt  (also supports stdlib REST fallback)
    export GEMINI_API_KEY="your-key"
    python3 server.py --mode SHADOW --host 127.0.0.1 --port 18770 --ingest-port 18771 --allow-unauthenticated
@@ -55,7 +58,7 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    *(Useful flags: `--skip-tiles`, `--tiles-only`, `--resume`, `--no-upload`, `--tiles-max-zoom N`, `--upload-only`.)*
 
 ## Linux Dedicated Server Build & `curator.mcore.xyz` Deployment (`Arma3Server`)
-1. **Automatic on fresh server spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:trixie-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`, runtime on `python:3.15-slim-trixie` with `google-genai>=3.10.0`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
+1. **Automatic on fresh server spins:** `Arma3Server/bootstrap.py` builds the multi-stage [Dockerfile](Dockerfile) (`debian:trixie-slim` builder compiling `mco_curator_x64.so` + packing `mco_curator.pbo`, `node:26-slim` frontend compiling `ts/*.ts` into `sidecar/static/*.js`, runtime on `python:3.15-slim-trixie` with `google-genai>=3.10.0`) and stages `Arma3Server/servermods/@mco_curator` **in parallel** with R2 mod downloads (0 added boot time; set `CURATOR_ENABLED=false` in `.env` to opt out).
 2. **Compose stack (`Arma3Server/docker-compose.yml`):** Runs `arma3` plus (under Compose profile `curator` when enabled & staged) `curator` (Dashboard + SSE + `/api/tiles/...` proxy on `127.0.0.1:18770`, loopback-only extension ingest on `127.0.0.1:18771`, completed recordings auto-gzipped & uploaded to `mts2/curator-recordings/` with `.uploaded` markers) and `cloudflared` together under `arma.service`.
 3. **Cloudflare Zero Trust setup (`curator.mcore.xyz`):**
    - Keep `arma.mcore.xyz` as raw unproxied DNS for Arma 3 UDP traffic.
@@ -65,11 +68,12 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    - **LLM:** `GEMINI_API_KEY`, `CURATOR_MODE` (`SHADOW`), `CURATOR_MODEL` (`gemini-helium`), `CURATOR_THINKING` (`high`), `CURATOR_HAT_B_MODEL` (`gemini-helium`), `CURATOR_HAT_B_THINKING` (`high`), `CURATOR_LLM_TIMEOUT` (`60.0` s).
    - **Tiles & R2 archive:** `MCO_META_URL` (`https://mts2.mcore.xyz`), `CURATOR_TILES_PREFIX` (`map-tiles`), `S3_ENDPOINT` / `S3_BUCKET` / `S3_ACCESS_KEY` / `S3_SECRET_KEY`, `CURATOR_R2_PREFIX` (`curator-recordings`), `CURATOR_R2_MIN_BYTES` (`8192`).
    - **Map onboarding (`tools/extract_atlas.py`):** `MCO_BRIDGE_HOST`, `MCO_BRIDGE_PORT`, `MCO_BRIDGE_TOKEN`.
-5. **Manual Linux build (dev host):**
+5. **Manual Linux build & static checks (dev host):**
    ```bash
    Arma3Server/curator/ext/build_linux.sh
+   cd Arma3Server/curator && .venv/bin/ruff check && .venv/bin/ty check && npm run typecheck && npm run build
    ```
-   Compiles `mco_curator_x64.so` (statically linked `libstdc++`/`libgcc`, verified Debian Trixie `GLIBC <= 2.41`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`.
+   `build_linux.sh` compiles `mco_curator_x64.so` (statically linked `libstdc++`/`libgcc`, verified Debian Trixie `GLIBC <= 2.41`) and packs `mco_curator.pbo` into `Arma3Server/curator/out/@mco_curator/`. Set up the local dev venv once with `python3 -m venv .venv && .venv/bin/pip install --group dev` (or `pip install ruff ty google-genai`).
 
 ## Remote SQF Script Fetcher (`mco_fnc_fetchScript`)
 

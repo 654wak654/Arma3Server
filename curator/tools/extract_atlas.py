@@ -35,7 +35,7 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-from capture_tiles import (
+from capture_tiles import (  # noqa: E402
     BridgeClient,
     ElevationMask,
     auto_max_zoom,
@@ -45,7 +45,6 @@ from capture_tiles import (
     upload_atlas_to_r2,
     upload_tiles_to_r2,
 )
-
 
 ROOT_DIR = TOOLS_DIR.parent
 MAPS_DIR = ROOT_DIR / "maps"
@@ -254,7 +253,7 @@ def extract_roads(bridge: BridgeClient, world_size: int, nx: int, ny: int, step:
         eps = 12.0 if rtype <= 1 else 20.0
         simp = rdp_simplify(pts, eps)
         if len(simp) >= 2:
-            polylines.append([rtype, 1 if has_bridge else 0, [[int(round(px)), int(round(py))] for px, py in simp]])
+            polylines.append([rtype, 1 if has_bridge else 0, [[round(px), round(py)] for px, py in simp]])
 
     # First trace from all junctions / endpoints (degree != 2)
     for rid, nbs in adj.items():
@@ -407,7 +406,7 @@ def extract_landcover(bridge: BridgeClient, world_size: int, nx: int, ny: int, s
         toJSON _out
         """
         rows = bridge.exec_json(sqf, timeout_ms=45000)
-        for (ix, iy, _, _), (tc, hc) in zip(chunk, rows):
+        for (ix, iy, _, _), (tc, hc) in zip(chunk, rows, strict=False):
             idx = iy * lc_nx + ix
             trees[idx] = int(tc)
             houses[idx] = int(hc)
@@ -688,11 +687,11 @@ def extract_modpack(bridge: BridgeClient) -> dict[str, Any]:
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    with open(tmp, "wb") as f:
+    with tmp.open("wb") as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    tmp.replace(path)
     if hasattr(os, "sync"):
         os.sync()
 
