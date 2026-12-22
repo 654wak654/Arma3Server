@@ -518,6 +518,11 @@ class CuratorFSM:
             return False, f"invalid_hat_a_action:{kind}"
         if hat == "B" and kind not in HAT_B_ACTIONS:
             return False, f"invalid_hat_b_action:{kind}"
+        if kind == "civ_react_area" and not action.get("center_pos") and action.get("pos"):
+            action["center_pos"] = action["pos"]
+        elif kind == "civ_divert_traffic" and not action.get("avoid_pos") and action.get("pos"):
+            action["avoid_pos"] = action["pos"]
+        _strip_stray_action_fields(action, kind)
 
         if self.wm.fps < 25.0:
             return False, f"low_server_fps:{self.wm.fps:.1f}"
@@ -755,7 +760,6 @@ class CuratorFSM:
                 if math.hypot(rp[1] - from_pos[0], rp[2] - from_pos[1]) < 400.0:
                     return False, "spawn_too_close_to_rp"
 
-        _strip_stray_action_fields(action, kind)
         return True, "ok"
 
     def score_zeus_agreement(self) -> dict[str, Any]:

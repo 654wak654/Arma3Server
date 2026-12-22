@@ -327,6 +327,9 @@ class CommanderPicture:
                 sc = wm.sites.get(g.site_id)
                 if sc is not None:
                     sc.hq_known = True
+                    sc.missed_checkin_reported = False
+                bs.checkin_status = "OK"
+                bs.last_report_t = now
                 if g.gid not in bs.gids:
                     bs.gids.append(g.gid)
                     bs.start_strength += g.start_count
@@ -381,7 +384,11 @@ class CommanderPicture:
                 bg.status = "ACTIVE"
                 bg.believed_orderable = bg.radio in ("SR", "LR")
                 if bg.site_id in self.sites:
-                    self._recompute_site(self.sites[bg.site_id])
+                    bs = self.sites[bg.site_id]
+                    if bs.checkin_status == "MISSED":
+                        bs.checkin_status = "OK"
+                    bs.last_report_t = now
+                    self._recompute_site(bs)
 
         if item.kind == "contact":
             self._raise_site_jumpiness(item.source_site, "COMBAT_ALERT", now)

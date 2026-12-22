@@ -268,6 +268,10 @@ switch (_kind) do {
         if (_prot != "") exitWith { [false, _prot] call _audit; };
         if !([_grp] call _hasComms) exitWith { [false, "order_no_comms"] call _audit; };
         if (behaviour (leader _grp) == "COMBAT") exitWith { [false, "already_in_combat"] call _audit; };
+        private _ldrVeh = vehicle (leader _grp);
+        if (_ldrVeh isNotEqualTo (leader _grp) && { !(canMove _ldrVeh) }) exitWith {
+            [false, "vehicle_immobilized"] call _audit;
+        };
 
         [_grp] call _wakeGrp;
         private _ldr = leader _grp;
@@ -363,7 +367,11 @@ switch (_kind) do {
         private _prot = [_grp] call _isProtected;
         if (_prot != "") exitWith { [false, _prot] call _audit; };
         if !([_grp] call _hasComms) exitWith { [false, "order_no_comms"] call _audit; };
-        if (_order in ["cqb_clear", "defend_garrison"] && { (vehicle (leader _grp)) isNotEqualTo (leader _grp) }) exitWith {
+        private _ldrVeh = vehicle (leader _grp);
+        if (_ldrVeh isNotEqualTo (leader _grp) && { !(canMove _ldrVeh) }) exitWith {
+            [false, "vehicle_immobilized"] call _audit;
+        };
+        if (_order in ["cqb_clear", "defend_garrison"] && { _ldrVeh isNotEqualTo (leader _grp) }) exitWith {
             [false, "order_invalid_for_vehicle"] call _audit;
         };
 

@@ -518,6 +518,7 @@ class CuratorApp:
             elif same_resync:
                 self.recorder.write("discontinuity", float(pkt.get("t", 0)), {"reason": "resync_scan"})
                 self.recorder.write("session_update", float(pkt.get("t", 0)), {"world": r_world, "op_name": r_op})
+                self.recorder.rename_if_placeholder(r_world, r_op)
 
             self.recorder.write("raw_packet", float(pkt.get("t", self.wm.mission_time)), pkt)
             if kind == "action_audit":

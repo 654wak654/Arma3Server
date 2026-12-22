@@ -328,6 +328,9 @@ class C2Engine:
                 item = self._materialize_intel(rel, grp, now)
                 self.commander_inbox.append(item)
                 delivered_now.append(item)
+                sc_src = self.wm.sites.get(grp.site_id)
+                if sc_src is not None:
+                    sc_src.missed_checkin_reported = False
                 if rel.kind == "visual_contact":
                     self._raise_site_jumpiness(grp.site_id, "COMBAT_ALERT")
                 elif rel.kind.startswith("blast_"):

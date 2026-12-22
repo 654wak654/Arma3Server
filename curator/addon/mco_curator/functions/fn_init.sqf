@@ -472,9 +472,9 @@ addMissionEventHandler ["EntityKilled", {
     ]] call mco_curator_fnc_enqueueEvent;
 }] call CBA_fnc_addEventHandler;
 
-["ace_captives_setHandcuffed", {
-    params ["_unit", "_state"];
-    if (isNull _unit) exitWith {};
+["ace_captiveStatusChanged", {
+    params ["_unit", "_state", ["_type", ""]];
+    if (isNull _unit || { _type != "SetHandcuffed" }) exitWith {};
     private _pos = getPosASL _unit;
     ["ace_captive", createHashMapFromArray [
         ["gid", (group _unit) getVariable ["mco_curator_gid", -1]],

@@ -212,6 +212,12 @@ class CuratorPipeline:
             if pr.status == "executed":
                 history.append(_hist_entry(pr, "EXECUTED"))
             elif pr.status in ("shadow", "pending"):
+                if pr.status == "shadow" and not pr.guardrail_ok:
+                    raw_rsn = str(pr.guardrail_reason or "")
+                    safe_rsn = next((p for p in _SAFE_REJECT_PREFIXES if raw_rsn.startswith(p)), None)
+                    if safe_rsn is not None:
+                        history.append(_hist_entry(pr, "REJECTED", safe_rsn))
+                        continue
                 history.append(_hist_entry(pr, "PROPOSED_NOT_EXECUTED"))
             elif pr.status == "rejected":
                 raw_rsn = str(pr.guardrail_reason or "")

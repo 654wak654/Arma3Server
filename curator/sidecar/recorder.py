@@ -168,6 +168,8 @@ class OpRecorder:
         self.path: Path | None = None
         self.epoch: str = ""
         self.seed: int = 0
+        self._stamp: str = ""
+        self._is_placeholder_name: bool = False
         self._fp = None
         self._r2_cfg = r2_cfg if r2_cfg is not None else r2_config_from_env()
         self.auto_upload = (self._r2_cfg is not None) if auto_upload is None else (auto_upload and self._r2_cfg is not None)
@@ -181,6 +183,8 @@ class OpRecorder:
             return None
         self.out_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+        self._stamp = stamp
+        self._is_placeholder_name = (not op_name) or (op_name.strip().lower() in ("op", "session")) or (world.strip().lower() in ("", "unknown"))
         safe_op = "".join(c if c.isalnum() or c in "-_" else "_" for c in (op_name or "op"))[:32]
         base_stem = f"{stamp}_{world.lower()}_{safe_op}"
         cand = self.out_dir / f"{base_stem}.jsonl"
@@ -201,6 +205,39 @@ class OpRecorder:
         if mode:
             hdr["mode"] = mode
         self.write("session_header", 0.0, hdr)
+        return self.path
+
+    def rename_if_placeholder(self, world: str, op_name: str) -> Path | None:
+        if (
+            not self.enabled
+            or self._fp is None
+            or self.path is None
+            or not self._is_placeholder_name
+            or not op_name
+            or op_name.strip().lower() in ("op", "session")
+        ):
+            return self.path
+        safe_world = (world or "unknown").lower()
+        safe_op = "".join(c if c.isalnum() or c in "-_" else "_" for c in op_name)[:32]
+        base_stem = f"{self._stamp or time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{safe_world}_{safe_op}"
+        cand = self.out_dir / f"{base_stem}.jsonl"
+        suffix = 1
+        while cand == self.path or cand.exists() or (cand.parent / f"{cand.name}.gz").exists() or Path(str(cand) + ".uploaded").exists():
+            if cand == self.path:
+                self._is_placeholder_name = False
+                return self.path
+            suffix += 1
+            cand = self.out_dir / f"{base_stem}_{suffix}.jsonl"
+        old_path = self.path
+        self._fp.flush()
+        self._fp.close()
+        try:
+            os.rename(old_path, cand)
+            self.path = cand
+            self._is_placeholder_name = False
+        except OSError:
+            pass
+        self._fp = open(self.path, "a", encoding="utf-8", buffering=1)
         return self.path
 
     def write(self, rec_type: str, mission_time: float, payload: dict[str, Any]) -> None:
@@ -244,6 +281,7 @@ class OpRecorder:
             finally:
                 self._fp = None
                 self.path = None
+                self._is_placeholder_name = False
         if finished is not None:
             self._schedule_upload(finished)
         if wait_upload:

@@ -1148,7 +1148,10 @@ class TestCuratorRemediation(unittest.TestCase):
             app.handle_ingest({"k": "scan_done", "t": 203.0, "ep": "ep_restart_19", "resync": True}, ext_seq=53, ack_cseq=resync_seq)
             self.assertFalse(app.fsm.awaiting_resync)
             self.assertEqual(app.fsm.state, "ACTIVE_CONTACT")
-            self.assertEqual(app.recorder.path, rec_path)
+            self.assertIsNotNone(app.recorder.path)
+            assert app.recorder.path is not None
+            self.assertTrue(app.recorder.path.name.endswith("_altis_RestartOp.jsonl"))
+            rec_path = app.recorder.path
             self.assertEqual(len(list(Path(td).glob("*.jsonl"))), 1)
 
             # 2b. Ingest-first cold boot (no prior heartbeat) on non-Altis world requests resync immediately & updates replay world via session_update
@@ -1172,6 +1175,10 @@ class TestCuratorRemediation(unittest.TestCase):
             app2.handle_ingest({"k": "scan_done", "t": 302.0, "ep": "ep_ing_first", "resync": True}, ext_seq=12, ack_cseq=ing_cmds[0]["_cseq"])
             self.assertFalse(app2.fsm.awaiting_resync)
             self.assertEqual(app2.fsm.state, "LIVING_WORLD")
+            self.assertIsNotNone(app2.recorder.path)
+            assert app2.recorder.path is not None
+            self.assertTrue(app2.recorder.path.name.endswith("_malden_MaldenOp.jsonl"))
+            app2_path = app2.recorder.path
             app2.recorder.close(wait_upload=False)
             rep2 = build_replay_frames(app2_path, app2.catalog)
             self.assertEqual(rep2["world"], "Malden")
@@ -1760,6 +1767,96 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertNotIn("Kadircan B", app.wm.spectators)
         self.assertEqual(app.wm.tasks[0]["state"], "SUCCEEDED")
         self.assertTrue(any(e["cat"] == "TASK" and "SUCCEEDED" in e["text"] for e in app.event_log))
+
+        # 11. Live-server fixes: dark-site reactivation on dynamic QRF/Zeus reinforcement, stray-field strip on rejected actions, and SHADOW safe rejections in recent_history
+        pipe = CuratorPipeline(self.catalog, seed=77, mode="SHADOW")
+        pipe.step({"k": "scan_meta", "t": 0.0, "ep": "ep_dark", "world": "Altis", "worldSize": 30720, "base_pos": [0, 0]}, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 1.0, "ep": "ep_dark",
+            "g": [{"gid": 4, "sd": "GUER", "fac": "IND_F", "n": 4, "eff": 4, "p": [20587, 8456, 28], "srr": True, "ldr": "I_Soldier_SL_F", "b": "AWARE"}],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 2.0, "ep": "ep_dark", "resync": False}, llm)
+        # Wipe G4 and expire site_4 check-in -> site_4 goes MISSED/DARK
+        pipe.step({"k": "slice_b", "t": 50.0, "ep": "ep_dark", "sw": 1, "fin": True, "g": [{"gid": 4, "sd": "GUER", "n": 0}]}, llm)
+        pipe.wm.sites["site_4"].next_checkin = 60.0
+        r_miss1 = pipe.step({"k": "slice_a", "t": 65.0, "ep": "ep_dark", "p": []}, llm)
+        self.assertTrue(any(it.kind == "missed_checkin" and it.source_site == "site_4" for it in r_miss1["new_intel"]))
+        self.assertEqual(pipe.picture.sites["site_4"].checkin_status, "MISSED")
+        self.assertTrue(pipe.wm.sites["site_4"].missed_checkin_reported)
+        # Dynamic reinforcement G12 spawns near dark site_4 (>90s after op start) -> must re-activate site_4 cleanly!
+        pipe.step({
+            "k": "slice_b", "t": 120.0, "ep": "ep_dark", "sw": 2, "fin": True,
+            "g": [{"gid": 12, "sd": "GUER", "fac": "IND_F", "n": 4, "eff": 4, "p": [20650, 8520, 25], "srr": True, "ldr": "I_Soldier_TL_F", "b": "AWARE", "orig": "zeus"}],
+        }, llm)
+        self.assertEqual(pipe.wm.groups[12].site_id, "site_4")
+        self.assertEqual(pipe.picture.sites["site_4"].checkin_status, "OK")
+        self.assertEqual(pipe.picture.sites["site_4"].believed_strength, 4)
+        self.assertFalse(pipe.wm.sites["site_4"].missed_checkin_reported)
+        # Now wipe G12 before next check-in -> site_4 MUST fire a second missed_checkin and clear G12 (no permanent zombie!)
+        pipe.step({"k": "slice_b", "t": 150.0, "ep": "ep_dark", "sw": 3, "fin": True, "g": [{"gid": 12, "sd": "GUER", "n": 0}]}, llm)
+        pipe.wm.sites["site_4"].next_checkin = 160.0
+        r_miss2 = pipe.step({"k": "slice_a", "t": 165.0, "ep": "ep_dark", "p": []}, llm)
+        self.assertTrue(any(it.kind == "missed_checkin" and it.source_site == "site_4" for it in r_miss2["new_intel"]))
+        self.assertEqual(pipe.picture.sites["site_4"].checkin_status, "MISSED")
+        self.assertEqual(pipe.picture.groups[12].believed_eff, 0)
+        self.assertEqual(pipe.picture.groups[12].status, "NO_RESPONSE")
+        self.assertFalse(pipe.picture.groups[12].believed_orderable)
+
+        # Stray schema fields stripped even on rejected actions (e.g., zeus_touched / group_dead)
+        rej_withdraw = {"kind": "tactical_withdraw", "group_id": 12, "pos": [20587, 8456], "pop_smoke": True, "rounds": 0}
+        ok_rw, rsn_rw = pipe.fsm.validate_action("A", rej_withdraw, pipe.wm.snapshot_id)
+        self.assertFalse(ok_rw)
+        self.assertNotIn("rounds", rej_withdraw)
+        rej_relay = {"kind": "relay_radio_intel", "from_group": 12, "to_group": 4, "intel_id": r_miss2["new_intel"][0].intel_id, "delay_s": 8, "pop_smoke": False, "rounds": 0}
+        ok_rr, rsn_rr = pipe.fsm.validate_action("A", rej_relay, pipe.wm.snapshot_id)
+        self.assertFalse(ok_rr)
+        self.assertNotIn("pop_smoke", rej_relay)
+        self.assertNotIn("rounds", rej_relay)
+
+        # SHADOW mode recent_history surfaces safe rejections (zeus_touched) while masking ground-truth rejections as PROPOSED_NOT_EXECUTED
+        pipe.step({
+            "k": "slice_b", "t": 180.0, "ep": "ep_dark", "sw": 4, "fin": True,
+            "g": [{"gid": 15, "sd": "GUER", "fac": "IND_F", "n": 4, "eff": 4, "p": [20587, 8456, 28], "srr": True, "ldr": "I_Soldier_SL_F", "b": "AWARE", "orig": "zeus"}],
+        }, llm)
+        pipe.wm.zeus_touched_gids[15] = 175.0
+        pipe.materialize_proposals(
+            "A",
+            {
+                "rationale": "Test zeus_touched and dead group in shadow history",
+                "actions": [
+                    {"kind": "tactical_withdraw", "group_id": 15, "pos": [20500, 8400], "pop_smoke": True, "rounds": 0},
+                    {"kind": "tactical_withdraw", "group_id": 12, "pos": [20500, 8400], "pop_smoke": True, "rounds": 0},
+                ],
+            },
+            15, llm, snap_id=pipe.wm.snapshot_id, t_snap=185.0, fsm_st="ALERT_INVESTIGATING", dist_intel=[], gt="",
+        )
+        sh_hist = pipe.build_hat_a_payload(llm)["recent_history"]
+        self.assertTrue(any(h.get("gid") == 15 and h.get("status") == "REJECTED" and h.get("reason") == "zeus_touched" for h in sh_hist))
+        self.assertTrue(any(h.get("gid") == 12 and h.get("status") == "PROPOSED_NOT_EXECUTED" and "reason" not in h for h in sh_hist))
+
+        # 12. Cold-RESYNC placeholder recording rename (op -> real opName when scan_meta arrives)
+        import tempfile
+        from recorder import OpRecorder
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            rec = OpRecorder(out_dir=td_p, enabled=True, auto_upload=False)
+            p_init = rec.start_new("Altis", "op", epoch="ep_resync", seed=1, mode="AUTO")
+            self.assertIsNotNone(p_init)
+            assert p_init is not None
+            self.assertTrue(p_init.name.endswith("_altis_op.jsonl"))
+            rec.write("raw_packet", 10.0, {"k": "slice_a"})
+            p_ren = rec.rename_if_placeholder("Altis", "Operation BRIARWOOD II")
+            self.assertIsNotNone(p_ren)
+            assert p_ren is not None
+            self.assertTrue(p_ren.name.endswith("_altis_Operation_BRIARWOOD_II.jsonl"))
+            self.assertFalse(p_init.exists())
+            self.assertTrue(p_ren.exists())
+            rec.write("raw_packet", 12.0, {"k": "scan_meta"})
+            # Non-placeholder name must not be renamed again
+            self.assertEqual(rec.rename_if_placeholder("Altis", "Other Op"), p_ren)
+            rec.close()
+            self.assertEqual(len(p_ren.read_text(encoding="utf-8").splitlines()), 3)
 
 
 if __name__ == "__main__":
