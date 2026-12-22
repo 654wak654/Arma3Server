@@ -17,14 +17,20 @@ private _arr = [];
     private _inVeh = _v isNotEqualTo _u;
     private _vDmg = if (_inVeh) then { round ((damage _v) * 100) / 100 } else { 0 };
     private _vFuel = if (_inVeh) then { round ((fuel _v) * 100) / 100 } else { 0 };
+    private _motObj = if (_inVeh) then { _v } else { _u };
+    private _vel = velocity _motObj;
+    private _vx = round ((_vel select 0) * 10) / 10;
+    private _vy = round ((_vel select 1) * 10) / 10;
+    private _uDir = if (_inVeh) then { round (getDir _v) } else { [eyeDirection _u, getDir _u] call MCO_CURATOR_VecDir };
+    private _tDir = if (_inVeh) then { [_v] call MCO_CURATOR_TurretDir } else { -1 };
 
-    _arr pushBack (createHashMapFromArray [
+    private _pRow = createHashMapFromArray [
         ["uid", getPlayerUID _u],
         ["n", name _u],
         ["grp", groupId (group _u)],
         ["tm", assignedTeam _u],
         ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
-        ["dir", round (getDir (if (_inVeh) then { _v } else { _u }))],
+        ["dir", _uDir],
         ["a", alive _u],
         ["u", _u getVariable ["ACE_isUnconscious", false]],
         ["ca", _u getVariable ["ace_medical_inCardiacArrest", false]],
@@ -41,7 +47,10 @@ private _arr = [];
         ["vd", _vDmg],
         ["vf", _vFuel],
         ["spc", _u in _specUnits]
-    ]);
+    ];
+    if (abs _vx >= 0.2 || { abs _vy >= 0.2 }) then { _pRow set ["v", [_vx, _vy]]; };
+    if (_tDir >= 0) then { _pRow set ["tdir", _tDir]; };
+    _arr pushBack _pRow;
 } forEach _players;
 
 private _specs = _specUnits apply { name _x };

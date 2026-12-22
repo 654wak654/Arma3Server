@@ -420,8 +420,8 @@ class CuratorFSM:
     @staticmethod
     def _is_hat_b_signal(sig: dict[str, Any]) -> bool:
         st = sig.get("type")
-        return st in ("civ_killed", "blast", "shot") or (
-            st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade")
+        return st in ("civ_killed", "blast", "shot", "ord_impact") or (
+            st == "ordnance" and sig.get("data", {}).get("k") in ("mortar", "rocket", "grenade", "shell", "bomb", "cannon")
         )
 
     def _prune_hat_b_signals(self, now: float) -> None:
@@ -545,7 +545,7 @@ class CuratorFSM:
                 return False, f"group_dead_or_missing:{gid}"
             if not self.wm.is_enemy_side(g.side):
                 return False, f"invalid_target_side:{g.side}"
-            if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
+            if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN", "FRIENDLY"):
                 return False, f"group_protected:{g.role}"
             touched_at = self.wm.zeus_touched_gids.get(gid)
             if touched_at is not None and (now - touched_at) < 900.0:
@@ -611,7 +611,7 @@ class CuratorFSM:
                 return False, "relay_group_dead"
             if not self.wm.is_enemy_side(fg.side) or not self.wm.is_enemy_side(tg.side):
                 return False, "relay_invalid_side"
-            if tg.locked or tg.role in ("LOCKED", "CIVILIAN"):
+            if tg.locked or tg.role in ("LOCKED", "CIVILIAN", "FRIENDLY"):
                 return False, f"relay_target_protected:{tg.role}"
             if not self.c2.can_receive_order(fg):
                 return False, "relay_sender_no_c2"
@@ -786,6 +786,8 @@ class CuratorFSM:
             near_zeus = []
             for zi, za in enumerate(tactical_zeus):
                 zside = za.get("side", "")
+                if zside == "WEST":
+                    continue
                 if pr.hat == "A" and zside == "CIV":
                     continue
                 if pr.hat == "B" and self.wm.is_enemy_side(zside):

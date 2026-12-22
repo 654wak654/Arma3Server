@@ -129,10 +129,12 @@ class CuratorPipeline:
                     "start": g.start_count,
                     "pos": list(g.pos),
                     "dir": g.direction,
+                    "tdir": g.turret_dir,
                     "units": list(g.units),
                     "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
                     "veh": g.veh_cat or g.veh_cls,
                     "veh_cls": g.veh_cls,
+                    "veh_id": g.veh_id,
                     "site": g.site_id,
                     "knows_max": max((p["knows"] for p in g.perceptions), default=0.0),
                 }
@@ -291,7 +293,9 @@ class CuratorPipeline:
             if st == "scan_done":
                 en = sum(1 for g in self.wm.groups.values() if self.wm.is_enemy_side(g.side) and g.combat_effective > 0)
                 cv = sum(1 for g in self.wm.groups.values() if g.side == "CIV" and g.count > 0)
-                self.log_event("SCAN", f"Scan complete: {en} enemy groups, {cv} civ groups, {len(self.wm.sites)} sites", t=sig.get("t"))
+                blu = sum(1 for g in self.wm.groups.values() if g.side == "WEST" and g.count > 0)
+                blu_txt = f", {blu} friendly AI" if blu > 0 else ""
+                self.log_event("SCAN", f"Scan complete: {en} enemy groups, {cv} civ groups{blu_txt}, {len(self.wm.sites)} sites", t=sig.get("t"))
             elif st == "unit_killed":
                 gid = sd.get("gid", -1)
                 who = sd.get("name") if sd.get("player") else f"G{gid} ({sd.get('side', '?')})"

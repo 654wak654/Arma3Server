@@ -120,7 +120,7 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
                     or bool(res["new_intel"])
                     or bool(res["stand_downs"])
                 )
-                periodic = (kind in ("slice_a", "slice_b")) and ((pipe.wm.mission_time - last_periodic_t) >= 20.0)
+                periodic = (kind in ("slice_a", "slice_b", "slice_m")) and ((pipe.wm.mission_time - last_periodic_t) >= 20.0)
                 if important or periodic:
                     if periodic:
                         last_periodic_t = pipe.wm.mission_time
@@ -587,7 +587,7 @@ class CuratorApp:
                 self.fsm.last_hat_b_call = self.wm.mission_time
 
             should_push_state = (
-                kind in ("scan_done", "slice_a", "slice_c", "events")
+                kind in ("scan_done", "slice_a", "slice_m", "slice_c", "events")
                 or (kind == "slice_b" and bool(pkt.get("fin", False)))
                 or bool(res["transitions"])
                 or bool(res["new_intel"])

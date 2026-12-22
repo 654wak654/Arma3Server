@@ -2,7 +2,8 @@ params ["_grp", ["_isInitial", false], ["_west", []], ["_includePercep", false]]
 if (!isServer || { isNull _grp }) exitWith { nil };
 
 private _sd = side _grp;
-if !(_sd in [east, independent, civilian]) exitWith { nil };
+if !(_sd in [west, east, independent, civilian]) exitWith { nil };
+if (!isNil "MCO_CURATOR_IsSkipGroup" && { [_grp] call MCO_CURATOR_IsSkipGroup }) exitWith { nil };
 
 private _alive = (units _grp) select { alive _x };
 private _gid = [_grp, _isInitial] call mco_curator_fnc_assignGid;
@@ -35,16 +36,20 @@ private _inVeh = _v isNotEqualTo _ldr;
 private _isGarrison =
     (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
     || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
-private _locked = if (_sd == civilian) then {
-    (_grp getVariable ["mco_curator_locked", false])
-    || { _cap == count _alive }
-    || { ({ captive _x } count _alive) == count _alive }
-    || { !_inVeh && { !(_ldr checkAIFeature "PATH") || { !(_ldr checkAIFeature "MOVE") } } }
+private _locked = if (_sd == west) then {
+    true
 } else {
-    (_grp getVariable ["mco_curator_locked", false])
-    || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
-    || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
-    || { _cap == count _alive }
+    if (_sd == civilian) then {
+        (_grp getVariable ["mco_curator_locked", false])
+        || { _cap == count _alive }
+        || { ({ captive _x } count _alive) == count _alive }
+        || { !_inVeh && { !(_ldr checkAIFeature "PATH") || { !(_ldr checkAIFeature "MOVE") } } }
+    } else {
+        (_grp getVariable ["mco_curator_locked", false])
+        || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
+        || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
+        || { _cap == count _alive }
+    }
 };
 private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
 private _vehKind = if (!_inVeh) then { "" } else {
@@ -102,12 +107,14 @@ private _uCap = (count _alive) min 24;
 for "_ui" from 0 to (_uCap - 1) do {
     private _eu = _alive select _ui;
     private _ep = getPosASL _eu;
+    private _euInVeh = (vehicle _eu) isNotEqualTo _eu;
+    private _eDir = if (_euInVeh) then { round (getDir (vehicle _eu)) } else { [eyeDirection _eu, getDir _eu] call MCO_CURATOR_VecDir };
     private _eSt = if (_eu getVariable ["ace_captives_isHandcuffed", false]) then { 2 } else { if (_eu getVariable ["ACE_isUnconscious", false]) then { 1 } else { 0 } };
     private _eRole = "";
     if (_eu isEqualTo _ldr) then {
         _eRole = "L";
     } else {
-        if ((vehicle _eu) isNotEqualTo _eu) then {
+        if (_euInVeh) then {
             _eRole = "V";
         } else {
             if ((secondaryWeapon _eu) != "") then {
@@ -124,8 +131,16 @@ for "_ui" from 0 to (_uCap - 1) do {
             };
         };
     };
-    _unitsArr pushBack [round (_ep select 0), round (_ep select 1), round (getDir _eu), _eSt, _eRole];
+    private _eUid = [_eu] call MCO_CURATOR_AssignUid;
+    _unitsArr pushBack [round (_ep select 0), round (_ep select 1), _eDir, _eSt, _eRole, _eUid];
 };
+
+private _motObj = if (_inVeh) then { _v } else { _ldr };
+private _vel = velocity _motObj;
+private _vx = round ((_vel select 0) * 10) / 10;
+private _vy = round ((_vel select 1) * 10) / 10;
+private _ldrDir = if (_inVeh) then { round (getDir _v) } else { [eyeDirection _ldr, getDir _ldr] call MCO_CURATOR_VecDir };
+private _tDir = if (_inVeh) then { [_v] call MCO_CURATOR_TurretDir } else { -1 };
 
 private _row = createHashMapFromArray [
     ["gid", _gid],
@@ -137,7 +152,7 @@ private _row = createHashMapFromArray [
     ["uc", _uncon],
     ["cap", _cap],
     ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
-    ["dir", round (getDir (if (_inVeh) then { _v } else { _ldr }))],
+    ["dir", _ldrDir],
     ["u", _unitsArr],
     ["b", behaviour _ldr],
     ["lk", _locked],
@@ -159,6 +174,9 @@ private _row = createHashMapFromArray [
     ["qt", _qrfTransit],
     ["orig", _grp getVariable ["mco_curator_origin", "mission"]]
 ];
+if (_inVeh) then { _row set ["vid", netId _v]; };
+if (abs _vx >= 0.2 || { abs _vy >= 0.2 }) then { _row set ["v", [_vx, _vy]]; };
+if (_tDir >= 0) then { _row set ["tdir", _tDir]; };
 
 private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
 if (_includePercep && { _sd in _enemySides }) then {

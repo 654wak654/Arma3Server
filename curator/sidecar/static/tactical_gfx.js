@@ -59,7 +59,7 @@
     const isWheeled = /hilux|offroad|uaz|ural|kamaz|tigr|hmmwv|m1151|m1025|m1038|m1165|m1240|m1245|m1277|mrap|datsun|lr_|truck|van|suv|pickup|lsv|jeep|dingo|fennek|rg31|maxxpro|jackal|coyote/i.test(low);
     if (cat === "UAV_SENSOR" || /uav|mq9|pchela|drone/i.test(low)) return "UAV";
     if (cat === "STATIC_MORTAR" || (!isWheeled && /mortar|2b14|m252|podnos|m82/i.test(low))) return "MORTAR";
-    if (cat === "STATIC_MG" || cat === "STATIC_AA" || (!isWheeled && /static|tripod|dshkm|kord|spg9|zu23|igla|kornet|metis|tow_tripod|mk19_tripod/i.test(low))) return "STATIC";
+    if (cat === "STATIC_MG" || cat === "STATIC_AA" || (!isWheeled && /static|tripod|dshkm|kord|spg9|zu23|igla|kornet|metis|tow_tripod|mk19_tripod|aaa_system|sam_system|ship_mrls/i.test(low))) return "STATIC";
     if (/boat|sdv|rhib|ship|zodiac|rubber/i.test(low)) return "BOAT";
     if (/plane|f35|su25|su34|a10|c130|cessna|jas39|l39|av8|gr9|vtol|mv22|an2|b737|c47|p8|fighter|cas_01/i.test(low)) return "PLANE";
     if (cat === "AIR_SENSOR" || /heli|uh1|uh60|ch47|ch53|mi8|mi17|mi24|mi35|mi6|ka5|ka6|ah1|ah6|mh6|mh47|mh60|wildcat|merlin|puma|aw159|412|huey/i.test(low)) return "HELI";
@@ -72,9 +72,15 @@
     const low = String(cls || "").toLowerCase();
     if (/uh60|mh60/.test(low)) return "UH-60";
     if (/ch47|mh47/.test(low)) return "CH-47";
+    if (/ah64|apache/.test(low)) return "AH-64";
+    if (/heli_attack_01/.test(low)) return "AH-99";
     if (/mh6|ah6|heli_light_01/.test(low)) return "MH-6";
     if (/heli_transport_01/.test(low)) return "UH-80";
     if (/uh1|huey/.test(low)) return "UH-1";
+    if (/plane_cas_01/.test(low)) return "A-164";
+    if (/plane_cas_02/.test(low)) return "To-199";
+    if (/plane_fighter_01/.test(low)) return "F/A-181";
+    if (/a10/.test(low)) return "A-10";
     if (/mi8|mi17/.test(low)) return "Mi-8";
     if (/mi24|mi35/.test(low)) return "Mi-24";
     if (/ah1/.test(low)) return "AH-1";
@@ -111,7 +117,14 @@
     })[kind] || "VEH";
   }
 
-  function drawVehicleIcon(ctx, kind, sx, sy, dirDeg, size, fillCol, strokeCol) {
+  function drawVehicleIcon(ctx, kind, sx, sy, dirDeg, size, fillCol, strokeCol, turretDirDeg) {
+    const hasTurret = turretDirDeg != null && !Number.isNaN(Number(turretDirDeg));
+    const tRelRad = hasTurret ? (((Number(turretDirDeg) - (dirDeg || 0)) * Math.PI) / 180) : 0;
+
+    if (hasTurret && (kind === "ARMOR" || kind === "ARMED_VEH" || kind === "HELI" || kind === "STATIC" || kind === "MORTAR")) {
+      drawFacingWedge(ctx, sx, sy, Number(turretDirDeg), size * 2.5, "rgba(226, 232, 240, 0.16)");
+    }
+
     ctx.save();
     ctx.translate(sx, sy);
     ctx.rotate(((dirDeg || 0) * Math.PI) / 180);
@@ -174,9 +187,11 @@
       ctx.fill();
       ctx.stroke();
     } else if (kind === "ARMOR") {
-      // Heavy tracked boxy hull + turret + cannon barrel
+      // Heavy tracked boxy hull + independent turret & cannon barrel
       ctx.fillRect(-s * 0.72, -s * 0.88, s * 1.44, s * 1.76);
       ctx.strokeRect(-s * 0.72, -s * 0.88, s * 1.44, s * 1.76);
+      ctx.save();
+      if (hasTurret) ctx.rotate(tRelRad);
       ctx.beginPath();
       ctx.arc(0, 0, s * 0.42, 0, Math.PI * 2);
       ctx.stroke();
@@ -185,19 +200,26 @@
       ctx.moveTo(0, -s * 0.42);
       ctx.lineTo(0, -s * 1.38);
       ctx.stroke();
+      ctx.restore();
     } else if (kind === "ARMED_VEH") {
-      // Boxy chassis + weapon mount pip
+      // Boxy chassis + independent weapon mount pip
       ctx.fillRect(-s * 0.58, -s * 0.82, s * 1.16, s * 1.64);
       ctx.strokeRect(-s * 0.58, -s * 0.82, s * 1.16, s * 1.64);
+      ctx.save();
+      ctx.translate(0, -s * 0.12);
+      if (hasTurret) ctx.rotate(tRelRad);
       ctx.beginPath();
-      ctx.moveTo(0, -s * 0.15);
-      ctx.lineTo(0, -s * 1.15);
+      ctx.moveTo(0, -s * 0.03);
+      ctx.lineTo(0, -s * 1.05);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(0, -s * 0.12, s * 0.24, 0, Math.PI * 2);
+      ctx.arc(0, 0, s * 0.24, 0, Math.PI * 2);
       ctx.fillStyle = "#e2e8f0";
       ctx.fill();
+      ctx.restore();
     } else if (kind === "MORTAR") {
+      ctx.save();
+      if (hasTurret) ctx.rotate(tRelRad);
       ctx.beginPath();
       ctx.arc(0, s * 0.25, s * 0.52, 0, Math.PI * 2);
       ctx.fill();
@@ -213,7 +235,10 @@
       ctx.lineTo(0, -s * 0.95);
       ctx.lineTo(s * 0.4, -s * 0.45);
       ctx.stroke();
+      ctx.restore();
     } else if (kind === "STATIC") {
+      ctx.save();
+      if (hasTurret) ctx.rotate(tRelRad);
       ctx.beginPath();
       ctx.moveTo(0, -s * 0.95);
       ctx.lineTo(0, s * 0.2);
@@ -226,6 +251,7 @@
       ctx.arc(0, s * 0.1, s * 0.3, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
+      ctx.restore();
     } else if (kind === "BOAT") {
       ctx.beginPath();
       ctx.moveTo(0, -s * 1.05);
@@ -262,7 +288,7 @@
       if (e.vid) {
         let g = vehById.get(e.vid);
         if (!g) {
-          g = { vehCls: e.vh, vehId: e.vid, x: e.x, y: e.y, dir: e.dir, vd: e.vd || 0, vf: e.vf ?? 1, crew: [] };
+          g = { vehCls: e.vh, vehId: e.vid, x: e.x, y: e.y, dir: e.dir, tdir: e.tdir ?? null, vd: e.vd || 0, vf: e.vf ?? 1, crew: [] };
           vehById.set(e.vid, g);
         }
         g.crew.push(e);
@@ -276,7 +302,7 @@
           }
         }
         if (!matched) {
-          matched = { vehCls: e.vh, vehId: "", x: e.x, y: e.y, dir: e.dir, vd: e.vd || 0, vf: e.vf ?? 1, crew: [] };
+          matched = { vehCls: e.vh, vehId: "", x: e.x, y: e.y, dir: e.dir, tdir: e.tdir ?? null, vd: e.vd || 0, vf: e.vf ?? 1, crew: [] };
           legacyVehs.push(matched);
         }
         matched.crew.push(e);
@@ -291,6 +317,10 @@
       if (g.dir == null) {
         const dEntry = g.crew.find((c) => c.dir != null);
         g.dir = dEntry ? dEntry.dir : 0;
+      }
+      if (g.tdir == null) {
+        const tdEntry = g.crew.find((c) => c.tdir != null);
+        g.tdir = tdEntry ? tdEntry.tdir : null;
       }
       return g;
     });
@@ -341,10 +371,31 @@
     ctx.restore();
   }
 
-  function drawEnemySoldier(ctx, sx, sy, dirDeg, st, role, fillCol, scale, presenterMode) {
+  function drawFriendlyBox(ctx, sx, sy, r, fillCol, combatRing) {
+    const hw = r * 1.15;
+    const hh = r * 0.78;
+    ctx.save();
+    ctx.fillStyle = fillCol;
+    ctx.fillRect(sx - hw, sy - hh, hw * 2, hh * 2);
+    ctx.strokeStyle = "rgba(226, 232, 240, 0.48)";
+    ctx.lineWidth = 0.9;
+    ctx.beginPath();
+    ctx.moveTo(sx - hw, sy - hh); ctx.lineTo(sx + hw, sy + hh);
+    ctx.moveTo(sx + hw, sy - hh); ctx.lineTo(sx - hw, sy + hh);
+    ctx.stroke();
+    ctx.strokeStyle = combatRing ? "#fde047" : "rgba(15, 23, 34, 0.9)";
+    ctx.lineWidth = combatRing ? 1.8 : 1.2;
+    ctx.strokeRect(sx - hw, sy - hh, hw * 2, hh * 2);
+    ctx.restore();
+  }
+
+  function drawEnemySoldier(ctx, sx, sy, dirDeg, st, role, fillCol, scale, presenterMode, opts) {
+    const o = opts || {};
+    const wedgeRgb = o.wedgeRgb || "239, 68, 68";
+    const wedgeAlpha = o.isLightMap ? 0.30 : 0.22;
     const r = presenterMode ? 4.8 : 4.0;
     if (st === 0 && dirDeg != null) {
-      drawFacingWedge(ctx, sx, sy, dirDeg, presenterMode ? 18 : 14, "rgba(239, 68, 68, 0.22)");
+      drawFacingWedge(ctx, sx, sy, dirDeg, presenterMode ? 18 : 14, `rgba(${wedgeRgb}, ${wedgeAlpha})`);
     }
     ctx.save();
     ctx.translate(sx, sy);
@@ -368,11 +419,69 @@
         ctx.save();
         ctx.font = "bold 9px 'IBM Plex Mono', monospace";
         ctx.textAlign = "center";
-        ctx.fillStyle = role === "L" ? "#fde047" : "#fecaca";
+        ctx.lineJoin = "round";
+        ctx.strokeStyle = "rgba(8, 13, 20, 0.90)";
+        ctx.lineWidth = 2.6;
+        ctx.strokeText(tag, sx, sy - r - 3);
+        ctx.fillStyle = role === "L" ? "#fde047" : (o.tagColor || "#fecaca");
         ctx.fillText(tag, sx, sy - r - 3);
         ctx.restore();
       }
     }
+  }
+
+  function drawSquadUnits(ctx, units, fallbackSx, fallbackSy, col, side, worldToScreen, scale, opts) {
+    const o = opts || {};
+    const presenterMode = Boolean(o.presenterMode);
+    const isLightMap = Boolean(o.isLightMap);
+    const isWest = side === "WEST";
+    const isEast = side === "EAST";
+    const wedgeRgb = isWest ? "59, 130, 246" : isEast ? "239, 68, 68" : "249, 115, 22";
+    const tagColor = isWest ? "#bfdbfe" : isEast ? "#fecaca" : "#fed7aa";
+    const tetherCol = isWest
+      ? (isLightMap ? "rgba(29, 78, 216, 0.90)" : "rgba(96, 165, 250, 0.78)")
+      : isEast
+        ? (isLightMap ? "rgba(220, 38, 38, 0.90)" : "rgba(248, 113, 113, 0.78)")
+        : (isLightMap ? "rgba(217, 119, 6, 0.92)" : "rgba(251, 146, 60, 0.80)");
+
+    const ldrU = units.find((u) => u && u[4] === "L");
+    const [lx, ly] = ldrU ? worldToScreen(ldrU[0], ldrU[1]) : [fallbackSx, fallbackSy];
+
+    // High-contrast two-pass dashed tether lines (dark backing + faction foreground) so lines stay crisp on any map
+    const segs = [];
+    for (const u of units) {
+      if (!u || u.length < 2) continue;
+      const [ux, uy] = worldToScreen(u[0], u[1]);
+      if (Math.hypot(ux - lx, uy - ly) > 1.5) segs.push([ux, uy]);
+    }
+    if (segs.length > 0) {
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = isLightMap ? "rgba(15, 23, 34, 0.52)" : "rgba(8, 13, 20, 0.58)";
+      ctx.lineWidth = presenterMode ? 2.8 : 2.3;
+      ctx.beginPath();
+      for (const [ux, uy] of segs) { ctx.moveTo(lx, ly); ctx.lineTo(ux, uy); }
+      ctx.stroke();
+
+      ctx.strokeStyle = tetherCol;
+      ctx.lineWidth = presenterMode ? 1.6 : 1.25;
+      ctx.beginPath();
+      for (const [ux, uy] of segs) { ctx.moveTo(lx, ly); ctx.lineTo(ux, uy); }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    for (const u of units) {
+      if (!u || u.length < 2) continue;
+      const [ux, uy] = worldToScreen(u[0], u[1]);
+      drawEnemySoldier(ctx, ux, uy, u[2], u[3] || 0, u[4] || "", col, scale, presenterMode, {
+        wedgeRgb,
+        tagColor,
+        isLightMap,
+      });
+    }
+    return [lx, ly];
   }
 
   function normalizeMarker(m) {
@@ -535,39 +644,90 @@
     ctx.restore();
   }
 
+  function normalizeOrdnanceKind(ord) {
+    const rawK = String((ord && (ord.k || ord.kind)) || "smoke").toLowerCase();
+    const cls = String((ord && ord.cls) || "");
+    if (rawK === "smoke" && cls) {
+      if (/chemlight|handflare/i.test(cls)) return "flare";
+      if (/m84|cts9|m14|incinerate/i.test(cls)) return "grenade";
+    }
+    if (rawK === "mortar" && cls) {
+      if (/smoke_/i.test(cls)) return "smoke";
+      if (!/(?:^|[^0-9])(?:60|81|82|122|152|155|230)mm|mortar|amos|arty|howitzer|2b14|m252|podnos/i.test(cls)) {
+        if (/(?:^|[^0-9])(?:20|25|30|35|40)mm|gatling|gau8|autocannon/i.test(cls)) return "cannon";
+        if (/bomb|gbu|mk82|fab|kab|cluster/i.test(cls)) return "bomb";
+        if (/rocket|missile|hydra|agm|aam|dar|dagr|skyfire|scalpel|hellfire/i.test(cls)) return "rocket";
+        if (/(?:^|[^0-9])(?:73|90|100|105|120|125)mm|apfsds|heat|sabot|m829|m830|sh_/i.test(cls)) return "shell";
+      }
+    }
+    return rawK;
+  }
+
+  function ordnanceLabel(k, ord) {
+    const cls = String((ord && ord.cls) || "");
+    if (k === "cannon") return (ord && ord.air) || /gatling|cas|plane/i.test(cls) ? "CAS GUN" : "CANNON";
+    if (k === "shell") return "SHELL";
+    if (k === "bomb") return "BOMB";
+    if (k === "mortar") return "MORTAR";
+    if (k === "grenade" && /m84|cts9|flash|stun/i.test(cls)) return "FLASH";
+    if (k === "rocket") {
+      if (/_aa(?:_|\b)|titan_aa|igla|stinger|strela|aim9|r73|aam/i.test(cls)) return "AA";
+      if (/missile|agm|scalpel|macer|hellfire|tow|kornet|metis|titan/i.test(cls)) return "MISSILE";
+      if ((ord && ord.air) || /rocket_0|hydra|dar|dagr|skyfire|s5|s8|ub32/i.test(cls)) return "ROCKET";
+      return "AT/RPG";
+    }
+    return k.toUpperCase();
+  }
+
+  function drawOrdHaloText(ctx, txt, x, y, fillStyle, font) {
+    ctx.font = font || "bold 10px 'IBM Plex Mono', monospace";
+    ctx.textAlign = "center";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "rgba(8, 13, 20, 0.90)";
+    ctx.lineWidth = 3;
+    ctx.strokeText(txt, x, y);
+    ctx.fillStyle = fillStyle;
+    ctx.fillText(txt, x, y);
+  }
+
   function drawOrdnanceFx(ctx, ord, ageS, worldToScreen, scale) {
     if (!ord || !ord.pos || ord.pos.length < 2 || ageS < 0) return;
-    const k = ord.k || ord.kind || "smoke";
+    const k = normalizeOrdnanceKind(ord);
     const [sx, sy] = worldToScreen(ord.pos[0], ord.pos[1]);
     const rgb = ORD_RGB[ord.col || "white"] || ORD_RGB.white;
+    const endPos = Array.isArray(ord.endPos) && ord.endPos.length >= 2
+      ? ord.endPos
+      : (Array.isArray(ord.end_pos) && ord.end_pos.length >= 2 ? ord.end_pos : null);
+    const impactT = ord.impactT != null ? Number(ord.impactT) : (ord.impact_t != null ? Number(ord.impact_t) : null);
+    const flightS = (endPos && impactT != null && ord.t != null && impactT >= Number(ord.t))
+      ? Math.max(0.2, impactT - Number(ord.t))
+      : null;
 
     ctx.save();
     if (k === "smoke" && ageS <= 52) {
+      // Static real-world smoke cloud (~13m radius on terrain, matching Arma M18 smoke relative to buildings)
       const fade = ageS < 3 ? (ageS / 3) : Math.max(0, 1 - (ageS - 3) / 49);
-      const baseR = Math.max(10, Math.min(44, (14 + ageS * 0.45) * Math.max(0.35, scale * 3.5)));
+      const baseR = Math.max(2.5, 13 * scale);
       const puffs = [[0, 0, 1], [0.42, -0.25, 0.72], [-0.38, 0.22, 0.75], [0.18, 0.38, 0.65]];
       for (const [ox, oy, rm] of puffs) {
         ctx.beginPath();
         ctx.arc(sx + ox * baseR, sy + oy * baseR, baseR * rm, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${rgb}, ${(0.28 * fade).toFixed(3)})`;
+        ctx.fillStyle = `rgba(${rgb}, ${(0.30 * fade).toFixed(3)})`;
         ctx.fill();
       }
-      ctx.strokeStyle = `rgba(${rgb}, ${(0.65 * fade).toFixed(3)})`;
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = `rgba(${rgb}, ${(0.72 * fade).toFixed(3)})`;
+      ctx.lineWidth = Math.max(0.8, Math.min(1.4, baseR * 0.12));
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.arc(sx, sy, baseR * 0.9, 0, Math.PI * 2);
       ctx.stroke();
-      if (ageS < 18) {
+      if (ageS < 18 && scale >= 0.14) {
         ctx.setLineDash([]);
-        ctx.font = "600 9px 'IBM Plex Mono', monospace";
-        ctx.textAlign = "center";
-        ctx.fillStyle = `rgba(${rgb}, ${(0.95 * fade).toFixed(3)})`;
-        ctx.fillText(`SMOKE (${ord.col || "white"})`, sx, sy - baseR - 3);
+        drawOrdHaloText(ctx, `SMOKE (${ord.col || "white"})`, sx, sy - baseR - 4, `rgba(${rgb}, ${(0.95 * fade).toFixed(3)})`, "600 9px 'IBM Plex Mono', monospace");
       }
     } else if (k === "flare" && ageS <= 38) {
       const fade = Math.max(0, 1 - ageS / 38);
-      const rad = Math.max(16, Math.min(54, 85 * scale));
+      const rad = Math.max(12, Math.min(54, 65 * scale));
       const grad = ctx.createRadialGradient(sx, sy, 2, sx, sy, rad);
       grad.addColorStop(0, `rgba(${rgb}, ${(0.7 * fade).toFixed(3)})`);
       grad.addColorStop(1, `rgba(${rgb}, 0)`);
@@ -575,42 +735,135 @@
       ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = `rgba(255, 255, 255, ${(0.95 * fade).toFixed(3)})`;
       ctx.beginPath(); ctx.arc(sx, sy, 3.2, 0, Math.PI * 2); ctx.fill();
-    } else if (k === "rocket" && ageS <= 10) {
-      const fade = Math.max(0, 1 - ageS / 10);
-      const radAng = (((ord.dir || 0) - 90) * Math.PI) / 180;
-      const len = 26 + ageS * 4;
-      const ex = sx + Math.cos(radAng) * len;
-      const ey = sy + Math.sin(radAng) * len;
-      ctx.strokeStyle = `rgba(249, 115, 22, ${fade.toFixed(3)})`;
-      ctx.lineWidth = 2.4;
-      ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
-      ctx.fillStyle = `rgba(253, 224, 71, ${fade.toFixed(3)})`;
-      ctx.beginPath(); ctx.arc(ex, ey, 3.2, 0, Math.PI * 2); ctx.fill();
-      if (ageS < 5) {
-        ctx.font = "bold 10px 'IBM Plex Mono', monospace";
-        ctx.textAlign = "center";
-        ctx.fillText("AT/RPG", ex, ey - 7);
+    } else if (k === "rocket" || k === "shell" || k === "cannon") {
+      const maxAge = Math.max(k === "cannon" ? 7 : 10, (flightS || 0) + 7);
+      if (ageS <= maxAge) {
+        const lbl = ordnanceLabel(k, ord);
+        const lineRgb = k === "cannon" ? "251, 191, 36" : k === "shell" ? "250, 204, 21" : "249, 115, 22";
+        const tipCol = k === "cannon" ? "#fef08a" : k === "shell" ? "#fef9c3" : "#fde047";
+        const postImpact = flightS != null ? Math.max(0, ageS - flightS) : ageS;
+        const fade = flightS != null
+          ? (ageS < flightS ? 1 : Math.max(0, 1 - postImpact / 7))
+          : Math.max(0, 1 - ageS / maxAge);
+
+        let ex, ey;
+        if (endPos) {
+          const [tx, ty] = worldToScreen(endPos[0], endPos[1]);
+          const prog = flightS != null ? Math.min(1, ageS / flightS) : 1;
+          ex = sx + (tx - sx) * prog;
+          ey = sy + (ty - sy) * prog;
+        } else {
+          const radAng = (((ord.dir || 0) - 90) * Math.PI) / 180;
+          const len = (k === "cannon" ? 42 : 28) + ageS * 4;
+          ex = sx + Math.cos(radAng) * len;
+          ey = sy + Math.sin(radAng) * len;
+        }
+
+        ctx.strokeStyle = `rgba(${lineRgb}, ${fade.toFixed(3)})`;
+        ctx.lineWidth = k === "cannon" ? 2.2 : k === "shell" ? 2.0 : 2.4;
+        if (k === "cannon") ctx.setLineDash([7, 4]);
+        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ex, ey); ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (endPos && (flightS == null || ageS >= flightS)) {
+          const impR = 4 + Math.min(20, postImpact * 3.2);
+          ctx.strokeStyle = `rgba(${lineRgb}, ${(fade * 0.9).toFixed(3)})`;
+          ctx.fillStyle = `rgba(${lineRgb}, ${(fade * 0.22).toFixed(3)})`;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath(); ctx.arc(ex, ey, impR, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        } else {
+          ctx.fillStyle = tipCol;
+          ctx.globalAlpha = fade;
+          ctx.beginPath(); ctx.arc(ex, ey, 3.0, 0, Math.PI * 2); ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        if ((flightS != null ? postImpact : ageS) < 5) {
+          drawOrdHaloText(ctx, lbl, ex, ey - 8, tipCol);
+        }
       }
-    } else if (k === "mortar" && ageS <= 14) {
-      const fade = Math.max(0, 1 - ageS / 14);
-      const r = 8 + ageS * 2.2;
-      ctx.strokeStyle = `rgba(250, 204, 21, ${fade.toFixed(3)})`;
-      ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.stroke();
-      ctx.beginPath(); ctx.arc(sx, sy, r * 0.55, 0, Math.PI * 2); ctx.stroke();
-      if (ageS < 6) {
-        ctx.fillStyle = `rgba(254, 240, 138, ${fade.toFixed(3)})`;
-        ctx.font = "bold 10px 'IBM Plex Mono', monospace";
-        ctx.textAlign = "center";
-        ctx.fillText("MORTAR", sx, sy - r - 4);
+    } else if (k === "bomb") {
+      const maxAge = Math.max(14, (flightS || 0) + 12);
+      if (ageS <= maxAge) {
+        const postImpact = flightS != null ? Math.max(0, ageS - flightS) : ageS;
+        const fade = flightS != null
+          ? (ageS < flightS ? 1 : Math.max(0, 1 - postImpact / 12))
+          : Math.max(0, 1 - ageS / maxAge);
+        let bx = sx, by = sy;
+        if (endPos) {
+          const [tx, ty] = worldToScreen(endPos[0], endPos[1]);
+          ctx.strokeStyle = `rgba(251, 146, 60, ${(fade * 0.55).toFixed(3)})`;
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tx, ty); ctx.stroke();
+          ctx.setLineDash([]);
+          const prog = flightS != null ? Math.min(1, ageS / flightS) : 1;
+          bx = sx + (tx - sx) * prog;
+          by = sy + (ty - sy) * prog;
+        }
+        if (!endPos || flightS == null || ageS >= flightS) {
+          const r = 9 + Math.min(34, postImpact * 3.0);
+          ctx.strokeStyle = `rgba(249, 115, 22, ${fade.toFixed(3)})`;
+          ctx.fillStyle = `rgba(249, 115, 22, ${(0.24 * fade).toFixed(3)})`;
+          ctx.lineWidth = 2.2;
+          ctx.beginPath(); ctx.arc(bx, by, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          if (postImpact < 7) drawOrdHaloText(ctx, "BOMB", bx, by - r - 4, "#fdba74");
+        } else {
+          ctx.fillStyle = "#fdba74";
+          ctx.beginPath(); ctx.arc(bx, by, 3.5, 0, Math.PI * 2); ctx.fill();
+          drawOrdHaloText(ctx, "BOMB", bx, by - 7, "#fdba74");
+        }
+      }
+    } else if (k === "mortar") {
+      const maxAge = Math.max(14, (flightS || 0) + 12);
+      if (ageS <= maxAge) {
+        const postImpact = flightS != null ? Math.max(0, ageS - flightS) : ageS;
+        const fade = flightS != null
+          ? (ageS < flightS ? 1 : Math.max(0, 1 - postImpact / 12))
+          : Math.max(0, 1 - ageS / maxAge);
+        let mx = sx, my = sy;
+        if (endPos) {
+          const [tx, ty] = worldToScreen(endPos[0], endPos[1]);
+          ctx.strokeStyle = `rgba(250, 204, 21, ${(fade * 0.48).toFixed(3)})`;
+          ctx.lineWidth = 1.4;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tx, ty); ctx.stroke();
+          ctx.setLineDash([]);
+          if (ageS < 3) {
+            ctx.strokeStyle = `rgba(250, 204, 21, ${(1 - ageS / 3).toFixed(3)})`;
+            ctx.lineWidth = 1.6;
+            ctx.beginPath(); ctx.arc(sx, sy, 4 + ageS * 2.5, 0, Math.PI * 2); ctx.stroke();
+          }
+          const prog = flightS != null ? Math.min(1, ageS / flightS) : 1;
+          mx = sx + (tx - sx) * prog;
+          my = sy + (ty - sy) * prog;
+        }
+        if (!endPos || flightS == null || ageS >= flightS) {
+          const r = 8 + Math.min(30, postImpact * 2.2);
+          ctx.strokeStyle = `rgba(250, 204, 21, ${fade.toFixed(3)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath(); ctx.arc(mx, my, r, 0, Math.PI * 2); ctx.stroke();
+          ctx.beginPath(); ctx.arc(mx, my, r * 0.55, 0, Math.PI * 2); ctx.stroke();
+          if (postImpact < 6) {
+            drawOrdHaloText(ctx, "MORTAR", mx, my - r - 4, `rgba(254, 240, 138, ${fade.toFixed(3)})`);
+          }
+        } else {
+          ctx.fillStyle = "#fde047";
+          ctx.beginPath(); ctx.arc(mx, my, 3.2, 0, Math.PI * 2); ctx.fill();
+          drawOrdHaloText(ctx, "MORTAR", mx, my - 7, "#fef08a");
+        }
       }
     } else if (k === "grenade" && ageS <= 8) {
       const fade = Math.max(0, 1 - ageS / 8);
       const r = 5 + ageS * 2.5;
-      ctx.strokeStyle = `rgba(251, 146, 60, ${fade.toFixed(3)})`;
-      ctx.fillStyle = `rgba(251, 146, 60, ${(0.25 * fade).toFixed(3)})`;
+      const isFlash = ordnanceLabel(k, ord) === "FLASH";
+      const gRgb = isFlash ? "224, 242, 254" : "251, 146, 60";
+      ctx.strokeStyle = `rgba(${gRgb}, ${fade.toFixed(3)})`;
+      ctx.fillStyle = `rgba(${gRgb}, ${(0.25 * fade).toFixed(3)})`;
       ctx.lineWidth = 1.8;
       ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      if (isFlash && ageS < 4 && scale >= 0.14) {
+        drawOrdHaloText(ctx, "FLASH", sx, sy - r - 4, `rgba(224, 242, 254, ${fade.toFixed(3)})`, "600 9px 'IBM Plex Mono', monospace");
+      }
     }
     ctx.restore();
   }
@@ -1129,7 +1382,7 @@
     ctx.restore();
   }
 
-  root.MCoTacticalGfx = {
+  const api = {
     TEAM_STYLES,
     teamStyle,
     classifyVehicle,
@@ -1139,13 +1392,21 @@
     drawFacingWedge,
     drawSuppressionHalo,
     drawEnemyDiamond,
+    drawFriendlyBox,
     drawEnemySoldier,
+    drawSquadUnits,
     normalizeMarker,
     drawMapMarker,
+    normalizeOrdnanceKind,
+    ordnanceLabel,
     drawOrdnanceFx,
     drawScaleBar,
     drawRulerAndLosProfile,
     createTileManager,
     drawGridOverlay,
   };
+  root.MCoTacticalGfx = api;
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = api;
+  }
 })(typeof window !== "undefined" ? window : globalThis);

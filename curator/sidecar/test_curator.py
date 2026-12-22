@@ -1858,6 +1858,238 @@ class TestCuratorRemediation(unittest.TestCase):
             rec.close()
             self.assertEqual(len(p_ren.read_text(encoding="utf-8").splitlines()), 3)
 
+    def test_26_friendly_blufor_ai_slice_m_ord_impact_and_uid(self) -> None:
+        """Verify non-player WEST AI tracking + FOW isolation, slice_m kinematics, ord_impact linking, exact u_id matching, and shot dir."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=202, mode="AUTO")
+        pipe.reset_for_epoch("ep_blu20", world="Altis", seed=202)
+
+        pipe.step(
+            {
+                "k": "scan_meta",
+                "t": 100.0,
+                "ep": "ep_blu20",
+                "resync": False,
+                "world": "Altis",
+                "worldSize": 30720,
+                "mission": "CO33_MCo_Base",
+                "opName": "BluAI20",
+                "run_id": 20,
+                "has_mco_op": True,
+                "base_pos": [20793, 7249],
+                "lambs_radio_disabled": False,
+                "lambs_share_range": 60,
+                "lambs_radio_shout": 60,
+                "meta": {"epoch": "ep_blu20", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+                "markers": [],
+                "tasks": [],
+            },
+            llm,
+        )
+        pipe.step(
+            {
+                "k": "scan_groups",
+                "t": 101.0,
+                "ep": "ep_blu20",
+                "g": [
+                    {
+                        "gid": 1,
+                        "sd": "GUER",
+                        "fac": "IND_G_F",
+                        "fcoef": 0.85,
+                        "n": 3,
+                        "p": [8620, 18260, 180],
+                        "lk": False,
+                        "vc": "",
+                        "lrp": True,
+                        "srr": True,
+                        "vr": False,
+                        "ldr": "I_G_Soldier_SL_F",
+                        "lt": "",
+                        "wp": 1,
+                        "u": [
+                            [8620, 18260, 90, 0, "L", 101],
+                            [8621, 18260, 90, 0, "A", 102],
+                            [8621, 18260, 90, 0, "", 103],
+                        ],
+                    },
+                    {
+                        "gid": 2,
+                        "sd": "CIV",
+                        "fac": "CIV_F",
+                        "fcoef": 1.0,
+                        "n": 2,
+                        "p": [8640, 18250, 180],
+                        "lk": False,
+                        "vc": "",
+                        "lrp": False,
+                        "srr": False,
+                        "vr": False,
+                        "ldr": "C_man_1",
+                        "lt": "",
+                        "wp": 1,
+                    },
+                    {
+                        "gid": 50,
+                        "sd": "WEST",
+                        "fac": "BLU_F",
+                        "fcoef": 1.0,
+                        "n": 4,
+                        "p": [9200, 18300, 160],
+                        "dir": 270,
+                        "tdir": 285,
+                        "lk": True,
+                        "vc": "B_MBT_01_cannon_F",
+                        "lrp": True,
+                        "srr": True,
+                        "vr": True,
+                        "ldr": "B_crew_F",
+                        "lt": "",
+                        "wp": 1,
+                    },
+                ],
+            },
+            llm,
+        )
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_blu20", "resync": False}, llm)
+        pipe.step(
+            {
+                "k": "slice_a",
+                "t": 104.0,
+                "ep": "ep_blu20",
+                "p": [{"uid": "p1", "n": "Ozan", "p": [9300, 18350, 160], "dir": 180, "tdir": 210, "vh": "B_MRAP_01_F", "vid": "2:9", "a": True}],
+                "spec": [],
+                "fobs": [],
+                "rps": [],
+            },
+            llm,
+        )
+
+        # 1. Non-player WEST AI group tracked in wm + UI state, strictly isolated from sites, C2, Hat A, and ZEUS_YIELD
+        self.assertIn(50, pipe.wm.groups)
+        g50 = pipe.wm.groups[50]
+        self.assertEqual(g50.role, "FRIENDLY")
+        self.assertEqual(g50.radio_tier, "NONE")
+        self.assertEqual(g50.site_id, "")
+        self.assertEqual(g50.turret_dir, 285)
+        self.assertNotIn(50, pipe.picture.groups)
+        self.assertFalse(any(50 in s.gids for s in pipe.wm.sites.values()))
+        ui = pipe.ui_snapshot(health={})
+        ui_g50 = next((g for g in ui["groups"] if g["gid"] == 50), None)
+        self.assertIsNotNone(ui_g50)
+        assert ui_g50 is not None
+        self.assertEqual(ui_g50["side"], "WEST")
+        self.assertEqual(ui_g50["role"], "FRIENDLY")
+        self.assertEqual(ui_g50["tdir"], 285)
+
+        # 2. Metamorphic FOW isolation: Hat A prompt MUST NOT change when WEST AI moves or CAS jet spawns via slice_m
+        hat_a_before = json.dumps(pipe.build_hat_a_payload(llm), sort_keys=True)
+        pipe.step(
+            {
+                "k": "slice_m",
+                "t": 104.0,
+                "ep": "ep_blu20",
+                "g": [
+                    {"gid": 50, "sd": "WEST", "fac": "BLU_F", "n": 4, "p": [9160, 18310, 160], "dir": 265, "tdir": 295, "v": [-20, 5], "vc": "B_MBT_01_cannon_F", "b": "COMBAT"},
+                    {"gid": 51, "sd": "WEST", "fac": "BLU_F", "orig": "zeus", "n": 1, "p": [7000, 18000, 450], "dir": 85, "v": [140, 12], "vc": "B_Plane_CAS_01_dynamicLoadout_F", "b": "COMBAT"},
+                ],
+                "p": [{"uid": "p1", "n": "Ozan", "p": [9280, 18355, 160], "dir": 175, "tdir": 225, "vh": "B_MRAP_01_F", "vid": "2:9"}],
+            },
+            llm,
+        )
+        hat_a_after = json.dumps(pipe.build_hat_a_payload(llm), sort_keys=True)
+        self.assertEqual(hat_a_before, hat_a_after)
+        self.assertIn(51, pipe.wm.groups)
+        self.assertEqual(pipe.wm.groups[51].role, "FRIENDLY")
+        self.assertEqual(pipe.wm.groups[50].turret_dir, 295.0)
+        self.assertEqual(pipe.wm.players["p1"].turret_dir, 225.0)
+
+        # Zeus placing/editing a WEST AI group must NOT trigger ZEUS_YIELD
+        pipe.wm.last_zeus_edit_time = -999.0
+        pipe.step(
+            {
+                "k": "events",
+                "t": 107.0,
+                "ep": "ep_blu20",
+                "ev": [{"t": 107.0, "e": "zeus_edit", "d": {"act": "object_placed", "cls": "B_Plane_CAS_01_dynamicLoadout_F", "pos": [7000, 18000, 450], "gid": 51, "side": "WEST"}}],
+            },
+            llm,
+        )
+        self.assertFalse(pipe.fsm.is_zeus_yielding())
+
+        # 3. CAS gun ordnance + ord_impact links end_pos/impact_t and wakes Hat B near civilians
+        pipe.step(
+            {
+                "k": "events",
+                "t": 108.0,
+                "ep": "ep_blu20",
+                "ev": [
+                    {"t": 108.0, "e": "ordnance", "d": {"oid": 42, "k": "cannon", "air": True, "cls": "ACE_Gatling_30mm_Sub_CM51", "side": "WEST", "player": False, "gid": 51, "by": "G51", "dir": 85, "pos": [7600, 18100, 320]}},
+                ],
+            },
+            llm,
+        )
+        res_imp = pipe.step(
+            {
+                "k": "events",
+                "t": 110.2,
+                "ep": "ep_blu20",
+                "ev": [{"t": 110.2, "e": "ord_impact", "d": {"oid": 42, "pos": [8635, 18255, 180]}}],
+            },
+            llm,
+        )
+        ord42 = next((o for o in pipe.wm.recent_ordnance if o.get("oid") == 42), None)
+        self.assertIsNotNone(ord42)
+        assert ord42 is not None
+        self.assertEqual(ord42["end_pos"], [8635, 18255, 180])
+        self.assertAlmostEqual(ord42["impact_t"], 110.2)
+        self.assertTrue(res_imp["wake_b"])
+
+        # 4. Exact u_id pruning & captive state on overlapping unit positions + player shot dir update
+        pipe.step(
+            {
+                "k": "events",
+                "t": 112.0,
+                "ep": "ep_blu20",
+                "ev": [
+                    {"t": 111.0, "e": "unit_killed", "d": {"gid": 1, "side": "GUER", "player": False, "u_id": 103, "pos": [8621, 18260, 180]}},
+                    {"t": 111.5, "e": "ace_captive", "d": {"gid": 1, "state": True, "u_id": 102, "pos": [8621, 18260, 180]}},
+                    {"t": 111.8, "e": "shot", "d": {"player": True, "uid": "p1", "name": "Ozan", "side": "WEST", "pos": [9275, 18356, 160], "dir": 300}},
+                ],
+            },
+            llm,
+        )
+        rem_uids = [u[5] for u in pipe.wm.groups[1].units]
+        self.assertEqual(rem_uids, [101, 102])
+        self.assertEqual(pipe.wm.groups[1].units[1][3], 2)
+        self.assertEqual(pipe.wm.players["p1"].turret_dir, 300.0)
+
+        # 5. slice_m n=0 despawn tombstone marks CAS jet dead immediately; dismount clears stale units & turret_dir
+        pipe.step({"k": "slice_m", "t": 114.0, "ep": "ep_blu20", "g": [{"gid": 51, "n": 0}], "p": []}, llm)
+        self.assertEqual(pipe.wm.groups[51].count, 0)
+        self.assertEqual(pipe.wm.groups[51].combat_effective, 0)
+        self.assertTrue(pipe.wm.groups[51].locked)
+        # slice_m must preserve vk-derived veh_cat when veh_cls is unchanged and not in modpack.json
+        pipe.wm.groups[50].veh_cls = "Custom_Unknown_Tank_F"
+        pipe.wm.groups[50].veh_cat = "ARMORED_LR"
+        pipe.wm.groups[50].veh_id = "2:50"
+        pipe.step({"k": "slice_m", "t": 115.0, "ep": "ep_blu20", "g": [{"gid": 50, "sd": "WEST", "fac": "BLU_F", "n": 4, "p": [9120, 18315, 160], "dir": 265, "tdir": 280, "vc": "Custom_Unknown_Tank_F", "vid": "2:50", "v": [-10, 0]}], "p": []}, llm)
+        self.assertEqual(pipe.wm.groups[50].veh_cat, "ARMORED_LR")
+        # Zeus deleting a vehicle clears veh_id & turret_dir immediately
+        pipe.step({"k": "events", "t": 115.5, "ep": "ep_blu20", "ev": [{"t": 115.5, "e": "zeus_edit", "d": {"act": "object_deleted", "cls": "Custom_Unknown_Tank_F", "pos": [9120, 18315, 160], "gid": 50, "side": "WEST"}}]}, llm)
+        self.assertEqual(pipe.wm.groups[50].veh_cls, "")
+        self.assertEqual(pipe.wm.groups[50].veh_id, "")
+        self.assertIsNone(pipe.wm.groups[50].turret_dir)
+        pipe.wm.groups[50].veh_cls = "B_MBT_01_cannon_F"
+        pipe.wm.groups[50].veh_id = "2:50"
+        pipe.wm.groups[50].units = [[9200, 18300, 270, 0, "L", 501]]
+        pipe.step({"k": "slice_m", "t": 116.0, "ep": "ep_blu20", "g": [{"gid": 50, "sd": "WEST", "fac": "BLU_F", "n": 4, "p": [9100, 18320, 160], "dir": 265, "vc": "", "v": [0, 0]}], "p": []}, llm)
+        self.assertEqual(pipe.wm.groups[50].units, [])
+        self.assertIsNone(pipe.wm.groups[50].turret_dir)
+        self.assertEqual(pipe.wm.groups[50].veh_id, "")
+        pipe.step({"k": "events", "t": 117.0, "ep": "ep_blu20", "ev": [{"t": 117.0, "e": "player_veh", "d": {"uid": "p1", "name": "Ozan", "in": False, "pos": [9275, 18356, 160], "dir": 90}}]}, llm)
+        self.assertIsNone(pipe.wm.players["p1"].turret_dir)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

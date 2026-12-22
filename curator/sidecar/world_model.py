@@ -96,6 +96,7 @@ class PlayerState:
     group_id: str = ""
     team: str = "MAIN"
     direction: int = 0
+    turret_dir: int | None = None
     spectator: bool = False
 
 
@@ -114,6 +115,7 @@ class GroupState:
     captives: int = 0
     pos: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     direction: int = 0
+    turret_dir: int | None = None
     units: list[list[Any]] = field(default_factory=list)
     behaviour: str = "AWARE"
     locked: bool = False
@@ -121,6 +123,7 @@ class GroupState:
     lambs_task: str = ""
     veh_cls: str = ""
     veh_cat: str = ""
+    veh_id: str = ""
     has_lr_pack: bool = False
     has_sr_radio: bool | None = None
     has_veh_radio: bool = False
@@ -303,9 +306,20 @@ class WorldModel:
         return [x, y, float(pos[2])] if len(pos) > 2 else [x, y]
 
     @staticmethod
-    def _prune_group_unit(units: list[list[Any]], pos: list[float] | None, target_count: int, max_dist: float = 25.0) -> None:
+    def _prune_group_unit(
+        units: list[list[Any]],
+        pos: list[float] | None,
+        target_count: int,
+        max_dist: float = 25.0,
+        unit_id: int | None = None,
+    ) -> None:
         if not units:
             return
+        if unit_id is not None and unit_id >= 0:
+            for i, u in enumerate(units):
+                if isinstance(u, list) and len(u) >= 6 and u[5] == unit_id:
+                    units.pop(i)
+                    return
         if pos is not None:
             best_i = -1
             best_d = 1e9
@@ -322,8 +336,22 @@ class WorldModel:
             units.pop()
 
     @staticmethod
-    def _set_group_unit_state(units: list[list[Any]], pos: list[float] | None, state: int, max_dist: float = 25.0) -> None:
-        if not units or pos is None:
+    def _set_group_unit_state(
+        units: list[list[Any]],
+        pos: list[float] | None,
+        state: int,
+        max_dist: float = 25.0,
+        unit_id: int | None = None,
+    ) -> None:
+        if not units:
+            return
+        if unit_id is not None and unit_id >= 0:
+            for i, u in enumerate(units):
+                if isinstance(u, list) and len(u) >= 6 and u[5] == unit_id:
+                    units[i] = list(units[i])
+                    units[i][3] = state
+                    return
+        if pos is None:
             return
         best_i = -1
         best_d = max_dist
@@ -344,6 +372,7 @@ class WorldModel:
         pos: list[float] | None,
         et: float,
         direction: int | None = None,
+        turret_dir: int | None = None,
     ) -> None:
         if pos is None:
             return
@@ -353,11 +382,15 @@ class WorldModel:
         p.pos = [pos[0], pos[1], pos[2] if len(pos) > 2 else p.pos[2]]
         if direction is not None and not p.vehicle:
             p.direction = direction
+        if turret_dir is not None and p.vehicle:
+            p.turret_dir = turret_dir
         self._player_obs_t[p.uid] = et
         if p.veh_id:
             for c in self.players.values():
                 if c.uid != p.uid and c.alive and c.veh_id == p.veh_id and et >= self._player_obs_t.get(c.uid, -1.0):
                     c.pos = [pos[0], pos[1], pos[2] if len(pos) > 2 else c.pos[2]]
+                    if turret_dir is not None:
+                        c.turret_dir = turret_dir
                     self._player_obs_t[c.uid] = et
 
     def _apply_task_state(
@@ -390,7 +423,7 @@ class WorldModel:
 
     def _classify_radio(self, g: GroupState) -> str:
         """Hardware-first + role/faction-tier radio classification (per Milestone 0)."""
-        if g.side == "CIV":
+        if g.side in ("CIV", "WEST"):
             return "NONE"
         if g.has_lr_pack:
             return "LR"
@@ -436,6 +469,8 @@ class WorldModel:
     def _classify_role(self, g: GroupState) -> str:
         if g.side == "CIV":
             return "CIVILIAN"
+        if g.side == "WEST":
+            return "FRIENDLY"
         if g.locked:
             return "LOCKED"
         if g.veh_cat in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG"):
@@ -531,9 +566,15 @@ class WorldModel:
         self.sites = new_sites
 
     def _is_tactical_zeus_edit(self, ed: dict[str, Any]) -> bool:
-        """True if a Zeus edit touches combat/civ groups or AO units (not base/admin logistics)."""
+        """True if a Zeus edit touches enemy/civ groups or AO units (not base/admin/BLUFOR logistics)."""
+        zside = str(ed.get("side") or "").upper()
+        if zside == "WEST":
+            return False
         zgid = int(ed.get("gid", -1))
         if zgid >= 0:
+            zgrp = self.groups.get(zgid)
+            if zgrp is not None and zgrp.side == "WEST":
+                return False
             return True
         if str(ed.get("act", "")) == "waypoint_placed":
             return True
@@ -626,7 +667,7 @@ class WorldModel:
             for gid_str, row in roster.items():
                 gid = int(gid_str)
                 start_cnt, start_pos, first_seen, fac, sd = int(row[0]), [float(v) for v in row[1]], float(row[2]), str(row[3]), str(row[4])
-                if sd not in ("EAST", "GUER", "INDEP", "CIV"):
+                if sd not in ("WEST", "EAST", "GUER", "INDEP", "CIV"):
                     continue
                 is_dyn = bool(row[5]) if len(row) > 5 else False
                 tier, fcoef = self.catalog.faction_tier(fac)
@@ -697,6 +738,7 @@ class WorldModel:
                     group_id=str(pd.get("grp", "")),
                     team=str(pd.get("tm", "MAIN") or "MAIN"),
                     direction=int(pd.get("dir", 0)),
+                    turret_dir=int(pd["tdir"]) if "tdir" in pd else None,
                     spectator=is_spec,
                 )
                 self._player_obs_t[uid] = t
@@ -708,6 +750,76 @@ class WorldModel:
             self.rally_points = list(pkt.get("rps", []))
             self._update_isolation_clock(t)
             self.snapshot_id += 1
+
+        elif kind == "slice_m":
+            for gd in pkt.get("g", []):
+                gid = int(gd.get("gid", -1))
+                if gid < 0:
+                    continue
+                cnt = int(gd.get("n", 0))
+                existing = self.groups.get(gid)
+                if cnt == 0:
+                    if existing is not None:
+                        existing.count = 0
+                        existing.unconscious = 0
+                        existing.captives = 0
+                        existing.explicit_eff = 0
+                        existing.perceptions = []
+                        existing.units = []
+                        existing.last_sweep_seen = self._completed_sweeps
+                        existing.missed_sweeps = 0
+                        existing.last_obs_t = self.mission_time
+                    continue
+                if existing is None or not existing.confirmed:
+                    self._upsert_group(gd, from_scan=False)
+                else:
+                    mpos = self._valid_pos(gd.get("p"))
+                    if mpos is not None:
+                        existing.pos = [mpos[0], mpos[1], mpos[2] if len(mpos) > 2 else existing.pos[2]]
+                    if "dir" in gd:
+                        existing.direction = int(gd["dir"])
+                    if "tdir" in gd:
+                        existing.turret_dir = int(gd["tdir"])
+                    else:
+                        existing.turret_dir = None
+                    if "vc" in gd:
+                        prev_vc = existing.veh_cls
+                        new_vc = str(gd["vc"] or "")
+                        existing.veh_cls = new_vc
+                        if not new_vc:
+                            existing.veh_cat = ""
+                            existing.veh_id = ""
+                            if prev_vc:
+                                existing.units = []
+                        elif new_vc != prev_vc or not existing.veh_cat:
+                            existing.veh_cat = self.catalog.vehicle_category(new_vc)
+                    if "vid" in gd and existing.veh_cls:
+                        existing.veh_id = str(gd["vid"] or "")
+                    if "b" in gd:
+                        existing.behaviour = str(gd["b"])
+                    existing.count = cnt
+                    existing.confirmed = True
+                    existing.last_obs_t = self.mission_time
+                    existing.last_sweep_seen = self._completed_sweeps
+                    existing.missed_sweeps = 0
+            for pd in pkt.get("p", []):
+                uid = str(pd.get("uid", ""))
+                pl = self.players.get(uid)
+                if pl is not None and t >= self._player_obs_t.get(uid, -1.0):
+                    ppos = self._valid_pos(pd.get("p"))
+                    if ppos is not None:
+                        pl.pos = [ppos[0], ppos[1], ppos[2] if len(ppos) > 2 else pl.pos[2]]
+                    if "dir" in pd:
+                        pl.direction = int(pd["dir"])
+                    if "tdir" in pd:
+                        pl.turret_dir = int(pd["tdir"])
+                    else:
+                        pl.turret_dir = None
+                    if "vh" in pd:
+                        pl.vehicle = str(pd["vh"] or "")
+                    if "vid" in pd:
+                        pl.veh_id = str(pd["vid"] or "")
+                    self._player_obs_t[uid] = t
 
         elif kind == "slice_b":
             for gd in pkt.get("g", []):
@@ -776,7 +888,7 @@ class WorldModel:
                         self.last_zeus_edit_time = et
                     zgid = int(ed.get("gid", -1))
                     zgrp = self.groups.get(zgid) if zgid >= 0 else None
-                    zside = zgrp.side if zgrp is not None else ""
+                    zside = (zgrp.side if zgrp is not None else "") or str(ed.get("side") or "").upper()
                     self.zeus_actions.append({"t": et, "tactical": is_tac, "side": zside, **ed})
                     if len(self.zeus_actions) > 100:
                         self.zeus_actions.pop(0)
@@ -790,6 +902,8 @@ class WorldModel:
                             if zgrp.veh_cls and zcls == zgrp.veh_cls:
                                 zgrp.veh_cls = ""
                                 zgrp.veh_cat = ""
+                                zgrp.veh_id = ""
+                                zgrp.turret_dir = None
                                 zgrp.veh_can_move = True
                                 zgrp.veh_can_fire = True
                             else:
@@ -829,7 +943,12 @@ class WorldModel:
                             if kg.explicit_eff is not None:
                                 dec = 0 if ed.get("uc") else 1
                                 kg.explicit_eff = max(0, min(kg.count, kg.explicit_eff - dec))
-                            self._prune_group_unit(kg.units, vpos, kg.count)
+                            self._prune_group_unit(
+                                kg.units,
+                                vpos,
+                                kg.count,
+                                unit_id=int(ed["u_id"]) if "u_id" in ed else None,
+                            )
                             if kg.count == 0:
                                 if vpos is not None:
                                     kg.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else kg.pos[2]]
@@ -862,7 +981,12 @@ class WorldModel:
                         if cg.explicit_eff is not None:
                             dec = 0 if ed.get("uc") else 1
                             cg.explicit_eff = max(0, min(cg.count, cg.explicit_eff - dec))
-                        self._prune_group_unit(cg.units, vpos, cg.count)
+                        self._prune_group_unit(
+                            cg.units,
+                            vpos,
+                            cg.count,
+                            unit_id=int(ed["u_id"]) if "u_id" in ed else None,
+                        )
                         if cg.count == 0:
                             if vpos is not None:
                                 cg.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else cg.pos[2]]
@@ -922,15 +1046,32 @@ class WorldModel:
                         self.assets = [a for a in self.assets if not _asset_destroyed(a)]
                     signals.append({"type": "blast", "data": ed, "t": et})
                 elif ek == "shot":
-                    sgid = int(ed.get("gid", -1))
-                    sg = self.groups.get(sgid)
-                    if sg is not None and self.is_enemy_side(sg.side):
-                        self._mark_combat_activity(sg, et, casualty=False)
-                        if sg.count > 0 and et > sg.last_obs_t:
-                            sg.behaviour = "COMBAT"
-                            spos = self._valid_pos(ed.get("pos"))
-                            if spos is not None and (sg.veh_cls or sg.count == 1):
-                                sg.pos = [spos[0], spos[1], spos[2] if len(spos) > 2 else sg.pos[2]]
+                    spos = self._valid_pos(ed.get("pos"))
+                    sdir = int(ed["dir"]) if "dir" in ed else None
+                    if ed.get("player"):
+                        self._anchor_player_pos(
+                            str(ed.get("uid", "")),
+                            str(ed.get("name", "")),
+                            spos,
+                            et,
+                            direction=sdir,
+                            turret_dir=sdir,
+                        )
+                    else:
+                        sgid = int(ed.get("gid", -1))
+                        sg = self.groups.get(sgid)
+                        if sg is not None:
+                            if self.is_enemy_side(sg.side):
+                                self._mark_combat_activity(sg, et, casualty=False)
+                            if sg.count > 0 and et > sg.last_obs_t:
+                                sg.behaviour = "COMBAT"
+                                if spos is not None and (sg.veh_cls or sg.count == 1):
+                                    sg.pos = [spos[0], spos[1], spos[2] if len(spos) > 2 else sg.pos[2]]
+                                    if sdir is not None:
+                                        if sg.veh_cls:
+                                            sg.turret_dir = sdir
+                                        else:
+                                            sg.direction = sdir
                     signals.append({"type": "shot", "data": ed, "t": et})
                 elif ek == "ace_uncon":
                     up = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
@@ -949,7 +1090,12 @@ class WorldModel:
                         cg.captives = min(cg.count, cg.captives + 1) if cst else max(0, cg.captives - 1)
                         if cg.explicit_eff is not None:
                             cg.explicit_eff = max(0, min(cg.count, cg.explicit_eff + (-1 if cst else 1)))
-                        self._set_group_unit_state(cg.units, self._valid_pos(ed.get("pos")), 2 if cst else 0)
+                        self._set_group_unit_state(
+                            cg.units,
+                            self._valid_pos(ed.get("pos")),
+                            2 if cst else 0,
+                            unit_id=int(ed["u_id"]) if "u_id" in ed else None,
+                        )
                     signals.append({"type": "ace_captive", "data": ed, "t": et})
                 elif ek == "player_respawn":
                     rp = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
@@ -967,6 +1113,7 @@ class WorldModel:
                         rp.suppression = 0.0
                         rp.vehicle = ""
                         rp.veh_id = ""
+                        rp.turret_dir = None
                         rp.spectator = False
                         rpos = self._valid_pos(ed.get("pos"))
                         if rpos is not None:
@@ -987,6 +1134,8 @@ class WorldModel:
                         in_v = bool(ed.get("in", False))
                         vp.vehicle = str(ed.get("vh", "")) if in_v else ""
                         vp.veh_id = str(ed.get("vid", "")) if in_v else ""
+                        if not in_v:
+                            vp.turret_dir = None
                         vpos = self._valid_pos(ed.get("pos"))
                         if vpos is not None:
                             vp.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else vp.pos[2]]
@@ -1015,11 +1164,18 @@ class WorldModel:
                         self._delete_marker(mid)
                         signals.append({"type": "marker_del", "data": ed, "t": et})
                 elif ek == "ordnance":
-                    if ed.get("k") in ("rocket", "mortar"):
+                    if ed.get("k") in ("rocket", "mortar", "shell", "bomb", "cannon"):
                         opos = self._valid_pos(ed.get("pos"))
                         odir = int(ed["dir"]) if "dir" in ed else None
                         if ed.get("player"):
-                            self._anchor_player_pos(str(ed.get("uid", "")), str(ed.get("by", "")), opos, et, direction=odir)
+                            self._anchor_player_pos(
+                                str(ed.get("uid", "")),
+                                str(ed.get("by", "")),
+                                opos,
+                                et,
+                                direction=odir,
+                                turret_dir=odir,
+                            )
                         else:
                             ogid = int(ed.get("gid", -1))
                             if ogid < 0:
@@ -1032,11 +1188,24 @@ class WorldModel:
                                 if opos is not None and (og.veh_cls or og.count == 1):
                                     og.pos = [opos[0], opos[1], opos[2] if len(opos) > 2 else og.pos[2]]
                                     if odir is not None:
-                                        og.direction = odir
+                                        if og.veh_cls:
+                                            og.turret_dir = odir
+                                        else:
+                                            og.direction = odir
                     self.recent_ordnance.append({"t": et, **ed})
                     if len(self.recent_ordnance) > 40:
                         self.recent_ordnance.pop(0)
                     signals.append({"type": "ordnance", "data": ed, "t": et})
+                elif ek == "ord_impact":
+                    oid = ed.get("oid")
+                    ipos = self._valid_pos(ed.get("pos"))
+                    if oid is not None and ipos is not None:
+                        for o in reversed(self.recent_ordnance):
+                            if o.get("oid") == oid:
+                                o["end_pos"] = ipos
+                                o["impact_t"] = et
+                                break
+                    signals.append({"type": "ord_impact", "data": ed, "t": et})
 
         elif kind == "los_result":
             req_id = str(pkt.get("req_id", ""))
@@ -1167,14 +1336,19 @@ class WorldModel:
         existing.pos = pos
         if "dir" in gd:
             existing.direction = int(gd["dir"])
+        if "tdir" in gd:
+            existing.turret_dir = int(gd["tdir"])
+        else:
+            existing.turret_dir = None
         if "u" in gd and isinstance(gd["u"], list):
             existing.units = list(gd["u"])
         existing.behaviour = str(gd.get("b", existing.behaviour))
-        existing.locked = bool(gd.get("lk", existing.locked))
+        existing.locked = True if sd == "WEST" else bool(gd.get("lk", existing.locked))
         existing.lambs_tactic = str(gd.get("lt", existing.lambs_tactic))
         existing.lambs_task = str(gd.get("ut", existing.lambs_task))
         existing.veh_cls = veh_cls
         existing.veh_cat = veh_cat
+        existing.veh_id = str(gd.get("vid", "")) if veh_cls else ""
         existing.has_lr_pack = bool(gd.get("lrp", existing.has_lr_pack))
         if "srr" in gd:
             existing.has_sr_radio = bool(gd["srr"])
@@ -1301,7 +1475,7 @@ class WorldModel:
         for g in self.groups.values():
             if not self.is_enemy_side(g.side) or g.combat_effective <= 0:
                 continue
-            if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN"):
+            if g.locked or g.role in ("LOCKED", "FIRE_SUPPORT", "SCRIPTED_QRF", "CIVILIAN", "FRIENDLY"):
                 continue
             touched_at = self.zeus_touched_gids.get(g.gid)
             if touched_at is not None and (now - touched_at) < 900.0:

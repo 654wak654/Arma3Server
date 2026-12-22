@@ -1,5 +1,6 @@
 params ["_grp", ["_isInitial", false]];
-if (!isServer || {isNull _grp} || {!(side _grp in [east, independent, civilian])} || {({ isPlayer _x } count units _grp) > 0}) exitWith { -1 };
+if (!isServer || {isNull _grp} || {!(side _grp in [west, east, independent, civilian])} || {({ isPlayer _x } count units _grp) > 0}) exitWith { -1 };
+if (!isNil "MCO_CURATOR_IsSkipGroup" && { [_grp] call MCO_CURATOR_IsSkipGroup }) exitWith { -1 };
 
 private _gid = _grp getVariable ["mco_curator_gid", -1];
 private _meta = missionNamespace getVariable ["MCO_CURATOR_Meta", createHashMap];
@@ -106,15 +107,18 @@ if !(str _gid in _roster) then {
     };
 };
 
-// Attach throttled acoustic FiredMan EH once per living AI unit (never players — handled by CAManBase class EH)
+// Attach throttled acoustic FiredMan EH and stable unit UID once per living AI unit
 {
-    if (alive _x && {!isPlayer _x} && {!(_x getVariable ["mco_curator_firedEh", false])}) then {
-        _x setVariable ["mco_curator_firedEh", true];
-        _x addEventHandler ["FiredMan", {
-            params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "", "_veh"];
-            if (isPlayer _unit) exitWith {};
-            [_unit, _weapon, _muzzle, _ammo, _veh, false] call MCO_CURATOR_EmitShot;
-        }];
+    if (alive _x && {!isPlayer _x}) then {
+        if (!isNil "MCO_CURATOR_AssignUid") then { [_x] call MCO_CURATOR_AssignUid; };
+        if (!(_x getVariable ["mco_curator_firedEh", false])) then {
+            _x setVariable ["mco_curator_firedEh", true];
+            _x addEventHandler ["FiredMan", {
+                params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "", "_veh"];
+                if (isPlayer _unit) exitWith {};
+                [_unit, _weapon, _muzzle, _ammo, _veh, false] call MCO_CURATOR_EmitShot;
+            }];
+        };
     };
 } forEach (units _grp);
 

@@ -286,8 +286,8 @@ class GeminiCuratorClient:
         all_matching_events = [
             ev for ev in wm.recent_events[-80:]
             if (
-                ev.get("e") in ("civ_killed", "blast", "shot")
-                or (ev.get("e") == "ordnance" and ev.get("d", {}).get("k") in ("mortar", "rocket", "grenade"))
+                ev.get("e") in ("civ_killed", "blast", "shot", "ord_impact")
+                or (ev.get("e") == "ordnance" and ev.get("d", {}).get("k") in ("mortar", "rocket", "grenade", "shell", "bomb", "cannon"))
             )
             and (now - float(ev.get("t", 0.0))) <= 600.0
         ]

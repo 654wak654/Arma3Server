@@ -41,6 +41,7 @@
     FIRE_SUPPORT: "#eab308",
     SCRIPTED_QRF: "#ec4899",
     CIVILIAN: "#c084fc",
+    FRIENDLY: "#3b82f6",
   };
 
   function actionTargetPos(act, includeFrom = false) {
@@ -308,7 +309,9 @@
     if (!state) return fitFullMap();
     const pts = [];
     (state.players || []).forEach((p) => pts.push(p.pos));
-    (state.groups || []).forEach((g) => pts.push(g.pos));
+    (state.groups || []).forEach((g) => {
+      if (g.side !== "WEST" || (g.veh !== "STATIC_MG" && g.veh !== "STATIC_AA")) pts.push(g.pos);
+    });
     (state.tasks || []).forEach((t) => { if (t.pos && t.pos.length >= 2) pts.push(t.pos); });
     if (pts.length === 0) return fitFullMap();
     let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
@@ -631,50 +634,88 @@
         ctx.stroke();
       }
 
-      // Enemy & Civilian Groups (Smart LOD: vehicle silhouettes, NATO diamonds, zoomed individual soldiers + tethers)
+      // Pre-group mounted players so shared friendly AI vehicles don't draw duplicate overlapping silhouettes
+      const normPlayers = (state.players || []).map((p) => ({
+        uid: p.uid || p.name,
+        name: p.name,
+        isMedic: (p.medic_class || 0) > 0,
+        x: p.pos[0],
+        y: p.pos[1],
+        dir: p.direction,
+        tdir: p.turret_dir,
+        a: p.alive,
+        u: p.unconscious,
+        ca: p.cardiac_arrest,
+        bl: p.bleeding || 0,
+        sp: p.suppression || 0,
+        vh: p.vehicle || "",
+        vid: p.veh_id || "",
+        vd: p.veh_dmg || 0,
+        vf: p.veh_fuel ?? 1,
+        tm: p.team || "MAIN",
+      }));
+      const { dismounted, vehicles } = G.groupMountedPlayers(normPlayers);
+      const playerVehById = new Map();
+      for (const vg of vehicles) {
+        if (vg.vehId) playerVehById.set(vg.vehId, vg);
+      }
+
+      // AI Groups: OPFOR, Friendly BLUFOR AI & Civilian (Smart LOD: vehicle silhouettes, NATO icons, zoomed soldiers + tethers)
       const showEnemyUnits = cam.scale >= 0.14;
       for (const g of state.groups || []) {
         const [sx, sy] = worldToScreen(g.pos[0], g.pos[1]);
-        const col = ROLE_COLORS[g.role] || "#ef4444";
         const isCiv = g.side === "CIV";
+        const isFriendly = g.side === "WEST";
+        if (isFriendly && g.veh_id && playerVehById.has(g.veh_id)) {
+          const sharedVeh = playerVehById.get(g.veh_id);
+          sharedVeh.aiCrew = (sharedVeh.aiCrew || 0) + (g.count || g.eff || 0);
+          if (sharedVeh.tdir == null && g.tdir != null) sharedVeh.tdir = g.tdir;
+          continue;
+        }
+        const col = isFriendly ? "#3b82f6" : (ROLE_COLORS[g.role] || "#ef4444");
         const vCls = g.veh_cls || g.veh || "";
         const vKind = (!isCiv && vCls) ? G.classifyVehicle(vCls, null) : "";
+        let lblX = sx;
+        let lblY = sy;
 
         if (vKind) {
-          G.drawVehicleIcon(ctx, vKind, sx, sy, g.dir || 0, 8.2, col, "#0b111b");
+          G.drawVehicleIcon(
+            ctx,
+            vKind,
+            sx,
+            sy,
+            g.dir || 0,
+            8.2,
+            isFriendly ? "#2563eb" : col,
+            isFriendly ? "#38bdf8" : "#0b111b",
+            g.tdir
+          );
         } else if (!isCiv && showEnemyUnits && Array.isArray(g.units) && g.units.length > 0) {
-          ctx.save();
-          ctx.strokeStyle = "rgba(239, 68, 68, 0.28)";
-          ctx.lineWidth = 1;
-          ctx.setLineDash([2, 3]);
-          for (const u of g.units) {
-            const [ux, uy] = worldToScreen(u[0], u[1]);
-            ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(ux, uy); ctx.stroke();
-          }
-          ctx.restore();
-          for (const u of g.units) {
-            const [ux, uy] = worldToScreen(u[0], u[1]);
-            G.drawEnemySoldier(ctx, ux, uy, u[2], u[3] || 0, u[4] || "", col, cam.scale, false);
-          }
+          [lblX, lblY] = G.drawSquadUnits(ctx, g.units, sx, sy, col, g.side, worldToScreen, cam.scale, {
+            presenterMode: false,
+            isLightMap,
+          });
         } else if (isCiv) {
           ctx.fillStyle = col;
           ctx.beginPath();
           ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
           ctx.fill();
+        } else if (isFriendly) {
+          G.drawFriendlyBox(ctx, sx, sy, 5.8, col, g.tactic === "COMBAT");
         } else {
           G.drawEnemyDiamond(ctx, sx, sy, 5.8, col, g.tactic === "COMBAT");
         }
 
         if (!isCiv && cam.scale > 0.04) {
           const vTag = vKind ? ` ${G.shortVehicleLabel(vCls, vKind)}` : "";
-          const gLbl = `G${g.gid}(${g.eff}) ${g.radio}${vTag}`;
+          const gLbl = isFriendly ? `G${g.gid}(${g.eff})${vTag}` : `G${g.gid}(${g.eff}) ${g.radio}${vTag}`;
           ctx.font = "600 10px 'IBM Plex Mono', monospace";
           ctx.textAlign = "center";
           ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
           ctx.lineWidth = 3;
-          ctx.strokeText(gLbl, sx, sy - 9);
-          ctx.fillStyle = "#f1f5f9";
-          ctx.fillText(gLbl, sx, sy - 9);
+          ctx.strokeText(gLbl, lblX, lblY - 9);
+          ctx.fillStyle = isFriendly ? "#bfdbfe" : "#f1f5f9";
+          ctx.fillText(gLbl, lblX, lblY - 9);
         }
       }
 
@@ -709,25 +750,6 @@
       }
 
       // WEST Players (Mounted Crew Collapse + Vehicle Silhouettes + Fireteams + Facing Wedges + Suppression)
-      const normPlayers = (state.players || []).map((p) => ({
-        uid: p.uid || p.name,
-        name: p.name,
-        isMedic: (p.medic_class || 0) > 0,
-        x: p.pos[0],
-        y: p.pos[1],
-        dir: p.direction,
-        a: p.alive,
-        u: p.unconscious,
-        ca: p.cardiac_arrest,
-        bl: p.bleeding || 0,
-        sp: p.suppression || 0,
-        vh: p.vehicle || "",
-        vid: p.veh_id || "",
-        vd: p.veh_dmg || 0,
-        vf: p.veh_fuel ?? 1,
-        tm: p.team || "MAIN",
-      }));
-      const { dismounted, vehicles } = G.groupMountedPlayers(normPlayers);
       const animNow = performance.now();
 
       for (const vg of vehicles) {
@@ -737,8 +759,9 @@
         const anyUncon = vg.crew.some((c) => c.u);
         const anyBleed = vg.crew.some((c) => c.bl > 0.01);
         const haloCol = anyKia ? "#ef4444" : anyUncon ? "#f97316" : anyBleed ? "#facc15" : "#38bdf8";
-        G.drawVehicleIcon(ctx, vKind, sx, sy, vg.dir || 0, 9.5, "#2563eb", haloCol);
-        const lbl = `${G.shortVehicleLabel(vg.vehCls, vKind)} [${vg.crew.length}]`;
+        G.drawVehicleIcon(ctx, vKind, sx, sy, vg.dir || 0, 9.5, "#2563eb", haloCol, vg.tdir);
+        const aiTxt = vg.aiCrew ? `+${vg.aiCrew} AI` : "";
+        const lbl = `${G.shortVehicleLabel(vg.vehCls, vKind)} [${vg.crew.length}${aiTxt}]`;
         ctx.fillStyle = "#e0f2fe";
         ctx.font = "700 10px 'IBM Plex Sans', sans-serif";
         ctx.textAlign = "center";

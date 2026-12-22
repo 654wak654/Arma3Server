@@ -474,6 +474,20 @@ switch (_kind) do {
             private _smokePos = _ldr getPos [12, _awayDir];
             private _smk = createVehicle ["SmokeShell", _smokePos, [], 0, "CAN_COLLIDE"];
             _smk setVelocity [sin _awayDir * 3, cos _awayDir * 3, 2];
+            private _sGid = _grp getVariable ["mco_curator_gid", -1];
+            private _sPosAsl = getPosASL _smk;
+            private _sMeta = createHashMapFromArray [
+                ["k", "smoke"],
+                ["col", "white"],
+                ["cls", "SmokeShell"],
+                ["side", str (side _grp)],
+                ["player", false],
+                ["by", if (_sGid >= 0) then { format ["G%1", _sGid] } else { str (side _grp) }],
+                ["dir", round _awayDir],
+                ["pos", [round (_sPosAsl select 0), round (_sPosAsl select 1), round (_sPosAsl select 2)]]
+            ];
+            if (_sGid >= 0) then { _sMeta set ["gid", _sGid]; };
+            [_smk, _sMeta, 4] call MCO_CURATOR_BindDelayedOrd;
         };
 
         private _orderSeq = [_grp] call _bumpOrderSeq;
@@ -636,18 +650,28 @@ switch (_kind) do {
         }) >= 0;
         if (!_nearEnemy) exitWith { [false, "flare_no_nearby_enemy"] call _audit; };
 
+        private _cls = switch (_col) do {
+            case "white": { "F_40mm_White" };
+            case "green": { "F_40mm_Green" };
+            case "yellow": { "F_40mm_Yellow" };
+            default { "F_40mm_Red" };
+        };
         if (!isNil "MCO_OP_SpawnFlare") then {
             [_pos, _col, 140] call MCO_OP_SpawnFlare;
         } else {
-            private _cls = switch (_col) do {
-                case "white": { "F_40mm_White" };
-                case "green": { "F_40mm_Green" };
-                case "yellow": { "F_40mm_Yellow" };
-                default { "F_40mm_Red" };
-            };
             private _fl = createVehicle [_cls, [_pos select 0, _pos select 1, 140], [], 0, "CAN_COLLIDE"];
             _fl setVelocity [0, 0, -2];
         };
+        ["ordnance", createHashMapFromArray [
+            ["k", "flare"],
+            ["col", _col],
+            ["cls", _cls],
+            ["side", str (_enemySides param [0, east])],
+            ["player", false],
+            ["by", "CURATOR"],
+            ["dir", 0],
+            ["pos", [round (_pos select 0), round (_pos select 1), round ((getTerrainHeightASL _pos) + 140)]]
+        ]] call mco_curator_fnc_enqueueEvent;
 
         [true, format ["flare:%1", _col]] call _audit;
     };
