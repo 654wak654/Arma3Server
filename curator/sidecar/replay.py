@@ -6,19 +6,24 @@ CuratorPipeline.step() used by live server.py, with epoch-derived / recorded RNG
 seeds, counterfactual history hygiene, and a deterministic decision-stream digest.
 
 Usage:
-    python3 replay.py <recording.jsonl[.gz]> [--model gemini-helium] [--thinking high]
-                                             [--seed SEED] [--no-llm] [--out replay_out.jsonl]
+    python3 replay.py <recording.jsonl[.zst]> [--model gemini-helium] [--thinking high]
+                                              [--seed SEED] [--no-llm] [--out replay_out.jsonl]
 """
 
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import json
+import sys
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 from atlas import IslandAtlas, ModpackCatalog
 from gemini_client import GeminiCuratorClient
@@ -120,8 +125,11 @@ def run_replay(
                     "rsn": pr.guardrail_reason,
                 })
 
-    opener = gzip.open if recording_path.suffix == ".gz" else open
-    with opener(recording_path, "rt", encoding="utf-8") as f:
+    with (
+        zstd.open(recording_path, "rt", encoding="utf-8")
+        if recording_path.suffix == ".zst"
+        else recording_path.open("rt", encoding="utf-8")
+    ) as f:
         for raw_line in f:
             line = raw_line.strip()
             if not line:

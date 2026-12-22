@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pre-bake Arma 3 Island Atlas (maps/<world>.json.gz), MCo Modpack Catalog
+"""Pre-bake Arma 3 Island Atlas (maps/<world>.json.zst), MCo Modpack Catalog
 (data/modpack.json), and native multi-scale in-game map tiles (R2 map-tiles/<world>/)
 from a live Arma 3 session via mco_dev_bridge.
 
@@ -10,7 +10,7 @@ Usage:
     # Atlas + modpack only (skip tile capture):
     python3 extract_atlas.py --skip-tiles
 
-    # Tiles only (reuses existing maps/<world>.json.gz as ocean mask):
+    # Tiles only (reuses existing maps/<world>.json.zst as ocean mask):
     python3 extract_atlas.py --tiles-only
 """
 
@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import array
 import base64
-import gzip
 import json
 import math
 import os
@@ -30,6 +29,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -739,7 +743,7 @@ def main() -> int:
         if not wl:
             print("ERROR: Could not determine world name (pass --world)", file=sys.stderr)
             return 1
-        map_path = MAPS_DIR / f"{wl}.json.gz"
+        map_path = MAPS_DIR / f"{wl}.json.zst"
         if map_path.is_file():
             upload_atlas_to_r2(map_path.read_bytes(), world=wl, maps_prefix=args.maps_prefix, creds=r2_creds)
         upload_tiles_to_r2(
@@ -818,18 +822,18 @@ def main() -> int:
             },
         }
 
-        map_path = MAPS_DIR / f"{world_lower}.json.gz"
-        gz_bytes = gzip.compress(json.dumps(atlas, separators=(",", ":")).encode("utf-8"), compresslevel=9)
-        atomic_write_bytes(map_path, gz_bytes)
-        print(f"Saved Island Atlas: {map_path} ({len(gz_bytes):,} bytes gzipped)", flush=True)
+        map_path = MAPS_DIR / f"{world_lower}.json.zst"
+        zst_bytes = zstd.compress(json.dumps(atlas, separators=(",", ":")).encode("utf-8"), level=19)
+        atomic_write_bytes(map_path, zst_bytes)
+        print(f"Saved Island Atlas: {map_path} ({len(zst_bytes):,} bytes zstd)", flush=True)
 
         if debrief_dir.is_dir():
-            deb_map = debrief_dir / "maps" / f"{world_lower}.json.gz"
-            atomic_write_bytes(deb_map, gz_bytes)
+            deb_map = debrief_dir / "maps" / f"{world_lower}.json.zst"
+            atomic_write_bytes(deb_map, zst_bytes)
             print(f"Synced Island Atlas to Debrief Studio: {deb_map}", flush=True)
 
         if r2_creds:
-            upload_atlas_to_r2(gz_bytes, world=world_lower, maps_prefix=args.maps_prefix, creds=r2_creds)
+            upload_atlas_to_r2(zst_bytes, world=world_lower, maps_prefix=args.maps_prefix, creds=r2_creds)
 
         if not args.all_tiles:
             elev_mask = ElevationMask(world_size, nx, ny, step, elev)

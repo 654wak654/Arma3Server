@@ -15,6 +15,7 @@ Covers:
 from __future__ import annotations
 
 import copy
+import gzip
 import http.client
 import json
 import sys
@@ -22,6 +23,11 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SIDECAR_DIR))
@@ -876,6 +882,20 @@ class TestCuratorRemediation(unittest.TestCase):
             resp = conn.getresponse()
             resp.read()
             self.assertEqual(resp.status, 404)
+
+            conn.request("GET", "/api/atlas?world=Altis", headers={"Accept-Encoding": "gzip, zstd"})
+            resp = conn.getresponse()
+            zst_body = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("Content-Encoding"), "zstd")
+            self.assertEqual(json.loads(zstd.decompress(zst_body))["world"], "Altis")
+
+            conn.request("GET", "/api/atlas?world=Altis", headers={"Accept-Encoding": "gzip"})
+            resp = conn.getresponse()
+            gz_body = resp.read()
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.getheader("Content-Encoding"), "gzip")
+            self.assertEqual(json.loads(gzip.decompress(gz_body))["world"], "Altis")
             conn.close()
         finally:
             ui_srv.shutdown()
@@ -970,8 +990,7 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(rsn_dry, "mortar_out_of_ammo")
 
     def test_16_aar_telemetry_and_immediate_r2_upload(self) -> None:
-        """Verify slice_a grp/dir/vid parsing and immediate gzipped R2 upload on recording close."""
-        import gzip
+        """Verify slice_a grp/dir/vid parsing and immediate zstd R2 upload on recording close."""
         import tempfile
         from unittest import mock
 
@@ -988,12 +1007,12 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(pl.direction, 135)
         self.assertEqual(pl.veh_id, "2:42")
 
-        uploaded: list[tuple[str, bytes]] = []
+        uploaded: list[tuple[str, bytes, str]] = []
 
         def fake_put(**kwargs: object) -> None:
             body = kwargs["body"]
             assert isinstance(body, (bytes, bytearray))
-            uploaded.append((str(kwargs["key"]), bytes(body)))
+            uploaded.append((str(kwargs["key"]), bytes(body), str(kwargs.get("content_type", ""))))
 
         with tempfile.TemporaryDirectory() as td:
             cfg: recorder.R2Config = {
@@ -1010,7 +1029,7 @@ class TestCuratorRemediation(unittest.TestCase):
                 assert p1 is not None
                 for i in range(10):
                     rec.write("raw_packet", float(i), {"k": "slice_a", "t": i, "pad": "x" * 40})
-                # Rotating to Op_Two closes Op_One and immediately uploads Op_One.jsonl.gz!
+                # Rotating to Op_Two closes Op_One and immediately uploads Op_One.jsonl.zst!
                 p2 = rec.start_new("Altis", "Op_Two", epoch="ep2", seed=2)
                 assert p2 is not None
                 # Leave Op_Two tiny (< 256 bytes) -> should NOT upload stub!
@@ -1018,8 +1037,9 @@ class TestCuratorRemediation(unittest.TestCase):
 
             self.assertEqual(len(uploaded), 1)
             self.assertTrue(uploaded[0][0].startswith("curator-recordings/"))
-            self.assertTrue(uploaded[0][0].endswith("_altis_Op_One.jsonl.gz"))
-            self.assertIn("Op_One", gzip.decompress(uploaded[0][1]).decode("utf-8"))
+            self.assertTrue(uploaded[0][0].endswith("_altis_Op_One.jsonl.zst"))
+            self.assertEqual(uploaded[0][2], "application/zstd")
+            self.assertIn("Op_One", zstd.decompress(uploaded[0][1]).decode("utf-8"))
             self.assertTrue(Path(str(p1) + ".uploaded").is_file())
             self.assertFalse(Path(str(p2) + ".uploaded").is_file())
 
@@ -1461,9 +1481,8 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(ace["spectators"], 1)
         self.assertEqual(ace["band"], "CRITICAL_CASUALTIES")
 
-    def test_24_guardrails_standdown_blast_order_atlas_ui_and_gz_replay(self) -> None:
-        """Verify vehicle cqb/garrison block, withdraw leash, multi-mortar pause guard, zeus_touched maneuver block, blast LOS ordering, atlas UI layers, and .jsonl.gz replay."""
-        import gzip
+    def test_24_guardrails_standdown_blast_order_atlas_ui_and_zst_replay(self) -> None:
+        """Verify vehicle cqb/garrison block, withdraw leash, multi-mortar pause guard, zeus_touched maneuver block, blast LOS ordering, atlas UI layers, and .jsonl.zst replay."""
         import tempfile
 
         llm = GeminiCuratorClient(dry_mock=True)
@@ -1548,18 +1567,18 @@ class TestCuratorRemediation(unittest.TestCase):
             if pipe.wm.atlas.buildings:
                 self.assertIn("buildings", ui_at)
 
-        # 5. replay.py reads .jsonl.gz and wakes Hat A on director_note
+        # 5. replay.py reads .jsonl.zst and wakes Hat A on director_note
         with tempfile.TemporaryDirectory() as td:
-            gz_path = Path(td) / "sample.jsonl.gz"
+            zst_path = Path(td) / "sample.jsonl.zst"
             lines = [
-                {"rec": "session_header", "t": 0.0, "ep": "ep_gz", "data": {"world": "Altis", "op_name": "GzTest", "epoch": "ep_gz", "seed": 99}},
-                *[{"rec": "raw_packet", "t": p["t"], "ep": "ep_gz", "data": p} for p in _make_base_packets("ep_gz")],
-                {"rec": "director_note", "t": 110.0, "ep": "ep_gz", "data": {"t": 110.0, "author": "ozan", "text": "Focus north ridge"}},
+                {"rec": "session_header", "t": 0.0, "ep": "ep_zst", "data": {"world": "Altis", "op_name": "ZstTest", "epoch": "ep_zst", "seed": 99}},
+                *[{"rec": "raw_packet", "t": p["t"], "ep": "ep_zst", "data": p} for p in _make_base_packets("ep_zst")],
+                {"rec": "director_note", "t": 110.0, "ep": "ep_zst", "data": {"t": 110.0, "author": "ozan", "text": "Focus north ridge"}},
             ]
-            with gzip.open(gz_path, "wt", encoding="utf-8") as gf:
+            with zstd.open(zst_path, "wt", encoding="utf-8", level=19) as zf:
                 for row in lines:
-                    gf.write(json.dumps(row) + "\n")
-            summary = run_replay(gz_path, no_llm=True)
+                    zf.write(json.dumps(row) + "\n")
+            summary = run_replay(zst_path, no_llm=True)
             self.assertEqual(summary["seed"], 99)
             self.assertGreaterEqual(summary["llm_metrics"]["calls"], 1)
 

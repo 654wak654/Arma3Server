@@ -2,14 +2,13 @@
 
 When R2 credentials (S3_ENDPOINT, S3_BUCKET, S3_ACCESS_KEY, S3_SECRET_KEY) are
 present in the environment, each completed recording (>= CURATOR_R2_MIN_BYTES)
-is gzipped and uploaded asynchronously to <prefix>/<filename>.jsonl.gz as soon
-as the recording closes (on op rotation or server shutdown).
+is zstd-compressed (level 19) and uploaded asynchronously to <prefix>/<filename>.jsonl.zst
+as soon as the recording closes (on op rotation or server shutdown).
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import gzip
 import hashlib
 import hmac
 import json
@@ -22,12 +21,18 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
 from schemas import R2Config
 
 CURATOR_ROOT = Path(__file__).resolve().parent.parent
 RECORDINGS_DIR = CURATOR_ROOT / "recordings"
 DEFAULT_R2_PREFIX = "curator-recordings"
 DEFAULT_R2_MIN_BYTES = 8192
+ZSTD_LEVEL = 19
 
 
 def _hmac_sha256(key: bytes, msg: str) -> bytes:
@@ -42,7 +47,7 @@ def _sigv4_put(
     secret_key: str,
     key: str,
     body: bytes,
-    content_type: str = "application/gzip",
+    content_type: str = "application/zstd",
     region: str = "auto",
     timeout_s: float = 30.0,
 ) -> None:
@@ -120,7 +125,7 @@ def r2_config_from_env() -> R2Config | None:
 
 
 def upload_recording_to_r2(path: Path, cfg: R2Config, *, retries: int = 2) -> bool:
-    """Gzip a finished .jsonl recording and upload to R2; writes .uploaded sidecar marker on success."""
+    """Compress a finished .jsonl recording with zstd/19 and upload to R2; writes .uploaded sidecar marker on success."""
     marker = Path(str(path) + ".uploaded")
     if marker.exists() or not path.is_file():
         return False
@@ -128,8 +133,8 @@ def upload_recording_to_r2(path: Path, cfg: R2Config, *, retries: int = 2) -> bo
     if size < int(cfg.get("min_bytes", DEFAULT_R2_MIN_BYTES)):
         return False
 
-    gz_bytes = gzip.compress(path.read_bytes(), compresslevel=6)
-    key = f"{cfg['prefix'].strip('/')}/{path.name}.gz"
+    zst_bytes = zstd.compress(path.read_bytes(), level=ZSTD_LEVEL)
+    key = f"{cfg['prefix'].strip('/')}/{path.name}.zst"
     last_err: Exception | None = None
     for attempt in range(max(1, retries)):
         try:
@@ -139,12 +144,12 @@ def upload_recording_to_r2(path: Path, cfg: R2Config, *, retries: int = 2) -> bo
                 access_key=cfg["access_key"],
                 secret_key=cfg["secret_key"],
                 key=key,
-                body=gz_bytes,
-                content_type="application/gzip",
+                body=zst_bytes,
+                content_type="application/zstd",
             )
             marker.write_text(f"{key}\n", encoding="utf-8")
             print(
-                f"[MCO CURATOR] Uploaded {key} ({len(gz_bytes) / 1024:.1f} KB gz from {size / 1024:.1f} KB)",
+                f"[MCO CURATOR] Uploaded {key} ({len(zst_bytes) / 1024:.1f} KB zst from {size / 1024:.1f} KB)",
                 flush=True,
             )
             return True
@@ -191,7 +196,7 @@ class OpRecorder:
         cand = self.out_dir / f"{base_stem}.jsonl"
         suffix = 1
         while True:
-            if (cand.parent / f"{cand.name}.gz").exists() or Path(str(cand) + ".uploaded").exists():
+            if (cand.parent / f"{cand.name}.zst").exists() or Path(str(cand) + ".uploaded").exists():
                 suffix += 1
                 cand = self.out_dir / f"{base_stem}_{suffix}.jsonl"
                 continue
@@ -223,7 +228,7 @@ class OpRecorder:
         base_stem = f"{self._stamp or time.strftime('%Y%m%d_%H%M%S', time.gmtime())}_{safe_world}_{safe_op}"
         cand = self.out_dir / f"{base_stem}.jsonl"
         suffix = 1
-        while cand == self.path or cand.exists() or (cand.parent / f"{cand.name}.gz").exists() or Path(str(cand) + ".uploaded").exists():
+        while cand == self.path or cand.exists() or (cand.parent / f"{cand.name}.zst").exists() or Path(str(cand) + ".uploaded").exists():
             if cand == self.path:
                 self._is_placeholder_name = False
                 return self.path

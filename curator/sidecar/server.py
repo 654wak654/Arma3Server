@@ -39,6 +39,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
+
 from atlas import IslandAtlas, ModpackCatalog
 from fsm import ProposalRecord
 from gemini_client import GeminiCuratorClient, estimate_usage_cost
@@ -54,7 +59,7 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
     frames: list[UiSnapshot] = []
     recorded_seed: int | None = None
     world = "Altis"
-    op_name = fp.stem
+    op_name = fp.name.removesuffix(".zst").removesuffix(".jsonl")
     last_periodic_t = -999.0
     rep_lats: list[int] = []
     rep_cost = 0.0
@@ -83,8 +88,11 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
             recording_file=fp.name,
         )
 
-    opener = gzip.open if fp.suffix == ".gz" else open
-    with opener(fp, "rt", encoding="utf-8") as f:
+    with (
+        zstd.open(fp, "rt", encoding="utf-8")
+        if fp.suffix == ".zst"
+        else fp.open("rt", encoding="utf-8")
+    ) as f:
         for raw_line in f:
             line = raw_line.strip()
             if not line:
@@ -212,6 +220,36 @@ SAFE_WORLD_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 TILE_PATH_RE = re.compile(r"^/api/tiles/([a-z0-9_-]{1,64})/(topo|sat|dark|topodark)/(\d{1,2})/(\d{1,4})/(\d{1,4})\.(webp|png|jpg)$")
 ASSET_TAG_RE = re.compile(r'((?:href|src)="/)([^"/?]+\.(?:css|js))(")')
 _ASSET_HASH_CACHE: dict[str, tuple[int, int, str]] = {}
+_COMPRESSIBLE_CTYPES = frozenset(
+    {
+        "application/json",
+        "application/javascript",
+        "text/html",
+        "text/css",
+        "image/svg+xml",
+    }
+)
+
+
+def _pick_http_encoding(accept_encoding: str) -> str:
+    accepted: set[str] = set()
+    for part in accept_encoding.lower().split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        enc, *params = (s.strip() for s in tok.split(";"))
+        q_zero = False
+        for param in params:
+            if param.startswith("q="):
+                with contextlib.suppress(ValueError):
+                    q_zero = float(param[2:].strip()) <= 0.0
+        if not q_zero and enc in ("zstd", "gzip"):
+            accepted.add(enc)
+    if "zstd" in accepted:
+        return "zstd"
+    if "gzip" in accepted:
+        return "gzip"
+    return ""
 
 
 def _asset_version(static_dir: Path, name: str) -> str:
@@ -921,10 +959,25 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
             return json.loads(raw.decode("utf-8"))
 
         def _send_bytes(self, code: int, ctype: str, data: bytes, cache_control: str = "no-cache") -> None:
+            enc = ""
+            if (
+                role == "ui"
+                and code == 200
+                and len(data) > 2048
+                and ctype.split(";", 1)[0].strip().lower() in _COMPRESSIBLE_CTYPES
+            ):
+                enc = _pick_http_encoding(self.headers.get("Accept-Encoding", ""))
+                if enc == "zstd":
+                    data = zstd.compress(data, level=3)
+                elif enc == "gzip":
+                    data = gzip.compress(data, compresslevel=5)
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", cache_control)
+            if enc:
+                self.send_header("Content-Encoding", enc)
+                self.send_header("Vary", "Accept-Encoding")
             if code >= 400:
                 self.send_header("Connection", "close")
                 self.close_connection = True
@@ -1000,7 +1053,7 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
             if path == "/api/recordings":
                 recs = []
                 if RECORDINGS_DIR.is_dir():
-                    cands = list(RECORDINGS_DIR.glob("*.jsonl")) + list(RECORDINGS_DIR.glob("*.jsonl.gz"))
+                    cands = list(RECORDINGS_DIR.glob("*.jsonl")) + list(RECORDINGS_DIR.glob("*.jsonl.zst"))
                     for p in sorted(cands, key=lambda x: x.name, reverse=True)[:30]:
                         recs.append({"name": p.name, "bytes": p.stat().st_size})
                 self._send_json(200, {"recordings": recs})
@@ -1014,8 +1067,11 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
                     return
                 if "raw=1" in (parsed.query or ""):
                     frames = []
-                    opener = gzip.open if fp.suffix == ".gz" else open
-                    with opener(fp, "rt", encoding="utf-8") as f:
+                    with (
+                        zstd.open(fp, "rt", encoding="utf-8")
+                        if fp.suffix == ".zst"
+                        else fp.open("rt", encoding="utf-8")
+                    ) as f:
                         for raw_line in f:
                             line = raw_line.strip()
                             if line:

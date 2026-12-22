@@ -22,7 +22,6 @@ import base64
 import concurrent.futures
 import contextlib
 import datetime as dt
-import gzip
 import hashlib
 import hmac
 import json
@@ -38,6 +37,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 TOOLS_DIR = Path(__file__).resolve().parent
 CURATOR_DIR = TOOLS_DIR.parent
@@ -284,7 +288,7 @@ class BridgeClient:
 
 
 class ElevationMask:
-    """Fast land/coast spatial test backed by an elevation grid or maps/<world>.json.gz."""
+    """Fast land/coast spatial test backed by an elevation grid or maps/<world>.json.zst."""
 
     def __init__(self, world_size: int, nx: int, ny: int, step: int, elev: list[int] | array.array[int]) -> None:
         self.world_size = int(world_size)
@@ -295,7 +299,7 @@ class ElevationMask:
 
     @classmethod
     def from_atlas(cls, atlas_path: Path) -> ElevationMask:
-        raw = json.loads(gzip.decompress(atlas_path.read_bytes()).decode("utf-8"))
+        raw = json.loads(zstd.decompress(atlas_path.read_bytes()).decode("utf-8"))
         g = raw["grid"]
         arr = array.array("h")
         arr.frombytes(base64.b64decode(g["elev_i16_b64"]))
@@ -334,8 +338,8 @@ def find_atlas(world: str, override: Path | None = None) -> Path | None:
         return override
     wl = world.lower()
     candidates = [
-        CURATOR_DIR / "maps" / f"{wl}.json.gz",
-        REPO_ROOT.parent / "taf" / "debrief" / "maps" / f"{wl}.json.gz",
+        CURATOR_DIR / "maps" / f"{wl}.json.zst",
+        REPO_ROOT.parent / "taf" / "debrief" / "maps" / f"{wl}.json.zst",
     ]
     for p in candidates:
         if p.is_file():
@@ -492,7 +496,7 @@ def merge_meta(existing: dict[str, Any], new_meta: dict[str, Any], world: str, l
 
 
 def upload_atlas_to_r2(
-    atlas_gz_bytes: bytes,
+    atlas_zst_bytes: bytes,
     *,
     world: str,
     maps_prefix: str = "curator-maps",
@@ -502,15 +506,15 @@ def upload_atlas_to_r2(
     if not cfg:
         raise RuntimeError("Missing S3_ENDPOINT / S3_BUCKET / S3_ACCESS_KEY / S3_SECRET_KEY in env or .env")
     r2 = R2Client(cfg["endpoint"], cfg["bucket"], cfg["access_key"], cfg["secret_key"])
-    key = f"{maps_prefix.strip('/')}/{world.lower()}.json.gz"
+    key = f"{maps_prefix.strip('/')}/{world.lower()}.json.zst"
     r2.put_object(
         key,
-        atlas_gz_bytes,
-        content_type="application/gzip",
+        atlas_zst_bytes,
+        content_type="application/zstd",
         cache_control="public, max-age=3600",
         timeout_s=45.0,
     )
-    print(f"Uploaded machine atlas to R2 {cfg['bucket']}/{key} ({len(atlas_gz_bytes) / 1024:.1f} KB)", flush=True)
+    print(f"Uploaded machine atlas to R2 {cfg['bucket']}/{key} ({len(atlas_zst_bytes) / 1024:.1f} KB)", flush=True)
 
 
 def upload_tiles_to_r2(
@@ -904,7 +908,7 @@ def main() -> int:
     ap.add_argument("--min-zoom", type=int, default=2, help="Lowest zoom level captured natively (z=0..min-1 downsampled)")
     ap.add_argument("--max-zoom", type=int, default=0, help="Highest zoom level captured natively (0=auto ~0.6-1.0 m/px)")
     ap.add_argument("--tiles-dir", type=Path, default=None, help="Local staging directory (default: /tmp/mco-tiles/<world>)")
-    ap.add_argument("--atlas", type=Path, default=None, help="Optional atlas .json.gz for ocean skipping")
+    ap.add_argument("--atlas", type=Path, default=None, help="Optional atlas .json.zst for ocean skipping")
     ap.add_argument("--all-tiles", action="store_true", help="Capture all tiles including open deep ocean")
     ap.add_argument("--quality", type=int, default=90, help="WebP quality (default 90)")
     ap.add_argument("--settle", type=float, default=0.11, help="Seconds to wait after map pan before capture")

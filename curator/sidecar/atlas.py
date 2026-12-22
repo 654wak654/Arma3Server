@@ -1,10 +1,9 @@
-"""Pre-baked Island Atlas (maps/<world>.json.gz) & Modpack Catalog (data/modpack.json) loader."""
+"""Pre-baked Island Atlas (maps/<world>.json.zst) & Modpack Catalog (data/modpack.json) loader."""
 
 from __future__ import annotations
 
 import array
 import base64
-import gzip
 import heapq
 import json
 import math
@@ -12,6 +11,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, ClassVar
+
+if sys.version_info >= (3, 14):
+    from compression import zstd
+else:
+    from backports import zstd
 
 from schemas import RoadRouteResult, VehicleTrait
 
@@ -132,10 +136,10 @@ class IslandAtlas:
         cached = cls._cache.get(key)
         if cached is not None:
             return cached
-        p = MAPS_DIR / f"{key}.json.gz"
+        p = MAPS_DIR / f"{key}.json.zst"
         if not p.is_file():
             return None
-        raw = json.loads(gzip.decompress(p.read_bytes()).decode("utf-8"))
+        raw = json.loads(zstd.decompress(p.read_bytes()).decode("utf-8"))
         inst = cls(raw)
         cls._cache[key] = inst
         return inst
