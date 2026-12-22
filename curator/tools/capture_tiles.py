@@ -8,10 +8,10 @@ at every zoom tier, captures zero-HUD serpentine blocks, slices exact 256x256
 WebP tiles via ffmpeg, downsamples low zoom levels, and optionally uploads
 the tile pyramid + meta.json (+ machine atlas) to Cloudflare R2.
 
-Zero third-party Python dependencies (Python 3 stdlib + ffmpeg).
+Dependencies: Python 3.14+ stdlib (or backports.zstd on <3.14 via .venv) + ffmpeg.
 Normally invoked automatically by extract_atlas.py, or standalone:
-  python3 capture_tiles.py --upload
-  python3 capture_tiles.py --tiles-dir /tmp/mco-tiles/tanoa --resume --upload
+  ../.venv/bin/python -B capture_tiles.py --upload
+  ../.venv/bin/python -B capture_tiles.py --tiles-dir /tmp/mco-tiles/tanoa --resume --upload
 """
 
 from __future__ import annotations
@@ -82,13 +82,13 @@ def load_workspace_dotenvs() -> None:
 
 
 def auto_max_zoom(world_size: int) -> int:
-    """Pick the highest slippy zoom level that delivers ~0.6-1.0 m/px on any terrain size.
+    """Pick the highest slippy zoom level that delivers ~0.35-0.5 m/px on any terrain size.
 
-    Examples: Stratis (8192m) -> z=5 (1.0m/px), Malden/Livonia/Takistan (12800m) -> z=6
-    (0.78m/px), Tanoa/Chernarus (15360m) -> z=6 (0.94m/px), Altis (30720m) -> z=7 (0.94m/px).
+    Examples: Stratis (8192m) -> z=6 (0.50m/px), Malden/Livonia/Takistan (12800m) -> z=7
+    (0.39m/px), Tanoa/Chernarus (15360m) -> z=7 (0.47m/px), Altis (30720m) -> z=8 (0.47m/px).
     """
     ws = max(TILE_SIZE, int(world_size))
-    return max(4, min(7, math.ceil(math.log2(ws / float(TILE_SIZE)))))
+    return max(5, min(8, math.ceil(math.log2(ws / float(TILE_SIZE))) + 1))
 
 
 def r2_credentials_from_env() -> dict[str, str] | None:
@@ -280,10 +280,18 @@ class BridgeClient:
     def exec_json(self, sqf: str, timeout_ms: int = 30000, hold: bool = False) -> Any:
         return json.loads(self.exec_sqf(sqf, timeout_ms=timeout_ms, hold=hold))
 
-    def capture_window(self, hold: bool = True) -> bytes:
-        code, _, data = self._req("GET", "/screenshot/window", timeout=25.0, hold=hold)
+    def capture_window(self, hold: bool = True, fmt: str = "png") -> bytes:
+        path = "/screenshot/window?format=png" if fmt == "png" else "/screenshot/window"
+        code, hdrs, data = self._req("GET", path, timeout=30.0, hold=hold)
         if code != 200:
             raise RuntimeError(f"Window capture HTTP {code}: {data.decode('utf-8', 'replace')[:300]}")
+        if fmt == "png":
+            ctype = hdrs.get("content-type", "").lower()
+            if "image/png" not in ctype or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise RuntimeError(
+                    f"Window capture returned {ctype or 'unknown'} instead of lossless PNG; "
+                    "rebuild taf/dev-bridge/build_windows.bat and restart Arma 3"
+                )
         return data
 
 
@@ -353,7 +361,7 @@ def _require_ffmpeg() -> None:
 
 
 def slice_block_ffmpeg(
-    raw_jpg: bytes,
+    raw_png: bytes,
     *,
     cx0: int,
     cy0: int,
@@ -364,7 +372,7 @@ def slice_block_ffmpeg(
     keep_tiles: list[tuple[int, int, int, int, Path]],
     webp_quality: int,
 ) -> int:
-    """Crop a captured block and slice kept 256x256 tiles into WebP in one ffmpeg pass."""
+    """Crop a captured lossless PNG block and slice kept 256x256 tiles into WebP in one ffmpeg pass."""
     if not keep_tiles:
         return 0
     out_w = tw * TILE_SIZE
@@ -372,9 +380,9 @@ def slice_block_ffmpeg(
     for _, _, _, _, out_p in keep_tiles:
         out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tf:
-        tf.write(raw_jpg)
-        tmp_jpg = Path(tf.name)
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tf.write(raw_png)
+        tmp_png = Path(tf.name)
 
     try:
         base_f = f"[0:v]crop={cw}:{ch}:{cx0}:{cy0}"
@@ -385,7 +393,7 @@ def slice_block_ffmpeg(
             dx, dy, _, _, out_p = keep_tiles[0]
             vf = f"{base_f},crop={TILE_SIZE}:{TILE_SIZE}:{dx * TILE_SIZE}:{dy * TILE_SIZE}[t0]"
             cmd = [
-                "ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp_jpg),
+                "ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp_png),
                 "-filter_complex", vf,
                 "-map", "[t0]", "-frames:v", "1",
                 "-c:v", "libwebp", "-quality", str(webp_quality), "-compression_level", "4",
@@ -394,7 +402,7 @@ def slice_block_ffmpeg(
         else:
             split_tags = "".join(f"[s{i}]" for i in range(n_out))
             parts = [f"{base_f},split={n_out}{split_tags}"]
-            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp_jpg)]
+            cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp_png)]
             map_args: list[str] = []
             for i, (dx, dy, _, _, out_p) in enumerate(keep_tiles):
                 parts.append(f"[s{i}]crop={TILE_SIZE}:{TILE_SIZE}:{dx * TILE_SIZE}:{dy * TILE_SIZE}[t{i}]")
@@ -408,7 +416,7 @@ def slice_block_ffmpeg(
         subprocess.run(cmd, check=True)
         return n_out
     finally:
-        tmp_jpg.unlink(missing_ok=True)
+        tmp_png.unlink(missing_ok=True)
 
 
 def build_low_zoom_tiles(layer_dir: Path, base_zoom: int, webp_quality: int) -> int:
@@ -603,7 +611,7 @@ def capture_world_tiles(
     max_zoom: int = 0,
     mask: ElevationMask | None = None,
     all_tiles: bool = False,
-    quality: int = 90,
+    quality: int = 84,
     settle: float = 0.11,
     resume: bool = False,
 ) -> tuple[str, dict[str, Any]]:
@@ -822,10 +830,10 @@ def capture_world_tiles(
                     if cx0 < warn_x or cy0 < warn_top or (cx0 + cw) > (rw - warn_x) or (cy0 + ch) > (rh - warn_bot):
                         print(f"  WARN z={z} block ({tx0},{ty0}) crop=({cx0},{cy0},{cw}x{ch}) close to UI edge!", flush=True)
 
-                    raw_jpg = bridge.capture_window(hold=True)
+                    raw_png = bridge.capture_window(hold=True, fmt="png")
                     fut = encode_pool.submit(
                         slice_block_ffmpeg,
-                        raw_jpg,
+                        raw_png,
                         cx0=cx0,
                         cy0=cy0,
                         cw=cw,
@@ -906,11 +914,11 @@ def main() -> int:
     ap.add_argument("--token", default=os.environ.get("MCO_BRIDGE_TOKEN", ""))
     ap.add_argument("--layer", choices=["topo"], default="topo")
     ap.add_argument("--min-zoom", type=int, default=2, help="Lowest zoom level captured natively (z=0..min-1 downsampled)")
-    ap.add_argument("--max-zoom", type=int, default=0, help="Highest zoom level captured natively (0=auto ~0.6-1.0 m/px)")
+    ap.add_argument("--max-zoom", type=int, default=0, help="Highest zoom level captured natively (0=auto ~0.35-0.5 m/px)")
     ap.add_argument("--tiles-dir", type=Path, default=None, help="Local staging directory (default: /tmp/mco-tiles/<world>)")
     ap.add_argument("--atlas", type=Path, default=None, help="Optional atlas .json.zst for ocean skipping")
     ap.add_argument("--all-tiles", action="store_true", help="Capture all tiles including open deep ocean")
-    ap.add_argument("--quality", type=int, default=90, help="WebP quality (default 90)")
+    ap.add_argument("--quality", type=int, default=84, help="WebP quality (default 84)")
     ap.add_argument("--settle", type=float, default=0.11, help="Seconds to wait after map pan before capture")
     ap.add_argument("--resume", action="store_true", help="Skip blocks whose output WebP tiles already exist")
     ap.add_argument("--upload", action="store_true", help="Upload captured tiles + meta.json to Cloudflare R2")

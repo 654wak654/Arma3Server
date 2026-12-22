@@ -1287,7 +1287,7 @@ export function createTileManager(onTileLoaded, opts) {
         }
     }
     function drawBase(ctx, canvas, cam, worldToScreen, screenToWorld, mapStyle, fallbackWorld, fallbackWs) {
-        if (!meta || mapStyle === "vector")
+        if (!meta)
             return { drawn: false, zoom: 0, gridStep: null };
         const layer = mapStyle === "sat" ? "sat" : "topo";
         if (!Array.isArray(meta.layers) || !meta.layers.includes(layer)) {

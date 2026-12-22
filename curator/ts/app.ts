@@ -22,26 +22,14 @@ interface AtlasGrid {
   ny: number;
   step: number;
   elev_i16_b64: string;
-  forest_u8_b64?: string;
-}
-
-interface AtlasLandcover {
-  nx: number;
-  ny: number;
-  step: number;
-  trees_u8_b64?: string;
 }
 
 interface AtlasData extends AtlasElevData {
   world?: string;
   worldSize: number;
   grid: AtlasGrid;
-  landcover?: AtlasLandcover;
-  roads?: [rtype: number, id: number, pts: Vec2[]][];
   locations?: [name: string, ltype: string, lx: number, ly: number, elev: number][];
-  buildings?: { data_b64?: string } | null;
   _elev?: Int16Array | null;
-  _bldg?: { count: number; dv: DataView } | null;
 }
 
 interface ProposalAction {
@@ -237,9 +225,8 @@ const ctx: CanvasRenderingContext2D = ctxOrNull;
 
 let atlas: AtlasData | null = null;
 let loadedWorld = "";
-let terrainCanvas: HTMLCanvasElement | null = null;
 let tileMeta: TileMeta | null = null;
-let mapStyle: MapStyle = "vector";
+let mapStyle: MapStyle = "topo";
 const tileMgr = G.createTileManager(() => draw(), { maxEntries: 480 });
 let state: CuratorState | null = null;
 let layerMode: LayerMode = "BOTH";
@@ -361,8 +348,8 @@ function syncMapStyleOptions(): void {
       opt.disabled = !hasSat;
     }
   }
-  if ((mapStyle === "topo" || mapStyle === "topodark") && !hasTopo) mapStyle = "vector";
-  if (mapStyle === "sat" && !hasSat) mapStyle = "vector";
+  if ((mapStyle === "topo" || mapStyle === "topodark") && !hasTopo && hasSat) mapStyle = "sat";
+  if (mapStyle === "sat" && !hasSat && hasTopo) mapStyle = "topo";
   sel.classList.toggle("hidden", !hasTopo && !hasSat);
   sel.value = mapStyle;
 }
@@ -379,18 +366,13 @@ async function loadAtlasForWorld(worldName: string): Promise<void> {
   ]);
   if (atlasRes.status === "fulfilled" && atlasRes.value.ok) {
     atlas = (await atlasRes.value.json()) as AtlasData;
-    terrainCanvas = buildTerrainCanvas(atlas);
+    atlas._elev = decodeElevation(atlas);
   } else {
     atlas = null;
-    terrainCanvas = null;
   }
   if (tilesRes.status === "fulfilled" && tilesRes.value.ok) {
     tileMeta = (await tilesRes.value.json()) as TileMeta;
     tileMgr.setMeta(tileMeta);
-    if (mapStyle === "vector" && Array.isArray(tileMeta.layers)) {
-      if (tileMeta.layers.includes("topo")) mapStyle = "topo";
-      else if (tileMeta.layers.includes("sat")) mapStyle = "sat";
-    }
   }
   syncMapStyleOptions();
   fitFullMap();
@@ -423,100 +405,9 @@ function decodeBase64Bytes(b64: string): Uint8Array {
   return u8;
 }
 
-function buildTerrainCanvas(at: AtlasData): HTMLCanvasElement {
-  const g = at.grid;
-  const u8 = decodeBase64Bytes(g.elev_i16_b64);
-  const elev = new Int16Array(u8.buffer);
-  const forest50 = g.forest_u8_b64 ? decodeBase64Bytes(g.forest_u8_b64) : null;
-  const lc = at.landcover || null;
-  const lcTrees = (!forest50 && lc && lc.trees_u8_b64) ? decodeBase64Bytes(lc.trees_u8_b64) : null;
-
-  const oc = document.createElement("canvas");
-  oc.width = g.nx;
-  oc.height = g.ny;
-  const octx = oc.getContext("2d");
-  if (!octx) throw new Error("Offscreen 2D context unavailable");
-  const img = octx.createImageData(g.nx, g.ny);
-  const d = img.data;
-  const invStep2 = 1.0 / (2.0 * g.step);
-
-  const sampleLc = (arr: Uint8Array | null, wx: number, wy: number): number => {
-    if (!arr || !lc) return 0;
-    const fx = Math.max(0, Math.min(lc.nx - 1.001, wx / lc.step));
-    const fy = Math.max(0, Math.min(lc.ny - 1.001, wy / lc.step));
-    const x0 = Math.floor(fx);
-    const y0 = Math.floor(fy);
-    const tx = fx - x0;
-    const ty = fy - y0;
-    const i00 = y0 * lc.nx + x0;
-    const a = (arr[i00] ?? 0) * (1 - tx) + (arr[i00 + 1] ?? 0) * tx;
-    const b = (arr[i00 + lc.nx] ?? 0) * (1 - tx) + (arr[i00 + lc.nx + 1] ?? 0) * tx;
-    return a * (1 - ty) + b * ty;
-  };
-
-  for (let iy = 0; iy < g.ny; iy++) {
-    // Flip Y so north (high Y) is top of image
-    const dstY = g.ny - 1 - iy;
-    const iyP = Math.min(g.ny - 1, iy + 1);
-    const iyM = Math.max(0, iy - 1);
-    for (let ix = 0; ix < g.nx; ix++) {
-      const idx = iy * g.nx + ix;
-      const h = elev[idx] ?? 0;
-      const p = (dstY * g.nx + ix) * 4;
-      if (h <= 0) {
-        const depth = Math.min(1, Math.abs(h) / 50);
-        d[p] = Math.round(12 - depth * 6);
-        d[p + 1] = Math.round(24 - depth * 10);
-        d[p + 2] = Math.round(38 - depth * 12);
-        d[p + 3] = 255;
-      } else {
-        const ixP = Math.min(g.nx - 1, ix + 1);
-        const ixM = Math.max(0, ix - 1);
-        const dzdx = ((elev[iy * g.nx + ixP] ?? 0) - (elev[iy * g.nx + ixM] ?? 0)) * invStep2;
-        const dzdy = ((elev[iyP * g.nx + ix] ?? 0) - (elev[iyM * g.nx + ix] ?? 0)) * invStep2;
-        const shade = Math.max(-0.35, Math.min(0.4, (-dzdx * 0.65 + dzdy * 0.65) * 1.6));
-
-        const norm = Math.min(1, h / 340);
-        let r = 24 + norm * 34;
-        let gr = 31 + norm * 36;
-        let bl = 26 + norm * 25;
-
-        let fAmt = 0;
-        if (forest50) {
-          const tc = forest50[idx] ?? 0;
-          if (tc >= 2) fAmt = Math.min(1, (tc - 1) / 14);
-        } else if (lcTrees) {
-          const tc = sampleLc(lcTrees, ix * g.step, iy * g.step);
-          if (tc >= 14) fAmt = Math.min(0.85, (tc - 12) / 70);
-        }
-        if (fAmt > 0) {
-          r = r * (1 - fAmt * 0.55) + 22 * (fAmt * 0.55);
-          gr = gr * (1 - fAmt * 0.62) + 86 * (fAmt * 0.62);
-          bl = bl * (1 - fAmt * 0.55) + 34 * (fAmt * 0.55);
-        }
-
-        const hR = elev[iy * g.nx + ixP] ?? 0;
-        const hU = elev[iyP * g.nx + ix] ?? 0;
-        const majorC = (Math.floor(h / 50) !== Math.floor(hR / 50)) || (Math.floor(h / 50) !== Math.floor(hU / 50));
-        const minorC = !majorC && ((Math.floor(h / 10) !== Math.floor(hR / 10)) || (Math.floor(h / 10) !== Math.floor(hU / 10)));
-        const sMul = (1.0 + shade) * (majorC ? 1.24 : (minorC ? 1.07 : 1.0));
-
-        d[p] = Math.max(0, Math.min(255, Math.round(r * sMul)));
-        d[p + 1] = Math.max(0, Math.min(255, Math.round(gr * sMul)));
-        d[p + 2] = Math.max(0, Math.min(255, Math.round(bl * sMul)));
-        d[p + 3] = 255;
-      }
-    }
-  }
-  octx.putImageData(img, 0, 0);
-  at._elev = elev;
-  if (at.buildings && at.buildings.data_b64) {
-    const bu8 = decodeBase64Bytes(at.buildings.data_b64);
-    at._bldg = { count: Math.floor(bu8.byteLength / 8), dv: new DataView(bu8.buffer) };
-  } else {
-    at._bldg = null;
-  }
-  return oc;
+function decodeElevation(at: AtlasData): Int16Array {
+  const u8 = decodeBase64Bytes(at.grid.elev_i16_b64);
+  return new Int16Array(u8.buffer);
 }
 
 function elevAt(wx: number, wy: number): number {
@@ -582,87 +473,24 @@ function draw(): void {
   ctx.fillStyle = "#080f18";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  // 1. Base Map: Human-Map Raster Tiles OR Machine Vector Atlas
+  // 1. Base Map: Native In-Game Raster Tiles
   const tileState = tileMgr.drawBase(ctx, canvas, cam, worldToScreen, screenToWorld, mapStyle, loadedWorld, worldSize());
   const usingTiles = tileState.drawn;
   const isLightMap = usingTiles && mapStyle === "topo";
 
-  if (!usingTiles && atlas && terrainCanvas) {
-    const [x0, yTop] = worldToScreen(0, atlas.worldSize);
-    const [x1, yBot] = worldToScreen(atlas.worldSize, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(terrainCanvas, x0, yTop, x1 - x0, yBot - yTop);
-
-    // Roads (tiered by road type & zoom level)
-    const showTracks = cam.scale > 0.08;
-    for (const rd of atlas.roads || []) {
-      const [rtype, , pts] = rd;
-      if (rtype >= 2 && !showTracks) continue;
-      const firstPt = pts[0];
-      if (!firstPt || pts.length < 2) continue;
-      ctx.beginPath();
-      const [sx0, sy0] = worldToScreen(firstPt[0], firstPt[1]);
-      ctx.moveTo(sx0, sy0);
-      for (let i = 1; i < pts.length; i++) {
-        const pt = pts[i];
-        if (!pt) continue;
-        const [sx, sy] = worldToScreen(pt[0], pt[1]);
-        ctx.lineTo(sx, sy);
-      }
-      if (rtype === 0) {
-        ctx.strokeStyle = "rgba(180, 198, 218, 0.42)";
-        ctx.lineWidth = Math.max(1.2, cam.scale * 16);
-      } else if (rtype === 1) {
-        ctx.strokeStyle = "rgba(130, 150, 172, 0.30)";
-        ctx.lineWidth = Math.max(0.8, cam.scale * 10);
-      } else {
-        ctx.strokeStyle = "rgba(110, 125, 140, 0.22)";
-        ctx.lineWidth = 0.8;
-      }
-      ctx.stroke();
-    }
-
-    // Rotated building footprints (schema 3 atlas)
-    if (atlas._bldg && cam.scale > 0.055) {
-      const { count, dv } = atlas._bldg;
-      const [wxMin, wyTopView] = screenToWorld(-20, -20);
-      const [wxMax, wyBotView] = screenToWorld(canvas.width + 20, canvas.height + 20);
-      const bCols = ["rgba(166,150,130,0.85)", "rgba(217,119,6,0.88)", "rgba(125,145,168,0.85)", "rgba(226,232,240,0.9)", "rgba(130,122,114,0.7)"] as const;
-      for (let i = 0; i < count; i++) {
-        const off = i * 8;
-        const bx = dv.getUint16(off, true);
-        const by = dv.getUint16(off + 2, true);
-        if (bx < wxMin || bx > wxMax || by < wyBotView || by > wyTopView) continue;
-        const bw = dv.getUint8(off + 4);
-        const bl = dv.getUint8(off + 5);
-        const bdir = dv.getUint8(off + 6);
-        const bkind = dv.getUint8(off + 7);
-        const pw = Math.max(1.5, bw * cam.scale);
-        const pl = Math.max(1.5, bl * cam.scale);
-        const [sx, sy] = worldToScreen(bx, by);
-        ctx.save();
-        ctx.translate(sx, sy);
-        if (bdir !== 0) ctx.rotate((bdir * Math.PI) / 180);
-        ctx.fillStyle = bCols[bkind] ?? bCols[0];
-        ctx.fillRect(-pw / 2, -pl / 2, pw, pl);
-        ctx.restore();
-      }
-    }
-
-    // Named locations (shown on Vector and lightly overlaid on Satellite; Topo already has native labels)
-    if (!usingTiles || mapStyle === "sat") {
-      ctx.font = "11px 'IBM Plex Sans', sans-serif";
-      ctx.textAlign = "center";
-      for (const loc of atlas.locations || []) {
-        const [name, ltype, lx, ly, elev] = loc;
-        if (!name || ltype === "NameMarine") continue;
-        const major = ltype === "NameCityCapital" || ltype === "NameCity" || ltype === "Airport";
-        if (!major && cam.scale < 0.055) continue;
-        const [sx, sy] = worldToScreen(lx, ly);
-        if (sx < -40 || sx > canvas.width + 40 || sy < -20 || sy > canvas.height + 20) continue;
-        ctx.fillStyle = major ? "rgba(215, 228, 242, 0.72)" : "rgba(145, 165, 185, 0.55)";
-        ctx.fillText(ltype === "Hill" ? `${name} (${elev}m)` : name, sx, sy);
-      }
+  // Named locations (lightly overlaid on Satellite or untiled maps; Topo already has native labels)
+  if (atlas && (!usingTiles || mapStyle === "sat")) {
+    ctx.font = "11px 'IBM Plex Sans', sans-serif";
+    ctx.textAlign = "center";
+    for (const loc of atlas.locations || []) {
+      const [name, ltype, lx, ly, elev] = loc;
+      if (!name || ltype === "NameMarine") continue;
+      const major = ltype === "NameCityCapital" || ltype === "NameCity" || ltype === "Airport";
+      if (!major && cam.scale < 0.055) continue;
+      const [sx, sy] = worldToScreen(lx, ly);
+      if (sx < -40 || sx > canvas.width + 40 || sy < -20 || sy > canvas.height + 20) continue;
+      ctx.fillStyle = major ? "rgba(215, 228, 242, 0.72)" : "rgba(145, 165, 185, 0.55)";
+      ctx.fillText(ltype === "Hill" ? `${name} (${elev}m)` : name, sx, sy);
     }
   }
 

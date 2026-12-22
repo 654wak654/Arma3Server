@@ -1088,11 +1088,11 @@ class TestCuratorRemediation(unittest.TestCase):
             sys.path.insert(0, tools_dir)
         import capture_tiles
 
-        # Auto zoom targets ~0.6-1.0 m/px across standard Arma 3 terrains
-        self.assertEqual(capture_tiles.auto_max_zoom(8192), 5)    # Stratis
-        self.assertEqual(capture_tiles.auto_max_zoom(12800), 6)   # Malden / Livonia / Takistan
-        self.assertEqual(capture_tiles.auto_max_zoom(15360), 6)   # Tanoa / Chernarus
-        self.assertEqual(capture_tiles.auto_max_zoom(30720), 7)   # Altis
+        # Auto zoom targets ~0.35-0.5 m/px across standard Arma 3 terrains
+        self.assertEqual(capture_tiles.auto_max_zoom(8192), 6)    # Stratis
+        self.assertEqual(capture_tiles.auto_max_zoom(12800), 7)   # Malden / Livonia / Takistan
+        self.assertEqual(capture_tiles.auto_max_zoom(15360), 7)   # Tanoa / Chernarus
+        self.assertEqual(capture_tiles.auto_max_zoom(30720), 8)   # Altis
 
         # ElevationMask detects land vs open ocean and handles landlocked maps gracefully
         island_mask = capture_tiles.ElevationMask(1000, 11, 11, 100, [-50] * 121)

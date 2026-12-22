@@ -28,9 +28,9 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
    cd Arma3Server/curator
    npm ci && npm run build   # compiles ts/*.ts -> sidecar/static/*.js (needed once locally; Docker builds automatically)
    cd sidecar
-   # Optional: pip install -r requirements.txt  (also supports stdlib REST fallback)
+   # Python 3.14+ works directly via stdlib compression.zstd; Python < 3.14 needs .venv (backports.zstd)
    export GEMINI_API_KEY="your-key"
-   python3 server.py --mode SHADOW --host 127.0.0.1 --port 18770 --ingest-port 18771 --allow-unauthenticated
+   ../.venv/bin/python -B server.py --mode SHADOW --host 127.0.0.1 --port 18770 --ingest-port 18771 --allow-unauthenticated
    ```
    *(Add `--dry-mock` to test the full pipeline & dashboard without spending API credits — note `--dry-mock` implies unauthenticated local ingest. Dashboard serves on `:18770`; Arma extension ingests on loopback-only `:18771`.)*
    Open `http://127.0.0.1:18770` in your browser.
@@ -49,12 +49,12 @@ The **sole server-only MCo mod** (`-serverMod=@mco_curator`, zero player downloa
 4. **Adding a New Map (Machine Atlas + Native In-Game Map Tiles):**
    Load the new terrain in Arma 3 (Mission/Zeus preview or Eden Editor) with `@mco_dev_bridge` active, then run:
    ```bash
-   python3 Arma3Server/curator/tools/extract_atlas.py
+   Arma3Server/curator/.venv/bin/python -B Arma3Server/curator/tools/extract_atlas.py
    ```
    This single command:
    - Extracts the compact machine atlas (`maps/<world>.json.zst` — heightmap, roads, bridges, landmarks, rotated buildings, forest density) into `Arma3Server/curator/maps/`, syncs it to `taf/debrief/maps/`, and uploads `curator-maps/<world>.json.zst` to R2.
    - Refreshes `data/modpack.json` (in Mission preview; skipped automatically in Eden Editor or with `--skip-modpack`).
-   - Captures native multi-scale in-game map tiles (`In-Game Topo` via fullscreen borderless `RscMapControl`, auto-selecting `maxZoom` for ~0.6–1.0 m/px and skipping open deep ocean), uploads `map-tiles/<world>/` to R2 (`mts2`), and cleans up temporary staging files.
+   - Captures lossless PNG blocks from fullscreen borderless `RscMapControl` and slices WebP (`Q=84`) tiles (`In-Game Topo`, auto-selecting `maxZoom` for ~0.35–0.5 m/px and skipping open deep ocean), uploads `map-tiles/<world>/` to R2 (`mts2`), and cleans up temporary staging files.
    *(Useful flags: `--skip-tiles`, `--tiles-only`, `--resume`, `--no-upload`, `--tiles-max-zoom N`, `--upload-only`.)*
 
 ## Linux Dedicated Server Build & `curator.mcore.xyz` Deployment (`Arma3Server`)

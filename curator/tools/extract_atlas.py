@@ -3,15 +3,15 @@
 (data/modpack.json), and native multi-scale in-game map tiles (R2 map-tiles/<world>/)
 from a live Arma 3 session via mco_dev_bridge.
 
-Usage:
+Usage (Python 3.14+ stdlib, or Arma3Server/curator/.venv/bin/python on <3.14):
     # Full onboarding for the currently loaded Arma 3 terrain (atlas + modpack + tiles -> R2):
-    python3 extract_atlas.py
+    ../.venv/bin/python -B extract_atlas.py
 
     # Atlas + modpack only (skip tile capture):
-    python3 extract_atlas.py --skip-tiles
+    ../.venv/bin/python -B extract_atlas.py --skip-tiles
 
     # Tiles only (reuses existing maps/<world>.json.zst as ocean mask):
-    python3 extract_atlas.py --tiles-only
+    ../.venv/bin/python -B extract_atlas.py --tiles-only
 """
 
 from __future__ import annotations
@@ -712,9 +712,9 @@ def main() -> int:
     ap.add_argument("--skip-tiles", action="store_true", help="Skip capturing/uploading native in-game map tiles")
     ap.add_argument("--tiles-only", action="store_true", help="Only capture/upload native map tiles (skip atlas & modpack)")
     ap.add_argument("--tiles-min-zoom", type=int, default=2, help="Lowest zoom level captured natively (default 2)")
-    ap.add_argument("--tiles-max-zoom", type=int, default=0, help="Highest zoom level captured natively (0=auto ~0.6-1.0 m/px)")
+    ap.add_argument("--tiles-max-zoom", type=int, default=0, help="Highest zoom level captured natively (0=auto ~0.35-0.5 m/px)")
     ap.add_argument("--tiles-dir", type=Path, default=None, help="Explicit local directory to stage/keep captured tiles")
-    ap.add_argument("--tiles-quality", type=int, default=90, help="WebP quality for map tiles (default 90)")
+    ap.add_argument("--tiles-quality", type=int, default=84, help="WebP quality for map tiles (default 84)")
     ap.add_argument("--tiles-settle", type=float, default=0.11, help="Seconds to wait after each map pan (default 0.11)")
     ap.add_argument("--all-tiles", action="store_true", help="Capture open deep-ocean tiles too (do not skip via elevation mask)")
     ap.add_argument("--resume", action="store_true", help="Resume an interrupted tile capture in --tiles-dir / temp staging dir")

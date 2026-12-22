@@ -8,7 +8,7 @@ export type Vec2 = [number, number];
 export type Vec3 = [number, number, number];
 export type PosLike = readonly number[];
 export type RgbaTuple = [number, number, number, number];
-export type MapStyle = "topo" | "topodark" | "sat" | "vector";
+export type MapStyle = "topo" | "topodark" | "sat";
 export type VehicleKind = "" | "UAV" | "MORTAR" | "STATIC" | "BOAT" | "PLANE" | "HELI" | "ARMOR" | "ARMED_VEH" | "VEH";
 export type OrdnanceKind = "smoke" | "flare" | "rocket" | "shell" | "cannon" | "bomb" | "mortar" | "grenade" | (string & {});
 
@@ -1461,7 +1461,7 @@ export function createTileManager(onTileLoaded?: () => void, opts?: TileManagerO
     fallbackWorld: string,
     fallbackWs: number,
   ): DrawBaseResult {
-    if (!meta || mapStyle === "vector") return { drawn: false, zoom: 0, gridStep: null };
+    if (!meta) return { drawn: false, zoom: 0, gridStep: null };
     const layer = mapStyle === "sat" ? "sat" : "topo";
     if (!Array.isArray(meta.layers) || !meta.layers.includes(layer)) {
       return { drawn: false, zoom: 0, gridStep: null };
