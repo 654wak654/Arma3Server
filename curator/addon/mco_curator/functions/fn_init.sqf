@@ -1076,6 +1076,13 @@ addMissionEventHandler ["MarkerDeleted", {
 
     [{
         params ["_bindFn"];
+        private _me = player;
+        if (!isNull _me && { alive _me }) then {
+            private _tm = assignedTeam _me;
+            if (_tm != "" && { _tm isNotEqualTo (_me getVariable ["mco_curator_tm", ""]) }) then {
+                _me setVariable ["mco_curator_tm", _tm, true];
+            };
+        };
         private _p = missionNamespace getVariable ["ace_player", player];
         if (isNull _p) exitWith {};
         private _c0 = getAssignedCuratorLogic _p;

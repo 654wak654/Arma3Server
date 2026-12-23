@@ -217,6 +217,10 @@ class WorldModel:
         self.assets: list[list[Any]] = []
         self.recent_ordnance: list[dict[str, Any]] = []
         self.recent_kills: list[dict[str, Any]] = []
+        self.recent_shots: list[dict[str, Any]] = []
+        self.recent_blasts: list[dict[str, Any]] = []
+        self.recent_uncon: list[dict[str, Any]] = []
+        self.player_trails: dict[str, list[list[Any]]] = {}
 
         self.fps: float = 50.0
         self.total_ai: int = 0
@@ -266,6 +270,10 @@ class WorldModel:
         self.assets.clear()
         self.recent_ordnance.clear()
         self.recent_kills.clear()
+        self.recent_shots.clear()
+        self.recent_blasts.clear()
+        self.recent_uncon.clear()
+        self.player_trails.clear()
         self.static_sr_los.clear()
         self.blast_los.clear()
         self._blast_los_time.clear()
@@ -287,6 +295,27 @@ class WorldModel:
 
     def is_enemy_side(self, sd: str) -> bool:
         return sd in self.enemy_sides
+
+    def _record_player_trail(self, uid: str, t: float, pos: list[float], veh: str, team: str, alive: bool) -> None:
+        if not uid or len(pos) < 2 or (pos[0] == 0.0 and pos[1] == 0.0):
+            return
+        pt_t = round(float(t), 1)
+        px = round(float(pos[0]))
+        py = round(float(pos[1]))
+        vh_flag = 1 if veh else 0
+        tm = team or "MAIN"
+        al_flag = 1 if alive else 0
+        pts = self.player_trails.setdefault(uid, [])
+        if pts:
+            prev = pts[-1]
+            if pt_t < float(prev[0]):
+                return
+            moved = math.hypot(px - float(prev[1]), py - float(prev[2]))
+            if moved < 8.0 and prev[3] == vh_flag and prev[4] == tm and prev[5] == al_flag:
+                return
+        pts.append([pt_t, px, py, vh_flag, tm, al_flag])
+        if len(pts) > 2400:
+            pts.pop(0)
 
     def _find_player(self, uid: str, name: str) -> PlayerState | None:
         if uid and uid in self.players:
@@ -740,6 +769,9 @@ class WorldModel:
                     spectator=is_spec,
                 )
                 self._player_obs_t[uid] = t
+                if not is_spec:
+                    p_cur = self.players[uid]
+                    self._record_player_trail(uid, t, p_cur.pos, p_cur.vehicle, p_cur.team, p_cur.alive)
             for gone in list(self.players.keys()):
                 if gone not in seen_uids:
                     del self.players[gone]
@@ -818,6 +850,8 @@ class WorldModel:
                     if "vid" in pd:
                         pl.veh_id = str(pd["vid"] or "")
                     self._player_obs_t[uid] = t
+                    if not pl.spectator:
+                        self._record_player_trail(uid, t, pl.pos, pl.vehicle, pl.team, pl.alive)
 
         elif kind == "slice_b":
             for gd in pkt.get("g", []):
@@ -935,6 +969,7 @@ class WorldModel:
                             if vpos is not None:
                                 kp.pos = [vpos[0], vpos[1], vpos[2] if len(vpos) > 2 else kp.pos[2]]
                             self._player_obs_t[kp.uid] = et
+                            self._record_player_trail(kp.uid, et, kp.pos, kp.vehicle, kp.team, kp.alive)
                     if kg is not None and not ed.get("player"):
                         if kg.count > 0 and et > kg.last_obs_t:
                             kg.count = max(0, kg.count - 1)
@@ -1050,6 +1085,10 @@ class WorldModel:
                                 )
                             )
                         ]
+                    if vbpos is not None:
+                        self.recent_blasts.append({"t": et, "pos": [round(vbpos[0]), round(vbpos[1])], "cls": bcls})
+                        if len(self.recent_blasts) > 15:
+                            self.recent_blasts.pop(0)
                     signals.append({"type": "blast", "data": ed, "t": et})
                 elif ek == "shot":
                     spos = self._valid_pos(ed.get("pos"))
@@ -1078,15 +1117,34 @@ class WorldModel:
                                             sg.turret_dir = sdir
                                         else:
                                             sg.direction = sdir
+                    if spos is not None:
+                        self.recent_shots.append({
+                            "t": et,
+                            "pos": [round(spos[0]), round(spos[1])],
+                            "sup": bool(ed.get("sup")),
+                            "heavy": bool(ed.get("heavy")),
+                        })
+                        if len(self.recent_shots) > 40:
+                            self.recent_shots.pop(0)
                     signals.append({"type": "shot", "data": ed, "t": et})
                 elif ek == "ace_uncon":
                     up = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
+                    upos = self._valid_pos(ed.get("pos"))
                     if up is not None and up.alive and et >= self._player_obs_t.get(up.uid, -1.0):
                         up.unconscious = bool(ed.get("state", False))
-                        upos = self._valid_pos(ed.get("pos"))
                         if upos is not None:
                             up.pos = [upos[0], upos[1], upos[2] if len(upos) > 2 else up.pos[2]]
                         self._player_obs_t[up.uid] = et
+                    if ed.get("state"):
+                        rpos = upos or (up.pos if up is not None else None)
+                        if rpos is not None and len(rpos) >= 2 and (rpos[0] != 0.0 or rpos[1] != 0.0):
+                            self.recent_uncon.append({
+                                "t": et,
+                                "pos": [round(float(rpos[0])), round(float(rpos[1]))],
+                                "name": str(ed.get("name") or (up.name if up is not None else "Player")),
+                            })
+                            if len(self.recent_uncon) > 15:
+                                self.recent_uncon.pop(0)
                     signals.append({"type": "ace_uncon", "data": ed, "t": et})
                 elif ek == "ace_captive":
                     cgid = int(ed.get("gid", -1))
@@ -1129,6 +1187,7 @@ class WorldModel:
                         if rp.name in self.spectators:
                             self.spectators = [s for s in self.spectators if s != rp.name]
                         self._player_obs_t[rp.uid] = et
+                        self._record_player_trail(rp.uid, et, rp.pos, rp.vehicle, rp.team, rp.alive)
                     signals.append({"type": "player_respawn", "data": ed, "t": et})
                 elif ek == "player_veh":
                     vp = self._find_player(str(ed.get("uid", "")), str(ed.get("name", "")))
@@ -1148,6 +1207,8 @@ class WorldModel:
                         if "dir" in ed:
                             vp.direction = int(ed["dir"])
                         self._player_obs_t[vp.uid] = et
+                        if not vp.spectator:
+                            self._record_player_trail(vp.uid, et, vp.pos, vp.vehicle, vp.team, vp.alive)
                     signals.append({"type": "player_veh", "data": ed, "t": et})
                 elif ek == "task_state":
                     resolved_tk = self._apply_task_state(

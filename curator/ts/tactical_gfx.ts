@@ -76,6 +76,15 @@ export interface DrawSoldierOptions {
 export interface DrawSquadUnitsOptions {
   presenterMode?: boolean;
   isLightMap?: boolean;
+  tetherTo?: Vec2 | null;
+}
+
+export interface MountedSplit {
+  mounted: SquadUnitTuple[];
+  dismounted: SquadUnitTuple[];
+  vehX: number;
+  vehY: number;
+  vehDir: number | null;
 }
 
 export type RawMarkerArray = [
@@ -676,13 +685,14 @@ export function drawEnemySoldier(
   ctx.closePath();
   ctx.fillStyle = st === 1 ? "#f97316" : st === 2 ? "#38bdf8" : fillCol;
   ctx.fill();
-  ctx.strokeStyle = role === "L" ? "#fde047" : "rgba(10, 14, 20, 0.85)";
-  ctx.lineWidth = role === "L" ? 1.5 : 1.0;
+  const isLeader = role === "L" || role === "LV";
+  ctx.strokeStyle = isLeader ? "#fde047" : "rgba(10, 14, 20, 0.85)";
+  ctx.lineWidth = isLeader ? 1.5 : 1.0;
   ctx.stroke();
   ctx.restore();
 
-  if (role && role !== "V" && scale > 0.24) {
-    const tag = role === "L" ? "★" : role === "A" ? "AT" : role === "G" ? "MG" : role === "M" ? "+" : "";
+  if (role && scale > 0.24) {
+    const tag = isLeader ? "★" : role === "A" ? "AT" : role === "G" ? "MG" : role === "M" ? "+" : role === "V" ? "V" : "";
     if (tag) {
       ctx.save();
       ctx.font = "bold 9px 'IBM Plex Mono', monospace";
@@ -691,11 +701,76 @@ export function drawEnemySoldier(
       ctx.strokeStyle = "rgba(8, 13, 20, 0.90)";
       ctx.lineWidth = 2.6;
       ctx.strokeText(tag, sx, sy - r - 3);
-      ctx.fillStyle = role === "L" ? "#fde047" : (o.tagColor || "#fecaca");
+      ctx.fillStyle = isLeader ? "#fde047" : (o.tagColor || "#fecaca");
       ctx.fillText(tag, sx, sy - r - 3);
       ctx.restore();
     }
   }
+}
+
+export function splitMountedSquadUnits(
+  units: readonly (SquadUnitTuple | null | undefined)[] | null | undefined,
+  fallbackX: number,
+  fallbackY: number,
+  fallbackDir: number | null | undefined,
+  vKind: string,
+): MountedSplit | null {
+  if (!Array.isArray(units) || units.length === 0) return null;
+  const valid = units.filter((u): u is SquadUnitTuple => Boolean(u && u.length >= 2));
+  if (valid.length === 0) return null;
+
+  const lvUnits: SquadUnitTuple[] = [];
+  const vUnits: SquadUnitTuple[] = [];
+  const lUnits: SquadUnitTuple[] = [];
+  const footUnits: SquadUnitTuple[] = [];
+  for (const u of valid) {
+    const role = u[4] || "";
+    if (role === "LV") lvUnits.push(u);
+    else if (role === "V") vUnits.push(u);
+    else if (role === "L") lUnits.push(u);
+    else footUnits.push(u);
+  }
+
+  const isSingleSeatStatic = vKind === "STATIC" || vKind === "MORTAR";
+  const mounted: SquadUnitTuple[] = [...lvUnits, ...vUnits];
+  const dismounted: SquadUnitTuple[] = [...footUnits];
+  for (const lu of lUnits) {
+    if (lvUnits.length > 0) {
+      dismounted.push(lu);
+    } else if (vUnits.length === 0) {
+      mounted.push(lu);
+    } else if (isSingleSeatStatic) {
+      dismounted.push(lu);
+    } else {
+      let minD = Infinity;
+      for (const vu of vUnits) {
+        const d = Math.hypot(lu[0] - vu[0], lu[1] - vu[1]);
+        if (d < minD) minD = d;
+      }
+      if (minD <= 12) mounted.push(lu);
+      else dismounted.push(lu);
+    }
+  }
+
+  let vehX = fallbackX;
+  let vehY = fallbackY;
+  let vehDir: number | null = fallbackDir ?? null;
+  if (mounted.length > 0) {
+    let sx = 0;
+    let sy = 0;
+    for (const mu of mounted) {
+      sx += mu[0];
+      sy += mu[1];
+    }
+    vehX = sx / mounted.length;
+    vehY = sy / mounted.length;
+    if (mounted.length === 1 && mounted[0]?.[2] != null) {
+      vehDir = mounted[0][2];
+    } else if (vehDir == null && mounted[0]?.[2] != null) {
+      vehDir = mounted[0][2];
+    }
+  }
+  return { mounted, dismounted, vehX, vehY, vehDir };
 }
 
 export function drawSquadUnits(
@@ -722,7 +797,7 @@ export function drawSquadUnits(
       ? (isLightMap ? "rgba(220, 38, 38, 0.90)" : "rgba(248, 113, 113, 0.78)")
       : (isLightMap ? "rgba(217, 119, 6, 0.92)" : "rgba(251, 146, 60, 0.80)");
 
-  const ldrU = units.find((u): u is SquadUnitTuple => Boolean(u && u[4] === "L"));
+  const ldrU = units.find((u): u is SquadUnitTuple => Boolean(u && (u[4] === "L" || u[4] === "LV")));
   const [lx, ly] = ldrU ? worldToScreen(ldrU[0], ldrU[1]) : [fallbackSx, fallbackSy];
 
   // High-contrast two-pass dashed tether lines (dark backing + faction foreground) so lines stay crisp on any map
@@ -731,6 +806,9 @@ export function drawSquadUnits(
     if (!u || u.length < 2) continue;
     const [ux, uy] = worldToScreen(u[0], u[1]);
     if (Math.hypot(ux - lx, uy - ly) > 1.5) segs.push([ux, uy]);
+  }
+  if (o.tetherTo && Math.hypot(o.tetherTo[0] - lx, o.tetherTo[1] - ly) > 1.5) {
+    segs.push(o.tetherTo);
   }
   if (segs.length > 0) {
     ctx.save();

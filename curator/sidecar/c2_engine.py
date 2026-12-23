@@ -192,11 +192,11 @@ class C2Engine:
             o for o in self.wm.groups.values()
             if o.side == g.side and o.combat_effective > 0 and not is_looter_faction(o.faction)
         ]
-        has_same_fac_lr = any(o.radio_tier == "LR" and o.faction == g.faction for o in same_side)
+        factions_with_lr = {o.faction for o in same_side if o.radio_tier == "LR"}
 
         visited: set[int] = {g.gid}
         q: collections.deque[GroupState] = collections.deque([g])
-        reached_radio_peer = g.radio_tier == "SR"
+        reached_sr_cmd = g.radio_tier == "SR" and g.faction not in factions_with_lr
         result = False
         while q:
             cur = q.popleft()
@@ -209,14 +209,14 @@ class C2Engine:
                 if o.radio_tier == "LR":
                     result = True
                     break
-                if o.radio_tier == "SR":
-                    reached_radio_peer = True
+                if o.radio_tier == "SR" and o.faction not in factions_with_lr:
+                    reached_sr_cmd = True
                 visited.add(o.gid)
                 q.append(o)
             if result:
                 break
         if not result:
-            result = (not has_same_fac_lr) and reached_radio_peer
+            result = reached_sr_cmd
         self._reach_cache[g.gid] = result
         return result
 

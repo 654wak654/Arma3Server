@@ -64,6 +64,11 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
     rep_lats: list[int] = []
     rep_cost = 0.0
     rep_calls = 0
+    rep_in = 0
+    rep_cached = 0
+    rep_out = 0
+    rep_thought = 0
+    seen_turns: set[tuple[Any, str, int]] = set()
 
     def snapshot() -> UiSnapshot:
         s_lats = sorted(rep_lats)
@@ -80,6 +85,10 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
                     "calls": rep_calls,
                     "latency_p50_ms": p50,
                     "latency_p95_ms": p95,
+                    "input_tokens": rep_in,
+                    "cached_tokens": rep_cached,
+                    "output_tokens": rep_out,
+                    "thought_tokens": rep_thought,
                     "est_cost_usd": round(rep_cost, 4),
                 },
             },
@@ -140,16 +149,38 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
                 pr_raw = data.get("proposal", data)
                 if isinstance(pr_raw, dict) and pr_raw.get("proposal_id"):
                     fields = {k: pr_raw[k] for k in ProposalRecord.__dataclass_fields__ if k in pr_raw}
-                    pipe.fsm.proposals.append(ProposalRecord(**fields))
+                    pr_rec = ProposalRecord(**fields)
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                    turn_key = (entry.get("t"), pr_rec.hat, int(pr_rec.latency_ms or 0))
+                    is_first_in_turn = (not bool(usage.get("shared_turn"))) and (turn_key not in seen_turns)
+                    if is_first_in_turn:
+                        seen_turns.add(turn_key)
+                        rep_calls += 1
+                        lat_v = int(pr_rec.latency_ms or 0)
+                        if lat_v > 0:
+                            rep_lats.append(lat_v)
+                        u_in = int(usage.get("input", 0) or pr_rec.input_tokens or 0)
+                        u_cached = int(usage.get("cached", 0) or pr_rec.cached_tokens or 0)
+                        u_out = int(usage.get("output", 0) or pr_rec.output_tokens or 0)
+                        u_thought = int(usage.get("thought", 0) or pr_rec.thought_tokens or 0)
+                        u_eff = {"input": u_in, "cached": u_cached, "output": u_out, "thought": u_thought}
+                        u_cost = pr_rec.est_cost_usd or (
+                            round(estimate_usage_cost(str(pr_rec.model), u_eff), 6) if (u_in > 0 or u_out > 0 or u_thought > 0) else 0.0
+                        )
+                        if pr_rec.input_tokens == 0 and u_in > 0:
+                            pr_rec.input_tokens = u_in
+                            pr_rec.cached_tokens = u_cached
+                            pr_rec.output_tokens = u_out
+                            pr_rec.thought_tokens = u_thought
+                            pr_rec.est_cost_usd = u_cost
+                        rep_in += u_in
+                        rep_cached += u_cached
+                        rep_out += u_out
+                        rep_thought += u_thought
+                        rep_cost += u_cost
+                    pipe.fsm.proposals.append(pr_rec)
                     if len(pipe.fsm.proposals) > 120:
                         pipe.fsm.proposals.pop(0)
-                    rep_calls += 1
-                    lat_v = int(pr_raw.get("latency_ms", 0) or 0)
-                    if lat_v > 0:
-                        rep_lats.append(lat_v)
-                    usage = data.get("usage") or {}
-                    if isinstance(usage, dict) and usage.get("input"):
-                        rep_cost += estimate_usage_cost(str(pr_raw.get("model", "")), usage)
                     frames.append(snapshot())
             elif rtype == "proposal_rating":
                 pid = str(data.get("proposal_id", ""))
@@ -344,6 +375,20 @@ class CuratorApp:
         self._tile_cache_max = 512
         self._tile_meta_url = os.environ.get("MCO_META_URL", "https://mts2.mcore.xyz").strip().rstrip("/")
         self._tile_prefix = os.environ.get("CURATOR_TILES_PREFIX", "map-tiles").strip("/")
+        self._maps_prefix = os.environ.get("CURATOR_MAPS_PREFIX", "curator-maps").strip("/")
+        self._modpack_bytes: bytes = json.dumps({"vehicles": self.catalog.vehicles}, separators=(",", ":")).encode("utf-8")
+
+    def fetch_atlas(self, world: str) -> IslandAtlas | None:
+        w = world.strip()
+        if not w:
+            return None
+        with self._tile_lock:
+            atlas = IslandAtlas.load(w, meta_url=self._tile_meta_url, maps_prefix=self._maps_prefix)
+        if atlas is not None:
+            with self.lock:
+                if self.wm.atlas is None and self.wm.world.lower() == atlas.world.lower():
+                    self.wm.atlas = atlas
+        return atlas
 
     def _tile_cache_put(self, key: str, val: bytes | None) -> None:
         with self._tile_lock:
@@ -593,6 +638,8 @@ class CuratorApp:
                 return self.drain_commands_ndjson(ack_cseq=ack_cseq)
 
             res = self.pipeline.step(pkt, self.llm, llm_busy=self._llm_busy, allow_stand_downs=True)
+            if kind == "scan_meta" and self.wm.atlas is None and self._tile_meta_url:
+                threading.Thread(target=self.fetch_atlas, args=(self.wm.world,), daemon=True).start()
             if kind == "scan_done":
                 self._resync_pending = False
             elif not self.wm.scan_completed and self._epoch_first_pkt_wall > 0.0 and (time.time() - self._epoch_first_pkt_wall) > 45.0:
@@ -695,17 +742,19 @@ class CuratorApp:
                     fsm_st=fsm_st,
                     dist_intel=dist_intel,
                     gt=gt,
+                    usage=usage,
                 )
-                for pr in created:
+                for idx, pr in enumerate(created):
                     if pr.status == "executed":
                         pr.action_id = self._dispatch_action_locked(pr.action, snap_id, t_snap)
                         self._enqueue_zeus_notice_locked("AUTO", pr)
                     elif pr.status == "pending":
                         self._enqueue_zeus_notice_locked("PENDING", pr)
+                    rec_usage = usage if idx == 0 else {"input": 0, "cached": 0, "output": 0, "thought": 0, "shared_turn": True}
                     self.recorder.write(
                         "proposal",
                         t_snap,
-                        {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": usage},
+                        {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": rec_usage},
                     )
         finally:
             wake_b_followup = False
@@ -1006,16 +1055,37 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
                 self._send_json(200, app.ui_state())
                 return
 
+            if path == "/api/modpack":
+                self._send_bytes(
+                    200,
+                    "application/json; charset=utf-8",
+                    app._modpack_bytes,
+                    cache_control="public, max-age=3600",
+                )
+                return
+
+            if path == "/api/trails":
+                with app.lock:
+                    trail_payload = {
+                        "op_epoch": app.wm.epoch,
+                        "trails": {uid: list(pts) for uid, pts in app.wm.player_trails.items()},
+                    }
+                self._send_json(200, trail_payload)
+                return
+
             if path == "/api/atlas":
                 qs = parse_qs(parsed.query)
                 req_world = (qs.get("world") or [""])[0].strip()
                 with app.lock:
                     target_world = req_world or app.wm.world or "Altis"
-                    if app.wm.atlas is not None and app.wm.atlas.world.lower() == target_world.lower():
-                        atlas = app.wm.atlas
-                    else:
-                        atlas = IslandAtlas.load(target_world)
+                    atlas = (
+                        app.wm.atlas
+                        if (app.wm.atlas is not None and app.wm.atlas.world.lower() == target_world.lower())
+                        else None
+                    )
                     wsz = app.wm.world_size
+                if atlas is None:
+                    atlas = app.fetch_atlas(target_world)
                 if atlas is None:
                     self._send_json(404, {"error": "atlas_not_found", "world": target_world, "world_size": wsz})
                 else:

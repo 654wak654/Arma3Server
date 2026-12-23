@@ -96,6 +96,11 @@ class ProposalRecord:
     decided_by: str = ""
     action_id: str = ""
     sqf_audit: str = ""  # "" | "ok:..." | "err:..."
+    input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    thought_tokens: int = 0
+    est_cost_usd: float = 0.0
 
 
 class CuratorFSM:
@@ -332,6 +337,12 @@ class CuratorFSM:
                     transitions.append(tr)
                 return transitions
 
+        def _enter_active_contact() -> str | None:
+            tr_ac = self._transition("ACTIVE_CONTACT")
+            if tr_ac and picture is not None:
+                self._battered_sites_reported.update(picture.newly_battered_sites(self._battered_sites_reported))
+            return tr_ac
+
         if self.state == "STAGING":
             def _cue_outside_base(pos: list[Any] | None) -> bool:
                 if not pos or len(pos) < 2:
@@ -345,7 +356,7 @@ class CuratorFSM:
                 for it in new_intel
             )
             if has_new_contact:
-                tr = self._transition("ACTIVE_CONTACT")
+                tr = _enter_active_contact()
                 if tr:
                     transitions.append(tr)
             elif has_staging_cue:
@@ -359,7 +370,7 @@ class CuratorFSM:
 
         elif self.state == "LIVING_WORLD":
             if has_new_contact:
-                tr = self._transition("ACTIVE_CONTACT")
+                tr = _enter_active_contact()
                 if tr:
                     transitions.append(tr)
             elif has_new_cue:
@@ -369,7 +380,7 @@ class CuratorFSM:
 
         elif self.state == "ALERT_INVESTIGATING":
             if has_new_contact:
-                tr = self._transition("ACTIVE_CONTACT")
+                tr = _enter_active_contact()
                 if tr:
                     transitions.append(tr)
             elif (now - max(self.last_alert_time, self.state_entered_at)) > 480.0:
@@ -378,10 +389,11 @@ class CuratorFSM:
                     transitions.append(tr)
 
         elif self.state == "ACTIVE_CONTACT":
-            newly_battered = picture.newly_battered_sites(self._battered_sites_reported) if picture is not None else []
+            contact_broken = (now - self.last_contact_time) > 180.0
+            can_check_battered = picture is not None and (now - self.state_entered_at) >= 30.0 and not has_new_contact
+            newly_battered = picture.newly_battered_sites(self._battered_sites_reported) if can_check_battered else []
             if newly_battered:
                 self._battered_sites_reported.update(newly_battered)
-            contact_broken = (now - self.last_contact_time) > 180.0
             if newly_battered or contact_broken:
                 tr = self._transition("REORGANIZE")
                 if tr:
@@ -389,7 +401,7 @@ class CuratorFSM:
 
         elif self.state == "REORGANIZE":
             if has_new_contact:
-                tr = self._transition("ACTIVE_CONTACT")
+                tr = _enter_active_contact()
                 if tr:
                     transitions.append(tr)
             elif has_new_cue and (now - self.state_entered_at) > 90.0:

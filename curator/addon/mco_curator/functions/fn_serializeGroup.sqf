@@ -30,7 +30,13 @@ private _cap = { _x getVariable ["ace_captives_isHandcuffed", false] } count _al
 
 private _v = vehicle _ldr;
 private _swIdx = _alive findIf { (vehicle _x) isKindOf "StaticWeapon" };
-if (_swIdx >= 0 && { ((vehicle _ldr) isKindOf "StaticWeapon") || { count _alive <= 3 } }) then { _v = vehicle (_alive select _swIdx); };
+if (_swIdx >= 0) then {
+    private _swVeh = vehicle (_alive select _swIdx);
+    private _allStatic = ({ (vehicle _x) isKindOf "StaticWeapon" } count _alive) == count _alive;
+    if (_allStatic || { ((vehicle _ldr) isKindOf "StaticWeapon") } || { count _alive <= 2 && { _ldr distance2D _swVeh < 25 } }) then {
+        _v = _swVeh;
+    };
+};
 private _inVeh = _v isNotEqualTo _ldr;
 
 private _isGarrison =
@@ -112,7 +118,7 @@ for "_ui" from 0 to (_uCap - 1) do {
     private _eSt = if (_eu getVariable ["ace_captives_isHandcuffed", false]) then { 2 } else { if (_eu getVariable ["ACE_isUnconscious", false]) then { 1 } else { 0 } };
     private _eRole = "";
     if (_eu isEqualTo _ldr) then {
-        _eRole = "L";
+        _eRole = if (_euInVeh) then { "LV" } else { "L" };
     } else {
         if (_euInVeh) then {
             _eRole = "V";

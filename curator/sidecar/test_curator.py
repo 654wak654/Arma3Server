@@ -873,6 +873,7 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(app.wm.ambient_spawns_used, 0)
 
         # 2. /api/atlas MUST return 404 on uncached world (never serve Altis under Tanoa!)
+        app._tile_meta_url = ""
         ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, role="ui"))
         ui_port = ui_srv.server_address[1]
         threading.Thread(target=ui_srv.serve_forever, daemon=True).start()
@@ -2113,6 +2114,309 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(pipe.wm.groups[50].veh_id, "")
         pipe.step({"k": "events", "t": 117.0, "ep": "ep_blu20", "ev": [{"t": 117.0, "e": "player_veh", "d": {"uid": "p1", "name": "Ozan", "in": False, "pos": [9275, 18356, 160], "dir": 90}}]}, llm)
         self.assertIsNone(pipe.wm.players["p1"].turret_dir)
+
+    def test_27_proposal_token_tracking_and_replay_turn_dedup(self) -> None:
+        """Verify per-proposal token/cost stamping and non-double-counted replay totals for multi-action turns."""
+        import tempfile
+        from dataclasses import asdict
+
+        from server import build_replay_frames
+
+        app = CuratorApp(mode="SHADOW", dry_mock=True, allow_unauthenticated=True)
+        usage = {"input": 8000, "cached": 1000, "output": 200, "thought": 2000}
+        parsed = {
+            "rationale": "Coordinate two separate squads on northern ridge contact.",
+            "actions": [
+                {"kind": "noop", "reason": "hold_1"},
+                {"kind": "noop", "reason": "hold_2"},
+            ],
+        }
+        created = app.pipeline.materialize_proposals(
+            "A",
+            parsed,
+            12000,
+            app.llm,
+            snap_id=7,
+            t_snap=300.0,
+            fsm_st="ACTIVE_CONTACT",
+            dist_intel=[],
+            gt="",
+            usage=usage,
+        )
+        self.assertEqual(len(created), 2)
+        self.assertEqual(created[0].input_tokens, 8000)
+        self.assertEqual(created[0].cached_tokens, 1000)
+        self.assertEqual(created[0].output_tokens, 200)
+        self.assertEqual(created[0].thought_tokens, 2000)
+        self.assertGreater(created[0].est_cost_usd, 0.0)
+        # Second action from same LLM turn must not double-count tokens or cost
+        self.assertEqual(created[1].input_tokens, 0)
+        self.assertEqual(created[1].output_tokens, 0)
+        self.assertEqual(created[1].thought_tokens, 0)
+        self.assertEqual(created[1].est_cost_usd, 0.0)
+
+        # Replay deduplicates both legacy duplicate-usage multi-action turns and new shared_turn records
+        with tempfile.TemporaryDirectory() as td:
+            rec_path = Path(td) / "20261223_000000_altis_TokTest.jsonl"
+            p0 = asdict(created[0])
+            p1 = asdict(created[1])
+            # Simulate legacy recording where ProposalRecord lacked token fields and both lines had full usage
+            for p_dict in (p0, p1):
+                for k in ("input_tokens", "cached_tokens", "output_tokens", "thought_tokens", "est_cost_usd"):
+                    p_dict.pop(k, None)
+            lines = [
+                {"rec": "session_header", "t": 0.0, "ep": "ep_tok", "data": {"world": "Altis", "op_name": "TokTest", "seed": 42}},
+                {"rec": "proposal", "t": 300.0, "ep": "ep_tok", "data": {"proposal": p0, "usage": usage}},
+                {"rec": "proposal", "t": 300.0, "ep": "ep_tok", "data": {"proposal": p1, "usage": usage}},
+                {
+                    "rec": "proposal",
+                    "t": 420.0,
+                    "ep": "ep_tok",
+                    "data": {
+                        "proposal": {**asdict(created[0]), "proposal_id": "prop_3", "t": 420.0, "latency_ms": 9000},
+                        "usage": usage,
+                    },
+                },
+                {
+                    "rec": "proposal",
+                    "t": 420.0,
+                    "ep": "ep_tok",
+                    "data": {
+                        "proposal": {**asdict(created[1]), "proposal_id": "prop_4", "t": 420.0, "latency_ms": 9000},
+                        "usage": {"input": 0, "cached": 0, "output": 0, "thought": 0, "shared_turn": True},
+                    },
+                },
+            ]
+            rec_path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+            rep = build_replay_frames(rec_path, app.catalog)
+            llm_m = rep["frames"][-1]["health"]["llm"]
+            self.assertEqual(llm_m["calls"], 2)
+            self.assertEqual(llm_m["input_tokens"], 16000)
+            self.assertEqual(llm_m["cached_tokens"], 2000)
+            self.assertEqual(llm_m["output_tokens"], 400)
+            self.assertEqual(llm_m["thought_tokens"], 4000)
+            self.assertAlmostEqual(llm_m["est_cost_usd"], round(created[0].est_cost_usd * 2, 4), places=4)
+            # Legacy first-of-turn proposal is backfilled with token counts; second stays 0
+            props = rep["frames"][-1]["proposals"]
+            self.assertEqual(props[0]["input_tokens"], 8000)
+            self.assertEqual(props[1]["input_tokens"], 0)
+
+    def test_28_map_parity_trails_fx_modpack_and_r2_atlas(self) -> None:
+        """Verify map-parity endpoints (/api/modpack, /api/trails, R2 /api/atlas fallback) and live map FX fields."""
+        from http.server import BaseHTTPRequestHandler
+
+        from atlas import IslandAtlas
+
+        app = CuratorApp(mode="SHADOW", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app._tile_meta_url = ""
+        for pkt in _make_base_packets("ep_map28"):
+            app.handle_ingest(pkt)
+
+        # Move player >= 8m, then send gunfire, blast, ACE uncon, and fresh enemy perception
+        app.handle_ingest({
+            "k": "slice_a",
+            "t": 160.0,
+            "ep": "ep_map28",
+            "p": [{"uid": "p1", "n": "Ozan", "tm": "RED", "dir": 90, "p": [7150, 16260, 100], "a": True, "vh": "", "vid": ""}],
+        })
+        app.handle_ingest({
+            "k": "slice_b",
+            "t": 161.0,
+            "ep": "ep_map28",
+            "fin": True,
+            "g": [{
+                "gid": 2,
+                "sd": "GUER",
+                "fac": "IND_G_F",
+                "n": 4,
+                "p": [7200, 16300, 100],
+                "b": "COMBAT",
+                "k": [["p1", 2.4, True, 160.0, 8.0, [7150, 16260, 100], 1.0]],
+            }],
+        })
+        app.handle_ingest({
+            "k": "events",
+            "t": 162.0,
+            "ep": "ep_map28",
+            "ev": [
+                {"e": "shot", "t": 161.5, "d": {"player": True, "uid": "p1", "name": "Ozan", "pos": [7150, 16260], "sup": True, "heavy": False}},
+                {"e": "blast", "t": 161.7, "d": {"pos": [7190, 16290], "cls": "I_G_Offroad_01_armed_F"}},
+                {"e": "ace_uncon", "t": 161.9, "d": {"uid": "p1", "name": "Ozan", "state": True, "pos": [7150, 16260]}},
+            ],
+        })
+
+        snap = app.ui_state()
+        self.assertEqual(snap["op_epoch"], "ep_map28")
+        self.assertEqual(snap["base_pos"], [20777, 7239])
+        self.assertEqual(len(snap["recent_shots"]), 1)
+        self.assertTrue(snap["recent_shots"][0]["sup"])
+        self.assertEqual(len(snap["recent_blasts"]), 1)
+        self.assertEqual(snap["recent_blasts"][0]["cls"], "I_G_Offroad_01_armed_F")
+        self.assertEqual(len(snap["recent_uncon"]), 1)
+        self.assertEqual(snap["recent_uncon"][0]["name"], "Ozan")
+        g2 = next(g for g in snap["groups"] if g["gid"] == 2)
+        self.assertEqual(g2["behaviour"], "COMBAT")
+        self.assertEqual(g2["k_pos"], [7150, 16260])
+
+        # Stub R2 meta server returning a valid zstd-compressed atlas for a fake world
+        fake_atlas_obj = {
+            "world": "TestIsland",
+            "worldSize": 4096,
+            "grid": {"nx": 2, "ny": 2, "step": 2048, "elev_i16_b64": "AAAAAAAAAAA="},
+            "locations": [],
+        }
+        fake_zst = zstd.compress(json.dumps(fake_atlas_obj).encode("utf-8"))
+
+        class _StubR2Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/curator-maps/testisland.json.zst":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zstd")
+                    self.send_header("Content-Length", str(len(fake_zst)))
+                    self.end_headers()
+                    self.wfile.write(fake_zst)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        r2_srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubR2Handler)
+        r2_port = r2_srv.server_address[1]
+        threading.Thread(target=r2_srv.serve_forever, daemon=True).start()
+        app._tile_meta_url = f"http://127.0.0.1:{r2_port}"
+
+        ui_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(app, role="ui"))
+        ui_port = ui_srv.server_address[1]
+        threading.Thread(target=ui_srv.serve_forever, daemon=True).start()
+        try:
+            IslandAtlas._cache.pop("testisland", None)
+            IslandAtlas._miss_cache.pop("testisland", None)
+            conn = http.client.HTTPConnection("127.0.0.1", ui_port, timeout=3)
+
+            conn.request("GET", "/api/modpack")
+            resp = conn.getresponse()
+            mp_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertIn("vehicles", mp_data)
+
+            conn.request("GET", "/api/trails")
+            resp = conn.getresponse()
+            tr_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(tr_data["op_epoch"], "ep_map28")
+            self.assertGreaterEqual(len(tr_data["trails"].get("p1", [])), 2)
+
+            conn.request("GET", "/api/atlas?world=TestIsland")
+            resp = conn.getresponse()
+            at_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(at_data["world"], "TestIsland")
+            self.assertEqual(at_data["worldSize"], 4096)
+
+            conn.request("GET", "/api/atlas?world=NoSuchWorld99")
+            resp = conn.getresponse()
+            resp.read()
+            self.assertEqual(resp.status, 404)
+            conn.close()
+        finally:
+            IslandAtlas._cache.pop("testisland", None)
+            IslandAtlas._miss_cache.pop("testisland", None)
+            ui_srv.shutdown()
+            ui_srv.server_close()
+            r2_srv.shutdown()
+            r2_srv.server_close()
+
+    def test_29_briarwood2_c2_fsm_firesupport_and_wake_gate(self) -> None:
+        """Verify cross-faction SR leak fix, ACTIVE_CONTACT dwell/pre-battered guard, orderable fire_support filter, and Hat A zero-orderable wake gate."""
+        from c2_engine import CommanderIntelItem
+
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=29, mode="SHADOW")
+        pipe.reset_for_epoch("ep_bw2_29", world="Altis", seed=29)
+
+        pipe.step({
+            "k": "scan_meta", "t": 100.0, "ep": "ep_bw2_29", "resync": False,
+            "world": "Altis", "worldSize": 30720, "mission": "CO33_MCo_Base", "opName": "BW2_29",
+            "run_id": 29, "has_mco_op": True, "base_pos": [20793, 7249],
+            "lambs_radio_disabled": False, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_bw2_29", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [], "tasks": [],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 101.0, "ep": "ep_bw2_29",
+            "g": [
+                # G10: IND_C_F SR at Factory; G13: IND_G_F NONE shouting distance (30m) from G10; G17: IND_C_F LR 4km away (out of SR range)
+                {"gid": 10, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 6, "p": [6050, 16220, 44], "lk": False, "vc": "", "lrp": False, "srr": True, "vr": False, "ldr": "I_C_Soldier_Para_1_F", "lt": "", "wp": 1},
+                {"gid": 13, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 6, "p": [6075, 16230, 44], "lk": False, "vc": "", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 17, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 2, "p": [9500, 19500, 70], "lk": False, "vc": "CUP_I_MTLB_pk_SYNDIKAT", "lrp": False, "srr": True, "vr": True, "ldr": "I_C_Soldier_Para_1_F", "lt": "", "wp": 1},
+                # G15: orderable SR mortar; G19: radio-less NONE mortar (should be omitted from fire_support)
+                {"gid": 15, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 1, "p": [5414, 17918, 77], "lk": False, "vc": "I_G_Mortar_01_F", "lrp": False, "srr": True, "vr": False, "ma": 40, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 19, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 1, "p": [5414, 17904, 77], "lk": False, "vc": "I_G_Mortar_01_F", "lrp": False, "srr": False, "vr": False, "ma": 46, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                # G21: radio-less NONE static MG (also omitted from fire_support)
+                {"gid": 21, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 1, "p": [5618, 16131, 67], "lk": False, "vc": "I_G_HMG_02_high_F", "lrp": False, "srr": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_bw2_29", "resync": False}, llm)
+
+        # 1. Cross-faction SR leak fix: IND_C_F has live LR (G17) out of range -> neither G10 nor shouting IND_G_F G13 reaches command!
+        self.assertFalse(pipe.c2.group_can_reach_command(pipe.wm.groups[10]))
+        self.assertFalse(pipe.c2.group_can_reach_command(pipe.wm.groups[13]))
+        # Once G17 dies, IND_C_F has no LR -> G10 falls back to SR net and G13 shouting to G10 reaches command cleanly
+        pipe.wm.groups[17].count = 0
+        pipe.c2.invalidate_reach_cache()
+        self.assertTrue(pipe.c2.group_can_reach_command(pipe.wm.groups[10]))
+        self.assertTrue(pipe.c2.group_can_reach_command(pipe.wm.groups[13]))
+
+        # 2. Radio-less fire_support (G19 mortar, G21 static MG) omitted from Hat A fire_support; orderable G15 mortar included
+        sec = pipe.picture.to_hat_a_sections(120.0)
+        fs_gids = [f["gid"] for f in sec["fire_support"]]
+        self.assertEqual(fs_gids, [15])
+
+        # 3. ACTIVE_CONTACT ignores pre-existing battered sites and enforces 30s dwell before REORGANIZE
+        pipe.fsm.state = "ALERT_INVESTIGATING"
+        pipe.fsm.state_entered_at = 110.0
+        sites_list = list(pipe.picture.sites.values())
+        s_pre, s_other, s_keep = sites_list[0], sites_list[1], sites_list[2]
+        s_keep.start_strength = 40
+        s_keep.believed_strength = 40
+        s_pre.start_strength = 10
+        s_pre.believed_strength = 2
+        pipe.wm.mission_time = 200.0
+        c_item = CommanderIntelItem(
+            intel_id="rel_t1", t=200.0, kind="contact", source_gid=15, source_site=pipe.wm.groups[15].site_id,
+            faction="IND_G_F", tier="LOW", reported_pos=[5500.0, 17500.0], uncertainty_m=150.0,
+            distorted_text="Contact!", ground_truth_text="gt",
+        )
+        tr_enter = pipe.fsm.update([c_item], [], picture=pipe.picture)
+        self.assertEqual(tr_enter, ["ALERT_INVESTIGATING -> ACTIVE_CONTACT"])
+        # 1 second later: pre-battered site must NOT bounce ACTIVE_CONTACT -> REORGANIZE
+        pipe.wm.mission_time = 201.0
+        self.assertEqual(pipe.fsm.update([], [], picture=pipe.picture), [])
+        self.assertEqual(pipe.fsm.state, "ACTIVE_CONTACT")
+        # A different site newly battered at +10s waits for the 30s dwell before transitioning to REORGANIZE
+        s_other.start_strength = 10
+        s_other.believed_strength = 3
+        pipe.wm.mission_time = 210.0
+        self.assertEqual(pipe.fsm.update([], [], picture=pipe.picture), [])
+        pipe.wm.mission_time = 231.0
+        self.assertEqual(pipe.fsm.update([], [], picture=pipe.picture), ["ACTIVE_CONTACT -> REORGANIZE"])
+
+        # 4. Hat A wake gate skips LLM when zero orderable assets remain, then resumes immediately when one checks in
+        for bg in pipe.picture.groups.values():
+            bg.believed_orderable = False
+        self.assertFalse(pipe.picture.has_orderable_assets())
+        pipe.fsm.state = "ALERT_INVESTIGATING"
+        pipe.fsm.last_hat_a_call = 0.0
+        res_empty = pipe.step({"k": "slice_c", "t": 350.0, "ep": "ep_bw2_29", "fps": 50, "ai": 5}, llm)
+        self.assertFalse(res_empty["wake_a"])
+        # Re-enable an orderable unit -> Hat A wakes immediately on the next tick
+        pipe.picture.groups[15].believed_orderable = True
+        self.assertTrue(pipe.picture.has_orderable_assets())
+        res_ready = pipe.step({"k": "slice_c", "t": 355.0, "ep": "ep_bw2_29", "fps": 50, "ai": 5}, llm)
+        self.assertTrue(res_ready["wake_a"])
 
 
 if __name__ == "__main__":

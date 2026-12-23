@@ -29,11 +29,14 @@ html, body {
   font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
   font-size: 13px;
   overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
 }
 
 body {
+  height: 100dvh;
   display: grid;
-  grid-template-rows: 46px 1fr auto 42px;
+  grid-template-rows: auto 1fr auto auto;
 }
 
 .mono {
@@ -46,6 +49,8 @@ body {
 .scroller {
   scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
   scrollbar-width: thin;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 @supports not (scrollbar-color: auto) {
   .scroller { scrollbar-width: auto; }
@@ -64,7 +69,8 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 12px;
+  min-block-size: 46px;
+  padding: max(6px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
   background: var(--panel);
   border-bottom: 1px solid var(--border);
 }
@@ -109,6 +115,10 @@ body {
 .seg button:hover { color: var(--text); }
 .seg button.active { background: var(--panel-hi); color: var(--text); font-weight: 600; }
 
+.btn, select, .seg button, .tabs button, .ace-chip.clickable {
+  touch-action: manipulation;
+}
+
 .btn, select, input[type="text"] {
   background: var(--panel-alt);
   color: var(--text);
@@ -142,6 +152,10 @@ body {
   height: 100%;
   display: block;
   cursor: grab;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 #mapCanvas:active { cursor: grabbing; }
 .map-pane.measuring #mapCanvas { cursor: crosshair; }
@@ -150,6 +164,9 @@ body {
   position: absolute;
   top: 10px;
   left: 10px;
+  right: 10px;
+  width: fit-content;
+  max-width: calc(100% - 20px);
   z-index: 5;
   display: flex;
   align-items: center;
@@ -162,11 +179,27 @@ body {
 }
 .cursor-readout { font-size: 11px; padding: 0 2px; }
 
+.follow-pill {
+  position: absolute;
+  bottom: 46px;
+  right: 12px;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 5px;
+  background: rgba(23, 26, 30, 0.94);
+  border: 1px solid var(--accent);
+  font-size: 12px;
+}
+
 .map-legend {
   position: absolute;
   bottom: 10px;
   left: 10px;
   z-index: 5;
+  pointer-events: none;
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
@@ -339,19 +372,21 @@ details.intel-box summary:hover { color: var(--text); }
 .replay-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
-  padding: 6px 12px;
+  padding: 6px max(12px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
   background: var(--panel);
   border-top: 1px solid var(--border);
 }
-.replay-bar input[type="range"] { flex: 1; }
+.replay-bar input[type="range"] { flex: 1; min-width: 140px; }
 
 .bottombar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 12px;
+  min-block-size: 42px;
+  padding: 5px max(12px, env(safe-area-inset-right, 0px)) max(5px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
   background: var(--panel);
   border-top: 1px solid var(--border);
 }
@@ -362,10 +397,29 @@ details.intel-box summary:hover { color: var(--text); }
   gap: 10px;
   overflow-x: auto;
   white-space: nowrap;
+  min-inline-size: 0;
 }
 .ace-chip {
   font-size: 11px;
   color: var(--muted);
+}
+.ace-chip.clickable {
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.ace-chip.clickable:hover {
+  color: var(--text);
+  background: var(--panel-alt);
+}
+.ace-chip.following {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+  font-weight: 600;
 }
 .ace-chip.ok { color: var(--muted); }
 .ace-chip.bleed {
@@ -384,3 +438,96 @@ details.intel-box summary:hover { color: var(--text); }
 .ace-chip.spec { color: #6e7785; }
 
 .telemetry { font-size: 11px; white-space: nowrap; }
+
+/* Tablet landscape & split-screen */
+@media (max-width: 1280px) {
+  .workspace {
+    grid-template-columns: 1fr clamp(300px, 31vw, 380px);
+  }
+  .topbar {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .controls {
+    flex-wrap: wrap;
+  }
+}
+
+/* Tablet portrait & narrow split-view */
+@media (max-width: 960px), (max-width: 1080px) and (orientation: portrait) {
+  .topbar {
+    gap: 6px 10px;
+  }
+  .brand {
+    flex: 1 1 auto;
+  }
+  .controls {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .workspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(46dvh, 1fr) minmax(220px, 37dvh);
+  }
+  .sidebar {
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
+  .follow-pill {
+    bottom: 48px;
+    right: 10px;
+  }
+  .map-legend {
+    gap: 8px;
+    font-size: 10.5px;
+    max-width: calc(100% - 20px);
+  }
+  .bottombar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .telemetry {
+    margin-left: auto;
+  }
+}
+
+/* Touch / coarse pointer sizing (tablets & touch laptops) */
+@media (pointer: coarse) {
+  .btn, select, input[type="text"] {
+    min-height: 36px;
+    padding: 6px 10px;
+    font-size: 13px;
+  }
+  .btn.sm {
+    min-height: 34px;
+    padding: 5px 10px;
+    font-size: 12px;
+  }
+  .seg button {
+    min-height: 34px;
+    padding: 5px 11px;
+    font-size: 12px;
+  }
+  .tabs button {
+    min-height: 44px;
+    padding: 10px 6px;
+    font-size: 13px;
+  }
+  .ace-chip.clickable {
+    min-height: 32px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .ev-row {
+    padding: 9px 6px;
+    font-size: 12px;
+  }
+  .rate-btn {
+    min-width: 34px;
+    min-height: 34px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { scroll-behavior: auto !important; transition-duration: 0.01ms !important; }
+}

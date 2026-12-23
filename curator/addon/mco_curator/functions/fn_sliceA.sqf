@@ -24,11 +24,14 @@ private _arr = [];
     private _uDir = if (_inVeh) then { round (getDir _v) } else { [eyeDirection _u, getDir _u] call MCO_CURATOR_VecDir };
     private _tDir = if (_inVeh) then { [_v] call MCO_CURATOR_TurretDir } else { -1 };
 
+    private _tm = _u getVariable ["mco_curator_tm", ""];
+    if (_tm == "") then { _tm = assignedTeam _u; };
+
     private _pRow = createHashMapFromArray [
         ["uid", getPlayerUID _u],
         ["n", name _u],
         ["grp", groupId (group _u)],
-        ["tm", assignedTeam _u],
+        ["tm", _tm],
         ["p", [round (_pos select 0), round (_pos select 1), round (_pos select 2)]],
         ["dir", _uDir],
         ["a", alive _u],

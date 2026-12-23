@@ -7,7 +7,10 @@ import base64
 import heapq
 import json
 import math
+import re
 import sys
+import time
+import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, ClassVar
@@ -25,6 +28,8 @@ DATA_DIR = CURATOR_ROOT / "data"
 
 CARDINALS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 ROAD_TYPE_NAMES = {0: "highway", 1: "paved", 2: "track", 3: "trail"}
+SAFE_WORLD_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
 
 def bearing_str(dx: float, dy: float) -> str:
@@ -93,6 +98,7 @@ class ModpackCatalog:
 
 class IslandAtlas:
     _cache: ClassVar[dict[str, IslandAtlas]] = {}
+    _miss_cache: ClassVar[dict[str, float]] = {}
 
     def __init__(self, raw: dict[str, Any]) -> None:
         self.world: str = raw.get("world", "Unknown")
@@ -131,17 +137,39 @@ class IslandAtlas:
         self._route_cache: dict[tuple[int, int], tuple[float, int, bool] | None] = {}
 
     @classmethod
-    def load(cls, world_name: str) -> IslandAtlas | None:
-        key = world_name.lower()
+    def load(cls, world_name: str, *, meta_url: str = "", maps_prefix: str = "curator-maps") -> IslandAtlas | None:
+        key = world_name.strip().lower()
+        if not SAFE_WORLD_RE.match(key):
+            return None
         cached = cls._cache.get(key)
         if cached is not None:
             return cached
+        raw_bytes: bytes | None = None
         p = MAPS_DIR / f"{key}.json.zst"
-        if not p.is_file():
+        if p.is_file():
+            raw_bytes = p.read_bytes()
+        elif meta_url and maps_prefix:
+            miss_at = cls._miss_cache.get(key)
+            if miss_at is not None and (time.monotonic() - miss_at) < 120.0:
+                return None
+            url = f"{meta_url.rstrip('/')}/{maps_prefix.strip('/')}/{key}.json.zst"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "MCo-Curator/1.0"})
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    cand = resp.read()
+                if cand[:4] == ZSTD_MAGIC:
+                    raw_bytes = cand
+            except Exception:
+                raw_bytes = None
+            if raw_bytes is None:
+                cls._miss_cache[key] = time.monotonic()
+                return None
+        if raw_bytes is None:
             return None
-        raw = json.loads(zstd.decompress(p.read_bytes()).decode("utf-8"))
+        raw = json.loads(zstd.decompress(raw_bytes).decode("utf-8"))
         inst = cls(raw)
         cls._cache[key] = inst
+        cls._miss_cache.pop(key, None)
         return inst
 
     def elevation_at(self, x: float, y: float) -> float:

@@ -57,7 +57,12 @@ private _isProtected = {
         || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
     if (!(_ldr checkAIFeature "PATH") && { !_isGarrison }) exitWith { "pinned_no_path" };
     if (({ (captive _x) || { _x getVariable ["ace_captives_isHandcuffed", false] } } count _alive) == count _alive) exitWith { "captives" };
-    if (((vehicle _ldr) isKindOf "StaticWeapon") || { count _alive <= 3 && { (_alive findIf { (vehicle _x) isKindOf "StaticWeapon" }) >= 0 } }) exitWith { "static_crew" };
+    private _swIdx = _alive findIf { (vehicle _x) isKindOf "StaticWeapon" };
+    private _isStaticCrew =
+        ((vehicle _ldr) isKindOf "StaticWeapon")
+        || { ({ (vehicle _x) isKindOf "StaticWeapon" } count _alive) == count _alive }
+        || { _swIdx >= 0 && { count _alive <= 2 } && { _ldr distance2D (vehicle (_alive select _swIdx)) < 25 } };
+    if (_isStaticCrew) exitWith { "static_crew" };
     private _v = vehicle _ldr;
     // Respect in-transit SCRIPTED_QRF (airborne heli or mounted convoy) until dismount/arrival
     if (_v isKindOf "Air") exitWith { "in_transit_air" };
@@ -158,6 +163,61 @@ private _bumpOrderSeq = {
     private _seq = (_grp getVariable ["mco_curator_orderSeq", 0]) + 1;
     _grp setVariable ["mco_curator_orderSeq", _seq];
     _seq
+};
+
+private _isLandVeh = {
+    params ["_grp"];
+    private _l = leader _grp;
+    private _v = vehicle _l;
+    !isNull _l && { _v isNotEqualTo _l } && { !(_v isKindOf "Air") } && { !(_v isKindOf "Ship") }
+};
+
+private _snapRoad = {
+    params ["_p", ["_rad", 250]];
+    if (_p isEqualTo []) exitWith { [] };
+    private _rds = (_p nearRoads _rad) select { count (roadsConnectedTo _x) > 0 };
+    if (_rds isEqualTo []) then { _rds = _p nearRoads (_rad * 2); };
+    if (_rds isEqualTo []) exitWith { [_p select 0, _p select 1, 0] };
+    private _best = _rds select 0;
+    private _bestD = _best distance2D _p;
+    {
+        private _d = _x distance2D _p;
+        if (_d < _bestD) then { _best = _x; _bestD = _d; };
+    } forEach _rds;
+    private _rp = getPosATL _best;
+    [_rp select 0, _rp select 1, 0]
+};
+
+private _addRoadPatrol = {
+    params ["_grp", "_ctr", "_rad", "_snapFn"];
+    private _pts = [];
+    private _baseAng = random 360;
+    private _scanR = (_rad max 180) min 600;
+    for "_i" from 0 to 3 do {
+        private _cand = _ctr getPos [_rad * 0.75, (_baseAng + (_i * 90)) mod 360];
+        private _rp = [_cand, _scanR] call _snapFn;
+        if (!((_rp nearRoads 25) isEqualTo []) && { (_pts findIf { _x distance2D _rp < 50 }) == -1 }) then {
+            _pts pushBack _rp;
+        };
+    };
+    if (count _pts >= 2) then {
+        {
+            private _w = _grp addWaypoint [_x, 0];
+            _w setWaypointType "MOVE";
+            _w setWaypointBehaviour "AWARE";
+            _w setWaypointSpeed "LIMITED";
+            _w setWaypointCompletionRadius 25;
+        } forEach _pts;
+        private _wc = _grp addWaypoint [_pts select 0, 0];
+        _wc setWaypointType "CYCLE";
+        _wc setWaypointBehaviour "AWARE";
+        _wc setWaypointSpeed "LIMITED";
+    } else {
+        private _holdPos = [_ctr, _scanR] call _snapFn;
+        private _wh = _grp addWaypoint [_holdPos, 0];
+        _wh setWaypointType "HOLD";
+        _wh setWaypointBehaviour "AWARE";
+    };
 };
 
 // === Dispatch closed 10-action palette ===
@@ -343,15 +403,17 @@ switch (_kind) do {
         _grp setCombatMode "YELLOW";
         _grp setFormation (if (_mode == "scout_pair") then { "DIAMOND" } else { "WEDGE" });
 
-        private _wp1 = _grp addWaypoint [_pos, 35];
+        private _landVeh = [_grp] call _isLandVeh;
+        private _wpPos = if (_landVeh) then { [_pos, 250] call _snapRoad } else { _pos };
+        private _wp1 = _grp addWaypoint [_wpPos, if (_landVeh) then { 0 } else { 35 }];
         _wp1 setWaypointType "MOVE";
         _wp1 setWaypointBehaviour "AWARE";
         _wp1 setWaypointSpeed "LIMITED";
-        _wp1 setWaypointCompletionRadius 45;
+        _wp1 setWaypointCompletionRadius (if (_landVeh) then { 25 } else { 45 });
 
-        private _wp2 = _grp addWaypoint [_pos, 40];
+        private _wp2 = _grp addWaypoint [_wpPos, if (_landVeh) then { 0 } else { 40 }];
         _wp2 setWaypointType "SAD";
-        _wp2 setWaypointBehaviour (if (_mode == "scout_pair") then { "STEALTH" } else { "AWARE" });
+        _wp2 setWaypointBehaviour (if (!_landVeh && { _mode == "scout_pair" }) then { "STEALTH" } else { "AWARE" });
         _wp2 setWaypointSpeed "LIMITED";
 
         [true, format ["investigate_%1", if (_mode == "scout_pair") then { "scout_probe" } else { "cautious_probe" }]] call _audit;
@@ -381,13 +443,20 @@ switch (_kind) do {
         [_grp, "AUTO"] call _unstickGrp;
         _grp setBehaviourStrong "AWARE";
 
+        private _landVeh = [_grp] call _isLandVeh;
         private _orderOk = true;
         switch (_order) do {
             case "patrol_shift": {
-                [_grp, _pos, _rad, 4, [], true] call lambs_wp_fnc_taskPatrol;
-                _grp setBehaviour "AWARE";
-                _grp setSpeedMode "LIMITED";
-                { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
+                if (_landVeh) then {
+                    [_grp, _pos, _rad, _snapRoad] call _addRoadPatrol;
+                    _grp setBehaviour "AWARE";
+                    _grp setSpeedMode "LIMITED";
+                } else {
+                    [_grp, _pos, _rad, 4, [], true] call lambs_wp_fnc_taskPatrol;
+                    _grp setBehaviour "AWARE";
+                    _grp setSpeedMode "LIMITED";
+                    { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
+                };
             };
             case "creep_flank": {
                 // Non-homing flank onto the reported noisy position (no player-homing taskCreep!)
@@ -396,24 +465,27 @@ switch (_kind) do {
                 private _sideDir = _dir + (selectRandom [-90, 90]);
                 private _flankPt = _pos getPos [((_rad * 0.45) max 50) min 120, _sideDir];
                 if (surfaceIsWater _flankPt) then { _flankPt = _pos; };
-                private _wpF = _grp addWaypoint [_flankPt, 20];
+                private _fPos = if (_landVeh) then { [_flankPt, 250] call _snapRoad } else { _flankPt };
+                private _tPos = if (_landVeh) then { [_pos, 250] call _snapRoad } else { _pos };
+                private _wpF = _grp addWaypoint [_fPos, if (_landVeh) then { 0 } else { 20 }];
                 _wpF setWaypointType "MOVE";
                 _wpF setWaypointBehaviour "AWARE";
                 _wpF setWaypointSpeed "NORMAL";
-                _wpF setWaypointCompletionRadius 35;
-                private _wpS = _grp addWaypoint [_pos, 30];
+                _wpF setWaypointCompletionRadius (if (_landVeh) then { 25 } else { 35 });
+                private _wpS = _grp addWaypoint [_tPos, if (_landVeh) then { 0 } else { 30 }];
                 _wpS setWaypointType "SAD";
-                _wpS setWaypointBehaviour "STEALTH";
+                _wpS setWaypointBehaviour (if (_landVeh) then { "AWARE" } else { "STEALTH" });
                 _wpS setWaypointSpeed "LIMITED";
             };
             case "hunt_area": {
                 // Non-homing move + local area search around reported noisy position (no player-homing taskHunt!)
-                private _wpM = _grp addWaypoint [_pos, 30];
+                private _hPos = if (_landVeh) then { [_pos, 250] call _snapRoad } else { _pos };
+                private _wpM = _grp addWaypoint [_hPos, if (_landVeh) then { 0 } else { 30 }];
                 _wpM setWaypointType "MOVE";
                 _wpM setWaypointBehaviour "AWARE";
                 _wpM setWaypointSpeed "NORMAL";
-                _wpM setWaypointCompletionRadius 45;
-                private _wpS = _grp addWaypoint [_pos, (_rad min 180) max 60];
+                _wpM setWaypointCompletionRadius (if (_landVeh) then { 25 } else { 45 });
+                private _wpS = _grp addWaypoint [_hPos, if (_landVeh) then { 0 } else { (_rad min 180) max 60 }];
                 _wpS setWaypointType "SAD";
                 _wpS setWaypointBehaviour "AWARE";
                 _wpS setWaypointSpeed "LIMITED";
@@ -425,16 +497,17 @@ switch (_kind) do {
                 if ((vehicle (leader _grp)) isEqualTo (leader _grp)) then {
                     [_grp, _pos, false, 20] spawn lambs_wp_fnc_taskAssault;
                 } else {
+                    private _aPos = if (_landVeh) then { [_pos, 250] call _snapRoad } else { _pos };
                     _grp setBehaviourStrong "AWARE";
                     _grp setCombatMode "RED";
                     _grp setSpeedMode "FULL";
-                    private _wpA = _grp addWaypoint [_pos, 20];
+                    private _wpA = _grp addWaypoint [_aPos, if (_landVeh) then { 0 } else { 20 }];
                     _wpA setWaypointType "MOVE";
                     _wpA setWaypointBehaviour "AWARE";
                     _wpA setWaypointCombatMode "RED";
                     _wpA setWaypointSpeed "FULL";
-                    _wpA setWaypointCompletionRadius 35;
-                    private _wpS = _grp addWaypoint [_pos, 35];
+                    _wpA setWaypointCompletionRadius (if (_landVeh) then { 25 } else { 35 });
+                    private _wpS = _grp addWaypoint [_aPos, if (_landVeh) then { 0 } else { 35 }];
                     _wpS setWaypointType "SAD";
                     _wpS setWaypointBehaviour "COMBAT";
                     _wpS setWaypointCombatMode "RED";
@@ -496,15 +569,17 @@ switch (_kind) do {
         private _v = vehicle (leader _grp);
         private _onFoot = (_v isEqualTo (leader _grp));
 
-        // Consolidate after withdrawal: garrison nearby buildings on foot or dig in with GUARD
+        // Consolidate after withdrawal: garrison nearby buildings on foot, road-HOLD for land vehicles, or GUARD on foot
         private _consolidate = {
-            params ["_g", "_dest", "_seq", "_unstickFn"];
+            params ["_g", "_dest", "_seq", "_unstickFn", "_snapFn"];
             if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
             if (({ alive _x } count units _g) == 0) exitWith {};
             if (_g getVariable ["mco_curator_locked", false]) exitWith {};
             [_g, "AUTO"] call _unstickFn;
             private _l = leader _g;
-            private _foot = (vehicle _l) isEqualTo _l;
+            private _v = vehicle _l;
+            private _foot = _v isEqualTo _l;
+            private _landV = !_foot && { !(_v isKindOf "Air") } && { !(_v isKindOf "Ship") };
             private _blds = if (_foot) then {
                 nearestObjects [_dest, ["House", "Building"], 90] select {
                     damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
@@ -519,15 +594,16 @@ switch (_kind) do {
                 _g setBehaviour "AWARE";
                 _g setCombatMode "YELLOW";
                 _g setSpeedMode "LIMITED";
-                private _wp = _g addWaypoint [_dest, 25];
-                _wp setWaypointType "GUARD";
+                private _cPos = if (_landV) then { [_dest, 250] call _snapFn } else { _dest };
+                private _wp = _g addWaypoint [_cPos, if (_landV) then { 0 } else { 25 }];
+                _wp setWaypointType (if (_landV) then { "HOLD" } else { "GUARD" });
                 _wp setWaypointBehaviour "AWARE";
             };
         };
 
         // Drain any lingering LAMBS taskAssault per-unit PFH before garrisoning so doAssaultUnitReset cannot wipe garrison EHs
         private _onArrive = {
-            params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn"];
+            params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_snapFn"];
             if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
             if (({ alive _x } count units _g) == 0) exitWith {};
             if (_g getVariable ["mco_curator_locked", false]) exitWith {};
@@ -535,8 +611,8 @@ switch (_kind) do {
             private _stillAssault = ({ alive _x && { _x getVariable ["lambs_wp_taskAssault", false] } } count units _g) > 0;
             if (_stillAssault) then {
                 private _finish = {
-                    params ["_g2", "_d2", "_s2", "_u2", "_c2"];
-                    [_g2, _d2, _s2, _u2] call _c2;
+                    params ["_g2", "_d2", "_s2", "_u2", "_c2", "_sn2"];
+                    [_g2, _d2, _s2, _u2, _sn2] call _c2;
                 };
                 [
                     {
@@ -546,26 +622,28 @@ switch (_kind) do {
                         || { ({ alive _x && { _x getVariable ["lambs_wp_taskAssault", false] } } count units _g2) == 0 }
                     },
                     _finish,
-                    [_g, _dest, _seq, _unstickFn, _consolidateFn],
+                    [_g, _dest, _seq, _unstickFn, _consolidateFn, _snapFn],
                     5,
                     _finish
                 ] call CBA_fnc_waitUntilAndExecute;
             } else {
-                [_g, _dest, _seq, _unstickFn] call _consolidateFn;
+                [_g, _dest, _seq, _unstickFn, _snapFn] call _consolidateFn;
             };
         };
 
         if (!_onFoot && { canMove _v }) then {
+            private _wLand = !(_v isKindOf "Air") && { !(_v isKindOf "Ship") };
+            private _wPos = if (_wLand) then { [_pos, 250] call _snapRoad } else { _pos };
             _grp setBehaviourStrong "AWARE";
             _grp setCombatMode "BLUE";
             _grp enableAttack false;
             _grp setSpeedMode "FULL";
-            private _wpW = _grp addWaypoint [_pos, 25];
+            private _wpW = _grp addWaypoint [_wPos, if (_wLand) then { 0 } else { 25 }];
             _wpW setWaypointType "MOVE";
             _wpW setWaypointBehaviour "AWARE";
             _wpW setWaypointCombatMode "BLUE";
             _wpW setWaypointSpeed "FULL";
-            _wpW setWaypointCompletionRadius 45;
+            _wpW setWaypointCompletionRadius (if (_wLand) then { 25 } else { 45 });
             [
                 {
                     params ["_g", "_dest", "_seq"];
@@ -575,13 +653,13 @@ switch (_kind) do {
                     || { ((leader _g) distance2D _dest) <= 65 }
                 },
                 _onArrive,
-                [_grp, _pos, _orderSeq, _unstickGrp, _consolidate],
+                [_grp, _wPos, _orderSeq, _unstickGrp, _consolidate, _snapRoad],
                 240,
                 _onArrive
             ] call CBA_fnc_waitUntilAndExecute;
         } else {
             private _startFootWithdraw = {
-                params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_arriveFn"];
+                params ["_g", "_dest", "_seq", "_unstickFn", "_consolidateFn", "_arriveFn", "_snapFn"];
                 if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
                 if (({ alive _x } count units _g) == 0) exitWith {};
                 // Clear any lingering GET OUT command (e.g. after immobilized-vehicle bailout) so taskAssault moves every unit
@@ -591,7 +669,7 @@ switch (_kind) do {
                 [_g, _dest, true, 35] spawn lambs_wp_fnc_taskAssault;
                 [
                     {
-                        params ["_g2", "", "_s2", "", "", "_minT"];
+                        params ["_g2", "", "_s2", "", "", "", "_minT"];
                         isNull _g2
                         || { (_g2 getVariable ["mco_curator_orderSeq", 0]) != _s2 }
                         || { ({ alive _x } count units _g2) == 0 }
@@ -602,7 +680,7 @@ switch (_kind) do {
                         }
                     },
                     _arriveFn,
-                    [_g, _dest, _seq, _unstickFn, _consolidateFn, CBA_missionTime + 4],
+                    [_g, _dest, _seq, _unstickFn, _consolidateFn, _snapFn, CBA_missionTime + 4],
                     240,
                     _arriveFn
                 ] call CBA_fnc_waitUntilAndExecute;
@@ -619,12 +697,12 @@ switch (_kind) do {
                         || { ({ alive _x && { vehicle _x isNotEqualTo _x } } count units _g) == 0 }
                     },
                     _startFootWithdraw,
-                    [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive],
+                    [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive, _snapRoad],
                     5,
                     _startFootWithdraw
                 ] call CBA_fnc_waitUntilAndExecute;
             } else {
-                [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive] call _startFootWithdraw;
+                [_grp, _pos, _orderSeq, _unstickGrp, _consolidate, _onArrive, _snapRoad] call _startFootWithdraw;
             };
         };
 
@@ -880,10 +958,8 @@ switch (_kind) do {
                 };
             } else {
                 private _away = (_pos getDir _v) + (random 60) - 30;
-                private _detour = _v getPos [450, _away];
-                private _nr = _detour nearRoads 120;
-                if !(_nr isEqualTo []) then { _detour = getPosATL (_nr select 0); };
-                private _wp = _g addWaypoint [_detour, 20];
+                private _detour = [_v getPos [450, _away], 250] call _snapRoad;
+                private _wp = _g addWaypoint [_detour, 0];
                 _wp setWaypointType "MOVE";
                 _wp setWaypointBehaviour "AWARE";
                 _wp setWaypointSpeed "NORMAL";
@@ -1028,7 +1104,22 @@ switch (_kind) do {
 
             _grp setBehaviour "AWARE";
             _grp setSpeedMode "LIMITED";
-            private _wp = _grp addWaypoint [_toPos, 30];
+            private _wpDest = _toPos;
+            if (_sKind == "civ_vehicle") then {
+                private _toRds = (_toPos nearRoads 200) select { count (roadsConnectedTo _x) > 0 };
+                if (_toRds isEqualTo []) then { _toRds = _toPos nearRoads 400; };
+                if !(_toRds isEqualTo []) then {
+                    private _bestR = _toRds select 0;
+                    private _bestRD = _bestR distance2D _toPos;
+                    {
+                        private _d = _x distance2D _toPos;
+                        if (_d < _bestRD) then { _bestR = _x; _bestRD = _d; };
+                    } forEach _toRds;
+                    private _rp = getPosATL _bestR;
+                    _wpDest = [_rp select 0, _rp select 1, 0];
+                };
+            };
+            private _wp = _grp addWaypoint [_wpDest, if (_sKind == "civ_vehicle") then { 0 } else { 30 }];
             _wp setWaypointType "MOVE";
             _wp setWaypointBehaviour "AWARE";
             _wp setWaypointSpeed "LIMITED";
@@ -1097,22 +1188,30 @@ switch (_kind) do {
         _grp setSpeedMode "LIMITED";
 
         private _onFoot = (vehicle _ldr) isEqualTo _ldr;
+        private _landVeh = [_grp] call _isLandVeh;
         if (_duty == "PATROL") then {
-            [_grp, _homePos, 150, 4, [], true] call lambs_wp_fnc_taskPatrol;
-            _grp setBehaviour "AWARE";
-            _grp setSpeedMode "LIMITED";
-            { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
+            if (_landVeh) then {
+                [_grp, _homePos, 150, _snapRoad] call _addRoadPatrol;
+                _grp setBehaviour "AWARE";
+                _grp setSpeedMode "LIMITED";
+            } else {
+                [_grp, _homePos, 150, 4, [], true] call lambs_wp_fnc_taskPatrol;
+                _grp setBehaviour "AWARE";
+                _grp setSpeedMode "LIMITED";
+                { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
+            };
         } else {
             if (_duty == "GARRISON" && { _onFoot } && { count (nearestObjects [_homePos, ["House", "Building"], 90]) > 0 }) then {
                 [_grp, _homePos, 85, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
                 _grp setBehaviour "AWARE";
             } else {
-                private _wp1 = _grp addWaypoint [_homePos, 20];
+                private _hPos = if (_landVeh) then { [_homePos, 250] call _snapRoad } else { _homePos };
+                private _wp1 = _grp addWaypoint [_hPos, if (_landVeh) then { 0 } else { 20 }];
                 _wp1 setWaypointType "MOVE";
                 _wp1 setWaypointBehaviour "AWARE";
                 _wp1 setWaypointSpeed "LIMITED";
-                private _wp2 = _grp addWaypoint [_homePos, 25];
-                _wp2 setWaypointType "GUARD";
+                private _wp2 = _grp addWaypoint [_hPos, if (_landVeh) then { 0 } else { 25 }];
+                _wp2 setWaypointType (if (_landVeh) then { "HOLD" } else { "GUARD" });
                 _wp2 setWaypointBehaviour "AWARE";
             };
         };

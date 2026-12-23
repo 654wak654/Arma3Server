@@ -3,6 +3,7 @@ import type {
   AtlasElevData,
   CameraState,
   MapStyle,
+  ModpackCatalogData,
   MountedPlayerEntry,
   MountedVehicleGroup,
   OrdnanceEvent,
@@ -15,7 +16,33 @@ import type {
 } from "./tactical_gfx.js";
 
 type LayerMode = "BOTH" | "TRUTH" | "FOW";
+type TrailSetting = "0" | "300" | "900" | "full";
 type SidebarTab = "FEED" | "EVENTS";
+type TrailSample = [t: number, x: number, y: number, vh: number, tm: string, alive: number];
+
+interface FlyAnimation {
+  sx: number;
+  sy: number;
+  ss: number;
+  tx: number;
+  ty: number;
+  ts: number;
+  t0: number;
+  dur: number;
+}
+
+interface PointerTrack {
+  x: number;
+  y: number;
+  type: string;
+}
+
+interface PinchState {
+  dist0: number;
+  scale0: number;
+  anchorWx: number;
+  anchorWy: number;
+}
 
 interface AtlasGrid {
   nx: number;
@@ -62,6 +89,11 @@ interface ProposalItem {
   distorted_intel?: string[];
   ground_truth_summary?: string;
   rating: number;
+  input_tokens?: number;
+  cached_tokens?: number;
+  output_tokens?: number;
+  thought_tokens?: number;
+  est_cost_usd?: number;
 }
 
 interface PlayerSnapshot {
@@ -83,6 +115,7 @@ interface PlayerSnapshot {
   team?: string;
   direction?: number;
   turret_dir?: number | null;
+  spectator?: boolean;
 }
 
 interface GroupSnapshot {
@@ -97,9 +130,11 @@ interface GroupSnapshot {
   tdir?: number | null;
   units?: SquadUnitTuple[];
   tactic?: string;
+  behaviour?: string;
   veh?: string;
   veh_cls?: string;
   veh_id?: string;
+  k_pos?: PosLike | null;
 }
 
 interface CommsLink {
@@ -110,6 +145,7 @@ interface CommsLink {
 }
 
 interface FowIntelItem {
+  t?: number;
   kind: string;
   reported_pos?: PosLike;
   uncertainty_m: number;
@@ -131,6 +167,37 @@ interface KillItem {
   t?: number;
   pos?: PosLike;
   k_pos?: PosLike;
+  wep?: string;
+  name?: string;
+  side?: string;
+  civ?: boolean;
+  player?: boolean;
+  k_side?: string;
+  k_player?: boolean;
+}
+
+interface ShotItem {
+  t: number;
+  pos?: PosLike;
+  sup?: boolean;
+  heavy?: boolean;
+}
+
+interface BlastItem {
+  t: number;
+  pos?: PosLike;
+  cls?: string;
+}
+
+interface UnconItem {
+  t: number;
+  pos?: PosLike;
+  name?: string;
+}
+
+interface TrailsResponse {
+  op_epoch?: string;
+  trails?: Record<string, TrailSample[]>;
 }
 
 interface PendingRelayItem {
@@ -151,6 +218,10 @@ interface LlmMetrics {
   thinking?: string;
   calls?: number;
   latency_p50_ms?: number;
+  input_tokens?: number;
+  cached_tokens?: number;
+  output_tokens?: number;
+  thought_tokens?: number;
   est_cost_usd?: number;
 }
 
@@ -173,6 +244,8 @@ interface EvalSummary {
 interface CuratorState {
   world?: string;
   world_size?: number;
+  op_epoch?: string;
+  base_pos?: PosLike;
   mission_time?: number;
   fsm_state?: string;
   mode?: string;
@@ -182,12 +255,15 @@ interface CuratorState {
   eval?: EvalSummary;
   players?: PlayerSnapshot[];
   spectators?: string[];
-  fobs?: PosLike[];
+  fobs?: [number, number, string?][];
   rally_points?: [unknown, number, number, ...unknown[]][];
   tasks?: TaskItem[];
   markers?: RawMapMarker[];
   ordnance?: OrdnanceEvent[];
   recent_kills?: KillItem[];
+  recent_shots?: ShotItem[];
+  recent_blasts?: BlastItem[];
+  recent_uncon?: UnconItem[];
   groups?: GroupSnapshot[];
   commander_picture?: CommanderPictureUi;
   comms_links?: CommsLink[];
@@ -224,15 +300,25 @@ if (!ctxOrNull) throw new Error("2D canvas context unavailable");
 const ctx: CanvasRenderingContext2D = ctxOrNull;
 
 let atlas: AtlasData | null = null;
+let modpack: ModpackCatalogData = {};
 let loadedWorld = "";
 let tileMeta: TileMeta | null = null;
 let mapStyle: MapStyle = "topo";
-const tileMgr = G.createTileManager(() => draw(), { maxEntries: 480 });
+const tileMgr = G.createTileManager(() => draw(), { maxEntries: 512 });
 let state: CuratorState | null = null;
 let layerMode: LayerMode = "BOTH";
+let trailSetting: TrailSetting = "300";
 let sidebarTab: SidebarTab = "FEED";
 let hoveredProposalId: string | null = null;
+let followUid: string | null = null;
 const baseTitle = document.title;
+
+// Live & replay movement trails + animation clock anchor
+const liveTrails = new Map<string, TrailSample[]>();
+const replayTrails = new Map<string, TrailSample[]>();
+let activeTrailEpoch = "";
+let lastLiveMissionT = -1;
+let lastStateWallMs = performance.now();
 
 // Assistant alerts (opt-in audio chime + background browser Notification)
 let alertsEnabled = false;
@@ -240,12 +326,15 @@ let audioCtx: AudioContext | null = null;
 const seenPendingIds = new Set<string>();
 let pendingInitialized = false;
 
-// Camera state in world meters
+// Camera state in world meters + smooth fly-to
+const MAX_CAM_SCALE = 6.0;
 const cam: CameraState = { x: 15360, y: 15360, scale: 0.03 };
+let flyAnim: FlyAnimation | null = null;
 let dragging = false;
 let dragStart = { x: 0, y: 0, cx: 0, cy: 0 };
 let rulerMode = false;
 let ruler: RulerState | null = null;
+let rafId: number | null = null;
 
 // Replay mode
 let replayMode = false;
@@ -268,11 +357,233 @@ function actionTargetPos(act: ProposalAction | undefined, includeFrom = false): 
   return act.to_pos || act.pos || act.center_pos || act.avoid_pos || (includeFrom ? act.from_pos : null) || null;
 }
 
+function flyTo(wx: number, wy: number, targetScale: number | null = null, dur = 420): void {
+  const prefersReduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const ts = targetScale != null ? Math.max(0.01, Math.min(MAX_CAM_SCALE, targetScale)) : Math.max(cam.scale, 0.14);
+  if (prefersReduced || dur <= 0) {
+    flyAnim = null;
+    cam.x = wx;
+    cam.y = wy;
+    cam.scale = ts;
+    draw();
+    return;
+  }
+  flyAnim = {
+    sx: cam.x,
+    sy: cam.y,
+    ss: cam.scale,
+    tx: wx,
+    ty: wy,
+    ts,
+    t0: performance.now(),
+    dur,
+  };
+  ensureAnimLoop();
+}
+
 function panTo(pt: PosLike): void {
-  cam.x = pt[0] ?? cam.x;
-  cam.y = pt[1] ?? cam.y;
-  if (cam.scale < 0.08) cam.scale = 0.12;
-  draw();
+  if (followUid) {
+    followUid = null;
+    syncFollowPill();
+  }
+  flyTo(pt[0] ?? cam.x, pt[1] ?? cam.y, Math.max(cam.scale, 0.14));
+}
+
+function currentMissionTime(): number {
+  if (!state) return 0;
+  const baseT = Number(state.mission_time || 0);
+  if (replayMode) return baseT;
+  const drift = Math.min(4.5, Math.max(0, (performance.now() - lastStateWallMs) / 1000));
+  return baseT + drift;
+}
+
+function hasActiveFx(): boolean {
+  if (!state) return false;
+  const nowMT = currentMissionTime();
+  const showTruth = layerMode === "BOTH" || layerMode === "TRUTH";
+  const showFow = layerMode === "BOTH" || layerMode === "FOW";
+  if (showTruth) {
+    for (const p of state.players || []) {
+      if (p.alive && (p.suppression || 0) >= 0.35) return true;
+    }
+    for (const sh of state.recent_shots || []) {
+      const age = nowMT - Number(sh.t || 0);
+      if (age >= -0.5 && age <= 4.2) return true;
+    }
+    for (const bl of state.recent_blasts || []) {
+      const age = nowMT - Number(bl.t || 0);
+      if (age >= -0.5 && age <= 18.5) return true;
+    }
+    for (const uc of state.recent_uncon || []) {
+      const age = nowMT - Number(uc.t || 0);
+      if (age >= -0.5 && age <= 24.5) return true;
+    }
+    for (const ord of state.ordnance || []) {
+      const age = nowMT - Number(ord.t || 0);
+      if (age >= -0.5 && age <= 70.5) return true;
+    }
+    for (const kl of state.recent_kills || []) {
+      const age = nowMT - Number(kl.t || 0);
+      if (age >= -0.5 && age <= 22.5) return true;
+    }
+  }
+  if (showFow) {
+    for (const it of state.fow_intel || []) {
+      if (it.t != null) {
+        const age = nowMT - Number(it.t);
+        if (age >= -0.5 && age <= 12.5) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function ensureAnimLoop(): void {
+  if (rafId !== null || document.hidden) return;
+  if (!flyAnim && !hasActiveFx()) return;
+  rafId = requestAnimationFrame(tickAnim);
+}
+
+function tickAnim(ts: number): void {
+  rafId = null;
+  if (document.hidden) return;
+  let dirty = false;
+  if (flyAnim) {
+    const frac = Math.min(1, (ts - flyAnim.t0) / flyAnim.dur);
+    const ease = 1 - Math.pow(1 - frac, 3);
+    cam.x = flyAnim.sx + (flyAnim.tx - flyAnim.sx) * ease;
+    cam.y = flyAnim.sy + (flyAnim.ty - flyAnim.sy) * ease;
+    cam.scale = flyAnim.ss + (flyAnim.ts - flyAnim.ss) * ease;
+    if (frac >= 1) flyAnim = null;
+    dirty = true;
+  }
+  const activeFx = hasActiveFx();
+  if (dirty || activeFx) {
+    draw();
+  }
+  if (flyAnim || activeFx) {
+    rafId = requestAnimationFrame(tickAnim);
+  }
+}
+
+function appendTrailSample(map: Map<string, TrailSample[]>, uid: string, pt: TrailSample): void {
+  if (!uid || (pt[1] === 0 && pt[2] === 0)) return;
+  let arr = map.get(uid);
+  if (!arr) {
+    arr = [];
+    map.set(uid, arr);
+  }
+  const prev = arr.length > 0 ? arr[arr.length - 1] : null;
+  if (prev) {
+    if (pt[0] < prev[0]) return;
+    const moved = Math.hypot(pt[1] - prev[1], pt[2] - prev[2]);
+    if (moved < 8 && prev[3] === pt[3] && prev[4] === pt[4] && prev[5] === pt[5]) return;
+  }
+  arr.push(pt);
+  if (arr.length > 2400) arr.shift();
+}
+
+async function fetchServerTrails(): Promise<void> {
+  if (replayMode) return;
+  try {
+    const resp = await fetch("/api/trails", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = (await resp.json()) as TrailsResponse;
+    if (replayMode) return;
+    const ep = data.op_epoch || "";
+    if (activeTrailEpoch && ep && ep !== activeTrailEpoch) return;
+    if (ep) activeTrailEpoch = ep;
+    const incoming = data.trails || {};
+    for (const [uid, pts] of Object.entries(incoming)) {
+      if (!Array.isArray(pts) || pts.length === 0) continue;
+      const existing = liveTrails.get(uid) || [];
+      const merged = new Map<string, TrailSample[]>();
+      for (const s of pts) appendTrailSample(merged, uid, s);
+      for (const s of existing) appendTrailSample(merged, uid, s);
+      const out = merged.get(uid);
+      if (out) liveTrails.set(uid, out);
+    }
+    draw();
+  } catch { /* trail seed optional */ }
+}
+
+function syncTrailsFromLiveState(st: CuratorState): void {
+  const ep = st.op_epoch || "";
+  const mt = Number(st.mission_time || 0);
+  const epochChanged = Boolean(ep && activeTrailEpoch && ep !== activeTrailEpoch);
+  const timeReset = lastLiveMissionT >= 0 && mt + 30 < lastLiveMissionT;
+  if (epochChanged || timeReset) {
+    liveTrails.clear();
+    followUid = null;
+    syncFollowPill();
+    activeTrailEpoch = ep;
+    void fetchServerTrails();
+  } else if (ep && !activeTrailEpoch) {
+    activeTrailEpoch = ep;
+  }
+  lastLiveMissionT = mt;
+  const specSet = new Set(st.spectators || []);
+  for (const p of st.players || []) {
+    if (p.spectator || specSet.has(p.name)) continue;
+    const uid = p.uid || p.name;
+    if (!uid || !p.pos || p.pos.length < 2) continue;
+    appendTrailSample(liveTrails, uid, [
+      Math.round(mt * 10) / 10,
+      Math.round(p.pos[0] ?? 0),
+      Math.round(p.pos[1] ?? 0),
+      p.vehicle ? 1 : 0,
+      p.team || "MAIN",
+      p.alive ? 1 : 0,
+    ]);
+  }
+}
+
+function rebuildReplayTrails(frames: CuratorState[]): void {
+  replayTrails.clear();
+  for (const fr of frames) {
+    const mt = Number(fr.mission_time || 0);
+    const specSet = new Set(fr.spectators || []);
+    for (const p of fr.players || []) {
+      if (p.spectator || specSet.has(p.name)) continue;
+      const uid = p.uid || p.name;
+      if (!uid || !p.pos || p.pos.length < 2) continue;
+      appendTrailSample(replayTrails, uid, [
+        Math.round(mt * 10) / 10,
+        Math.round(p.pos[0] ?? 0),
+        Math.round(p.pos[1] ?? 0),
+        p.vehicle ? 1 : 0,
+        p.team || "MAIN",
+        p.alive ? 1 : 0,
+      ]);
+    }
+  }
+}
+
+function syncFollowPill(): void {
+  const pill = byId("followPill");
+  const followed = followUid && state
+    ? (state.players || []).find((p) => (p.uid || p.name) === followUid)
+    : undefined;
+  if (followed) {
+    byId("followLabel").textContent = `Following: ${followed.name}`;
+    pill.classList.remove("hidden");
+  } else {
+    pill.classList.add("hidden");
+  }
+  document.querySelectorAll<HTMLElement>("#aceStrip .ace-chip[data-uid]").forEach((el) => {
+    el.classList.toggle("following", el.dataset.uid === followUid);
+  });
+}
+
+function syncFollowCamera(): void {
+  if (!followUid || !state || flyAnim) return;
+  const fp = (state.players || []).find((p) => (p.uid || p.name) === followUid);
+  if (!fp || !fp.pos || fp.pos.length < 2) return;
+  const px = fp.pos[0] ?? 0;
+  const py = fp.pos[1] ?? 0;
+  if (px === 0 && py === 0) return;
+  cam.x = px;
+  cam.y = py;
 }
 
 function worldSize(): number {
@@ -427,7 +738,14 @@ function resize(): void {
   draw();
 }
 
+function topGridInset(): number {
+  const bar = document.getElementById("mapToolbar");
+  if (!bar) return 54;
+  return Math.max(24, Math.ceil(bar.offsetTop + bar.offsetHeight + 12));
+}
+
 function fitFullMap(): void {
+  flyAnim = null;
   const ws = worldSize();
   cam.x = ws / 2;
   cam.y = ws / 2;
@@ -436,36 +754,110 @@ function fitFullMap(): void {
 }
 
 function fitAo(): void {
+  flyAnim = null;
   if (!state) {
     fitFullMap();
     return;
   }
-  const pts: PosLike[] = [];
-  (state.players || []).forEach((p) => pts.push(p.pos));
-  (state.groups || []).forEach((g) => {
-    if (g.side !== "WEST" || (g.veh !== "STATIC_MG" && g.veh !== "STATIC_AA")) pts.push(g.pos);
-  });
-  (state.tasks || []).forEach((t) => { if (t.pos && t.pos.length >= 2) pts.push(t.pos); });
+  const ws = worldSize();
+  const base = state.base_pos;
+  const hasBase = Boolean(base && base.length >= 2 && ((base[0] ?? 0) !== 0 || (base[1] ?? 0) !== 0));
+  const isValidPos = (x: number, y: number): boolean =>
+    Number.isFinite(x) && Number.isFinite(y) && (x > 1 || y > 1) && x >= 0 && y >= 0 && x <= ws && y <= ws;
+  const isNearBase = (x: number, y: number): boolean =>
+    Boolean(hasBase && base && Math.hypot(x - (base[0] ?? 0), y - (base[1] ?? 0)) < 1500);
+
+  const taskPts: Vec2[] = [];
+  for (const tk of state.tasks || []) {
+    if (tk.pos && tk.pos.length >= 2) {
+      const tx = tk.pos[0] ?? 0;
+      const ty = tk.pos[1] ?? 0;
+      if (isValidPos(tx, ty) && !isNearBase(tx, ty)) taskPts.push([tx, ty]);
+    }
+  }
+  const enemyPts: Vec2[] = [];
+  for (const g of state.groups || []) {
+    if (g.side === "WEST" || g.side === "CIV") continue;
+    const gx = g.pos[0] ?? 0;
+    const gy = g.pos[1] ?? 0;
+    if (isValidPos(gx, gy) && !isNearBase(gx, gy)) enemyPts.push([gx, gy]);
+  }
+
+  let pts: Vec2[] = [];
+  if (taskPts.length > 0 || enemyPts.length > 0) {
+    const weighted: Vec2[] = [];
+    for (const pt of taskPts) weighted.push(pt, pt, pt);
+    for (const pt of enemyPts) weighted.push(pt);
+    const sx = weighted.map((p) => p[0]).sort((a, b) => a - b);
+    const sy = weighted.map((p) => p[1]).sort((a, b) => a - b);
+    const medX = sx[Math.floor(sx.length / 2)] ?? 0;
+    const medY = sy[Math.floor(sy.length / 2)] ?? 0;
+
+    const eDists = enemyPts.map((p) => Math.hypot(p[0] - medX, p[1] - medY)).sort((a, b) => a - b);
+    const p75 = eDists.length > 0 ? (eDists[Math.floor((eDists.length - 1) * 0.75)] ?? 0) : 0;
+    const maxEnemyDist = Math.max(6500, p75 * 2.5);
+    const corePts = [
+      ...taskPts,
+      ...enemyPts.filter((p) => Math.hypot(p[0] - medX, p[1] - medY) <= maxEnemyDist),
+    ];
+    pts = corePts.length > 0 ? corePts : enemyPts;
+
+    let cMinX = Infinity;
+    let cMaxX = -Infinity;
+    let cMinY = Infinity;
+    let cMaxY = -Infinity;
+    for (const pt of pts) {
+      if (pt[0] < cMinX) cMinX = pt[0];
+      if (pt[0] > cMaxX) cMaxX = pt[0];
+      if (pt[1] < cMinY) cMinY = pt[1];
+      if (pt[1] > cMaxY) cMaxY = pt[1];
+    }
+    const pMargin = 2500;
+    for (const p of state.players || []) {
+      const px = p.pos[0] ?? 0;
+      const py = p.pos[1] ?? 0;
+      if (!p.alive || !isValidPos(px, py) || isNearBase(px, py)) continue;
+      if (px >= cMinX - pMargin && px <= cMaxX + pMargin && py >= cMinY - pMargin && py <= cMaxY + pMargin) {
+        pts.push([px, py]);
+      }
+    }
+  } else {
+    const nonBase: Vec2[] = [];
+    const allValid: Vec2[] = [];
+    for (const p of state.players || []) {
+      const px = p.pos[0] ?? 0;
+      const py = p.pos[1] ?? 0;
+      if (!p.alive || !isValidPos(px, py)) continue;
+      allValid.push([px, py]);
+      if (!isNearBase(px, py)) nonBase.push([px, py]);
+    }
+    pts = nonBase.length > 0 ? nonBase : allValid;
+  }
+
   if (pts.length === 0) {
     fitFullMap();
     return;
   }
-  let minX = 1e9;
-  let maxX = -1e9;
-  let minY = 1e9;
-  let maxY = -1e9;
-  pts.forEach((p) => {
-    const px = p[0] ?? 0;
-    const py = p[1] ?? 0;
-    if (px < minX) minX = px;
-    if (px > maxX) maxX = px;
-    if (py < minY) minY = py;
-    if (py > maxY) maxY = py;
-  });
-  const span = Math.max(1800, maxX - minX + 1200, maxY - minY + 1200);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const pt of pts) {
+    if (pt[0] < minX) minX = pt[0];
+    if (pt[0] > maxX) maxX = pt[0];
+    if (pt[1] < minY) minY = pt[1];
+    if (pt[1] > maxY) maxY = pt[1];
+  }
+  const dx = maxX - minX;
+  const dy = maxY - minY;
+  const pad = Math.max(700, Math.max(dx, dy) * 0.14);
+  const spanX = Math.max(1800, dx + pad * 2);
+  const spanY = Math.max(1800, dy + pad * 2);
+  const availW = Math.max(200, canvas.width - 48);
+  const availH = Math.max(160, canvas.height - topGridInset() - 52);
   cam.x = (minX + maxX) / 2;
   cam.y = (minY + maxY) / 2;
-  cam.scale = Math.min(canvas.width, canvas.height) / span;
+  cam.scale = Math.min(availW / spanX, availH / spanY);
   draw();
 }
 
@@ -500,7 +892,7 @@ function draw(): void {
     drawLines: !hasNativeGrid,
     lightMap: isLightMap,
     gridStep: tileState.gridStep,
-    topInset: 54,
+    topInset: topGridInset(),
     bottomInset: 44,
   });
 
@@ -511,6 +903,7 @@ function draw(): void {
 
   const showTruth = layerMode === "BOTH" || layerMode === "TRUTH";
   const showFow = layerMode === "BOTH" || layerMode === "FOW";
+  const nowMT = currentMissionTime();
 
   // Full-fidelity Arma Map Markers & Tasks
   for (const m of state.markers || []) {
@@ -520,16 +913,25 @@ function draw(): void {
   for (const tk of state.tasks || []) {
     if (!tk.pos || tk.pos.length < 2) continue;
     const [sx, sy] = worldToScreen(tk.pos[0] ?? 0, tk.pos[1] ?? 0);
-    ctx.strokeStyle = tk.state === "SUCCEEDED" ? "#22c55e" : "#f59e0b";
-    ctx.lineWidth = 1.8;
-    ctx.strokeRect(sx - 6, sy - 6, 12, 12);
-    ctx.font = "600 10px 'IBM Plex Mono', monospace";
+    ctx.save();
+    ctx.strokeStyle = tk.state === "SUCCEEDED" ? "#22c55e" : tk.state === "FAILED" ? "#ef4444" : "#f59e0b";
+    ctx.fillStyle = tk.state === "SUCCEEDED"
+      ? "rgba(34, 197, 94, 0.18)"
+      : tk.state === "FAILED"
+        ? "rgba(239, 68, 68, 0.18)"
+        : "rgba(245, 158, 11, 0.16)";
+    ctx.lineWidth = 2;
+    ctx.fillRect(sx - 7, sy - 7, 14, 14);
+    ctx.strokeRect(sx - 7, sy - 7, 14, 14);
+    ctx.font = "600 11px 'IBM Plex Sans', sans-serif";
     ctx.textAlign = "center";
     ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
-    ctx.lineWidth = 3;
-    ctx.strokeText(tk.title || tk.id, sx, sy - 10);
-    ctx.fillStyle = "#fde68a";
-    ctx.fillText(tk.title || tk.id, sx, sy - 10);
+    ctx.lineWidth = 3.2;
+    ctx.lineJoin = "round";
+    ctx.strokeText(tk.title || tk.id, sx, sy - 11);
+    ctx.fillStyle = tk.state === "SUCCEEDED" ? "#86efac" : tk.state === "FAILED" ? "#fca5a5" : "#fde68a";
+    ctx.fillText(tk.title || tk.id, sx, sy - 11);
+    ctx.restore();
   }
 
   const gMap = (showFow || hoveredProposalId) ? new Map<number, GroupSnapshot>((state.groups || []).map((g) => [g.gid, g])) : null;
@@ -556,26 +958,44 @@ function draw(): void {
     }
     ctx.restore();
 
-    // FOW Intel uncertainty circles
+    // FOW Intel uncertainty circles + fresh arrival pulse ring
     for (const it of state.fow_intel || []) {
       if (!it.reported_pos) continue;
+      const age = it.t != null ? Math.max(0, nowMT - Number(it.t)) : 60;
+      if (it.t != null && age > 420) continue;
+      const alpha = it.t != null ? Math.max(0.18, 1 - age / 420) : 1;
       const [sx, sy] = worldToScreen(it.reported_pos[0] ?? 0, it.reported_pos[1] ?? 0);
-      const radPx = Math.max(8, (it.uncertainty_m || 120) * cam.scale);
+      const radPx = Math.max(10, (it.uncertainty_m || 120) * cam.scale);
+      ctx.save();
       ctx.beginPath();
       ctx.arc(sx, sy, radPx, 0, Math.PI * 2);
-      ctx.fillStyle = it.kind === "missed_checkin" ? "rgba(239, 68, 68, 0.14)" : "rgba(250, 204, 21, 0.14)";
+      ctx.fillStyle = it.kind === "missed_checkin"
+        ? `rgba(239, 68, 68, ${(0.18 * alpha).toFixed(3)})`
+        : `rgba(250, 204, 21, ${(0.16 * alpha).toFixed(3)})`;
       ctx.fill();
-      ctx.strokeStyle = it.kind === "missed_checkin" ? "#ef4444" : "#facc15";
-      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = it.kind === "missed_checkin"
+        ? `rgba(239, 68, 68, ${(0.85 * alpha).toFixed(3)})`
+        : `rgba(250, 204, 21, ${(0.85 * alpha).toFixed(3)})`;
+      ctx.lineWidth = age < 15 ? 2.4 : 1.3;
+      ctx.setLineDash([5, 4]);
       ctx.stroke();
+      ctx.setLineDash([]);
+      if (it.t != null && age < 12) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, radPx + (age / 12) * 32, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(168, 85, 247, ${((1 - age / 12) * 0.9).toFixed(3)})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
       ctx.font = "600 10px 'IBM Plex Mono', monospace";
       ctx.textAlign = "center";
-      ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+      ctx.strokeStyle = `rgba(8, 13, 20, ${(Math.max(0.55, alpha) * 0.92).toFixed(3)})`;
       ctx.lineWidth = 3;
       const fLbl = it.kind === "missed_checkin" ? "SILENT?" : `INTEL ±${Math.round(it.uncertainty_m)}m`;
-      ctx.strokeText(fLbl, sx, sy - radPx - 3);
-      ctx.fillStyle = "#fef08a";
-      ctx.fillText(fLbl, sx, sy - radPx - 3);
+      ctx.strokeText(fLbl, sx, sy - radPx - 4);
+      ctx.fillStyle = `rgba(254, 240, 138, ${Math.max(0.55, alpha).toFixed(3)})`;
+      ctx.fillText(fLbl, sx, sy - radPx - 4);
+      ctx.restore();
     }
 
     // Enemy Commander's Fog-of-War mental map (when viewing FOW-only, show believed positions/strengths)
@@ -701,15 +1121,82 @@ function draw(): void {
 
   // Ground Truth Entities
   if (showTruth) {
+    // Player Movement Trails
+    if (trailSetting !== "0") {
+      const trailMap = replayMode ? replayTrails : liveTrails;
+      const winS = trailSetting === "full" ? 1e9 : Number(trailSetting);
+      const minT = nowMT - winS;
+      const playerByUid = new Map<string, PlayerSnapshot>();
+      for (const p of state.players || []) playerByUid.set(p.uid || p.name, p);
+      ctx.save();
+      ctx.lineWidth = 1.8 + (isLightMap ? 0.5 : 0);
+      for (const [uid, samps] of trailMap.entries()) {
+        if (samps.length === 0) continue;
+        const isFoll = followUid === uid;
+        let prev: TrailSample | null = null;
+        for (const s of samps) {
+          if (s[0] > nowMT) break;
+          if (s[0] < minT) { prev = s; continue; }
+          if (prev && prev[0] >= minT - 25) {
+            const jump = Math.hypot(s[1] - prev[1], s[2] - prev[2]);
+            const dt = s[0] - prev[0];
+            const respawn = (prev[5] === 0 && s[5] === 1) || (jump > 1200 && dt < 30 && prev[3] === 0 && s[3] === 0);
+            if (!respawn && dt < 120) {
+              const [ax, ay] = worldToScreen(prev[1], prev[2]);
+              const [bx, by] = worldToScreen(s[1], s[2]);
+              const fade = trailSetting === "full"
+                ? (isLightMap ? 0.78 : 0.55)
+                : Math.max(isLightMap ? 0.28 : 0.14, 1 - (nowMT - s[0]) / winS);
+              const tRgb = G.teamStyle(s[4]).trail;
+              ctx.strokeStyle = s[3]
+                ? `rgba(${isLightMap ? "2, 132, 199" : "56, 189, 248"}, ${(isFoll ? 0.96 : 0.84) * fade})`
+                : `rgba(${tRgb}, ${(isFoll ? 0.96 : isLightMap ? 0.88 : 0.68) * fade})`;
+              ctx.setLineDash(s[3] ? [5, 4] : []);
+              ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+            }
+          }
+          prev = s;
+        }
+        const curP = playerByUid.get(uid);
+        if (curP && !curP.spectator && prev && prev[0] <= nowMT && nowMT - prev[0] < 45) {
+          const cx = curP.pos[0] ?? 0;
+          const cy = curP.pos[1] ?? 0;
+          if ((cx !== 0 || cy !== 0) && Math.hypot(cx - prev[1], cy - prev[2]) < 1200) {
+            const [ax, ay] = worldToScreen(prev[1], prev[2]);
+            const [bx, by] = worldToScreen(cx, cy);
+            const tRgb = G.teamStyle(curP.team || prev[4]).trail;
+            const inVeh = Boolean(curP.vehicle);
+            ctx.strokeStyle = inVeh
+              ? (isLightMap ? "rgba(2, 132, 199, 0.92)" : "rgba(56, 189, 248, 0.85)")
+              : `rgba(${tRgb}, ${isLightMap ? 0.92 : 0.82})`;
+            ctx.setLineDash(inVeh ? [5, 4] : []);
+            ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+          }
+        }
+      }
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     // FOBs & Rally Points
     for (const f of state.fobs || []) {
       const [sx, sy] = worldToScreen(f[0] ?? 0, f[1] ?? 0);
       ctx.fillStyle = "#38bdf8";
-      ctx.fillRect(sx - 4, sy - 4, 8, 8);
+      ctx.fillRect(sx - 5, sy - 5, 10, 10);
+      if (f[2]) {
+        ctx.font = "600 10px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+        ctx.lineWidth = 3;
+        ctx.strokeText(String(f[2]), sx, sy - 8);
+        ctx.fillStyle = "#7dd3fc";
+        ctx.fillText(String(f[2]), sx, sy - 8);
+      }
     }
     for (const rp of state.rally_points || []) {
       const [sx, sy] = worldToScreen(rp[1] ?? 0, rp[2] ?? 0);
       ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.arc(sx, sy, 6, 0, Math.PI * 2);
       ctx.stroke();
@@ -744,91 +1231,318 @@ function draw(): void {
     // AI Groups: OPFOR, Friendly BLUFOR AI & Civilian (Smart LOD: vehicle silhouettes, NATO icons, zoomed soldiers + tethers)
     const showEnemyUnits = cam.scale >= 0.14;
     for (const g of state.groups || []) {
-      const [sx, sy] = worldToScreen(g.pos[0] ?? 0, g.pos[1] ?? 0);
+      const wx = g.pos[0] ?? 0;
+      const wy = g.pos[1] ?? 0;
+      const [sx, sy] = worldToScreen(wx, wy);
       const isCiv = g.side === "CIV";
       const isFriendly = g.side === "WEST";
+      const vCls = g.veh_cls || g.veh || "";
+      const vKind = (!isCiv && vCls) ? G.classifyVehicle(vCls, modpack) : "";
+      const split = vKind ? G.splitMountedSquadUnits(g.units, wx, wy, g.dir, vKind) : null;
+      let skipVehicleDraw = false;
       if (isFriendly && g.veh_id) {
         const sharedVeh = playerVehById.get(g.veh_id);
         if (sharedVeh) {
-          sharedVeh.aiCrew = (sharedVeh.aiCrew || 0) + (g.count || g.eff || 0);
+          const mountedCnt = split ? split.mounted.length : (g.count || g.eff || 0);
+          sharedVeh.aiCrew = (sharedVeh.aiCrew || 0) + mountedCnt;
           if (sharedVeh.tdir == null && g.tdir != null) sharedVeh.tdir = g.tdir;
-          continue;
+          if (!split || split.dismounted.length === 0) continue;
+          skipVehicleDraw = true;
         }
       }
       const col = isFriendly ? "#3b82f6" : (ROLE_COLORS[g.role] || "#ef4444");
-      const vCls = g.veh_cls || g.veh || "";
-      const vKind = (!isCiv && vCls) ? G.classifyVehicle(vCls, null) : "";
-      let lblX = sx;
-      let lblY = sy;
+      const inCombat = g.behaviour === "COMBAT" || g.tactic === "COMBAT";
 
-      if (vKind) {
-        G.drawVehicleIcon(
-          ctx,
-          vKind,
-          sx,
-          sy,
-          g.dir || 0,
-          8.2,
-          isFriendly ? "#2563eb" : col,
-          isFriendly ? "#38bdf8" : "#0b111b",
-          g.tdir,
-        );
-      } else if (!isCiv && showEnemyUnits && Array.isArray(g.units) && g.units.length > 0) {
-        [lblX, lblY] = G.drawSquadUnits(ctx, g.units, sx, sy, col, g.side, worldToScreen, cam.scale, {
-          presenterMode: false,
-          isLightMap,
-        });
-      } else if (isCiv) {
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (isFriendly) {
-        G.drawFriendlyBox(ctx, sx, sy, 5.8, col, g.tactic === "COMBAT");
-      } else {
-        G.drawEnemyDiamond(ctx, sx, sy, 5.8, col, g.tactic === "COMBAT");
+      // Sighting line when enemy group actively has engine knowsAbout contact
+      if (showFow && g.k_pos && g.k_pos.length >= 2 && !isCiv && !isFriendly) {
+        const [kx, ky] = worldToScreen(g.k_pos[0] ?? 0, g.k_pos[1] ?? 0);
+        ctx.save();
+        ctx.strokeStyle = "rgba(250, 204, 21, 0.55)";
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(kx, ky); ctx.stroke();
+        ctx.restore();
       }
 
-      if (!isCiv && cam.scale > 0.04) {
-        const vTag = vKind ? ` ${G.shortVehicleLabel(vCls, vKind)}` : "";
-        const gLbl = isFriendly ? `G${g.gid}(${g.eff})${vTag}` : `G${g.gid}(${g.eff}) ${g.radio}${vTag}`;
+      const drawGroupLabel = (txt: string, lx: number, ly: number): void => {
+        if (isCiv || cam.scale <= 0.04) return;
         ctx.font = "600 10px 'IBM Plex Mono', monospace";
         ctx.textAlign = "center";
         ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
         ctx.lineWidth = 3;
-        ctx.strokeText(gLbl, lblX, lblY - 9);
+        ctx.strokeText(txt, lx, ly - 9);
         ctx.fillStyle = isFriendly ? "#bfdbfe" : "#f1f5f9";
-        ctx.fillText(gLbl, lblX, lblY - 9);
+        ctx.fillText(txt, lx, ly - 9);
+      };
+
+      const isSplit = Boolean(split && split.mounted.length > 0 && split.dismounted.length > 0);
+      if (vKind && isSplit && split) {
+        const [vsx, vsy] = worldToScreen(split.vehX, split.vehY);
+        const disLdr = split.dismounted.find((u) => u[4] === "L" || u[4] === "LV");
+        let disWx = 0;
+        let disWy = 0;
+        if (disLdr) {
+          disWx = disLdr[0];
+          disWy = disLdr[1];
+        } else {
+          for (const du of split.dismounted) {
+            disWx += du[0];
+            disWy += du[1];
+          }
+          disWx /= split.dismounted.length;
+          disWy /= split.dismounted.length;
+        }
+        const [dsx, dsy] = worldToScreen(disWx, disWy);
+        const sepPx = Math.hypot(dsx - vsx, dsy - vsy);
+        const vTag = ` ${G.shortVehicleLabel(vCls, vKind)}`;
+        const radioTag = isFriendly ? "" : ` ${g.radio}`;
+
+        if (showEnemyUnits) {
+          const [disLblX, disLblY] = G.drawSquadUnits(ctx, split.dismounted, dsx, dsy, col, g.side, worldToScreen, cam.scale, {
+            presenterMode: false,
+            isLightMap,
+            tetherTo: !skipVehicleDraw && sepPx > 8 ? [vsx, vsy] : null,
+          });
+          if (!skipVehicleDraw) {
+            G.drawVehicleIcon(
+              ctx,
+              vKind,
+              vsx,
+              vsy,
+              split.vehDir ?? g.dir ?? 0,
+              8.2,
+              isFriendly ? "#2563eb" : col,
+              inCombat ? "#fde047" : (isFriendly ? "#38bdf8" : "#0b111b"),
+              g.tdir,
+            );
+            if (sepPx >= 26) {
+              drawGroupLabel(`G${g.gid}(${split.mounted.length})${vTag}`, vsx, vsy);
+              drawGroupLabel(`G${g.gid}(${split.dismounted.length})${radioTag}`, disLblX, disLblY);
+            } else {
+              drawGroupLabel(`G${g.gid}(${g.eff})${radioTag}${vTag}`, vsx, vsy);
+            }
+          } else {
+            drawGroupLabel(`G${g.gid}(${split.dismounted.length})${radioTag}`, disLblX, disLblY);
+          }
+        } else {
+          if (!skipVehicleDraw && sepPx > 10) {
+            ctx.save();
+            ctx.setLineDash([4, 3]);
+            ctx.strokeStyle = isLightMap ? "rgba(15, 23, 34, 0.55)" : "rgba(248, 250, 252, 0.35)";
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(vsx, vsy);
+            ctx.lineTo(dsx, dsy);
+            ctx.stroke();
+            ctx.restore();
+          }
+          if (skipVehicleDraw || sepPx > 10) {
+            if (isFriendly) G.drawFriendlyBox(ctx, dsx, dsy, 5.8, col, inCombat);
+            else G.drawEnemyDiamond(ctx, dsx, dsy, 5.8, col, inCombat);
+          }
+          if (!skipVehicleDraw) {
+            G.drawVehicleIcon(
+              ctx,
+              vKind,
+              vsx,
+              vsy,
+              split.vehDir ?? g.dir ?? 0,
+              8.2,
+              isFriendly ? "#2563eb" : col,
+              inCombat ? "#fde047" : (isFriendly ? "#38bdf8" : "#0b111b"),
+              g.tdir,
+            );
+            if (sepPx >= 26) {
+              drawGroupLabel(`G${g.gid}(${split.mounted.length})${vTag}`, vsx, vsy);
+              drawGroupLabel(`G${g.gid}(${split.dismounted.length})${radioTag}`, dsx, dsy);
+            } else {
+              drawGroupLabel(`G${g.gid}(${g.eff})${radioTag}${vTag}`, vsx, vsy);
+            }
+          } else {
+            drawGroupLabel(`G${g.gid}(${split.dismounted.length})${radioTag}`, dsx, dsy);
+          }
+        }
+      } else {
+        let lblX = sx;
+        let lblY = sy;
+        if (vKind) {
+          const [vsx, vsy] = split ? worldToScreen(split.vehX, split.vehY) : [sx, sy];
+          lblX = vsx;
+          lblY = vsy;
+          G.drawVehicleIcon(
+            ctx,
+            vKind,
+            vsx,
+            vsy,
+            split?.vehDir ?? g.dir ?? 0,
+            8.2,
+            isFriendly ? "#2563eb" : col,
+            inCombat ? "#fde047" : (isFriendly ? "#38bdf8" : "#0b111b"),
+            g.tdir,
+          );
+        } else if (!isCiv && showEnemyUnits && Array.isArray(g.units) && g.units.length > 0) {
+          [lblX, lblY] = G.drawSquadUnits(ctx, g.units, sx, sy, col, g.side, worldToScreen, cam.scale, {
+            presenterMode: false,
+            isLightMap,
+          });
+        } else if (isCiv) {
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (isFriendly) {
+          G.drawFriendlyBox(ctx, sx, sy, 5.8, col, inCombat);
+        } else {
+          G.drawEnemyDiamond(ctx, sx, sy, 5.8, col, inCombat);
+        }
+
+        const vTag = vKind ? ` ${G.shortVehicleLabel(vCls, vKind)}` : "";
+        const gLbl = isFriendly ? `G${g.gid}(${g.eff})${vTag}` : `G${g.gid}(${g.eff}) ${g.radio}${vTag}`;
+        drawGroupLabel(gLbl, lblX, lblY);
       }
     }
 
     // Recent special ordnance FX (smokes, flares, rockets, grenades, mortars)
-    const nowMT = Number(state.mission_time || 0);
     for (const ord of state.ordnance || []) {
       G.drawOrdnanceFx(ctx, ord, Math.max(0, nowMT - Number(ord.t || 0)), worldToScreen, cam.scale);
     }
 
-    // Recent kill-lines with weapon/range badges
+    // Animated gunfire pulses
+    for (const sh of state.recent_shots || []) {
+      if (!sh.pos || sh.pos.length < 2) continue;
+      const age = nowMT - Number(sh.t || 0);
+      if (age < 0 || age > 4.0) continue;
+      const frac = age / 4.0;
+      const [sx, sy] = worldToScreen(sh.pos[0] ?? 0, sh.pos[1] ?? 0);
+      const maxR = sh.heavy ? 28 : sh.sup ? 11 : 18;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 3 + frac * maxR, 0, Math.PI * 2);
+      if (sh.sup) {
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = `rgba(56, 189, 248, ${((1 - frac) * 0.65).toFixed(3)})`;
+      } else if (sh.heavy) {
+        ctx.strokeStyle = `rgba(249, 115, 22, ${((1 - frac) * 0.95).toFixed(3)})`;
+        ctx.lineWidth = 2.4;
+      } else {
+        ctx.strokeStyle = `rgba(250, 204, 21, ${((1 - frac) * 0.85).toFixed(3)})`;
+        ctx.lineWidth = 1.6;
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Blast shockwaves
+    for (const bl of state.recent_blasts || []) {
+      if (!bl.pos || bl.pos.length < 2) continue;
+      const age = nowMT - Number(bl.t || 0);
+      if (age < 0 || age > 18.0) continue;
+      const frac = age / 18.0;
+      const [sx, sy] = worldToScreen(bl.pos[0] ?? 0, bl.pos[1] ?? 0);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(sx, sy, 8 + frac * 38, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(249, 115, 22, ${((1 - frac) * 0.95).toFixed(3)})`;
+      ctx.fillStyle = `rgba(249, 115, 22, ${((1 - frac) * 0.2).toFixed(3)})`;
+      ctx.lineWidth = 2.6;
+      ctx.fill();
+      ctx.stroke();
+      const bLbl = `BLAST ${bl.cls || ""}`.trim();
+      ctx.font = "bold 11px 'IBM Plex Mono', monospace";
+      ctx.textAlign = "center";
+      ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+      ctx.lineWidth = 3.2;
+      ctx.strokeText(bLbl, sx, sy - 14);
+      ctx.fillStyle = "#fdba74";
+      ctx.fillText(bLbl, sx, sy - 14);
+      ctx.restore();
+    }
+
+    // ACE unconscious pulses
+    for (const uc of state.recent_uncon || []) {
+      if (!uc.pos || uc.pos.length < 2) continue;
+      const age = nowMT - Number(uc.t || 0);
+      if (age < 0 || age > 24.0) continue;
+      const frac = Math.min(1, age / 24.0);
+      const [sx, sy] = worldToScreen(uc.pos[0] ?? 0, uc.pos[1] ?? 0);
+      ctx.save();
+      ctx.strokeStyle = `rgba(249, 115, 22, ${(1 - frac * 0.7).toFixed(3)})`;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 9 + (age < 4 ? age * 5 : 0), 0, Math.PI * 2);
+      ctx.stroke();
+      const uLbl = `+ ${uc.name || "Player"}`;
+      ctx.font = "bold 11px 'IBM Plex Sans', sans-serif";
+      ctx.textAlign = "center";
+      ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+      ctx.lineWidth = 3.2;
+      ctx.strokeText(uLbl, sx, sy - 13);
+      ctx.fillStyle = "#fed7aa";
+      ctx.fillText(uLbl, sx, sy - 13);
+      ctx.restore();
+    }
+
+    // Recent kill-lines with weapon/range badges and category colors
     for (const kl of state.recent_kills || []) {
       const age = Math.max(0, nowMT - Number(kl.t || 0));
-      if (age > 45 || !kl.pos || kl.pos.length < 2) continue;
+      if (age > 70 || !kl.pos || kl.pos.length < 2) continue;
+      const fresh = age < 8;
+      const alpha = fresh ? 1 : Math.max(0.22, 1 - age / 70);
       const [vx, vy] = worldToScreen(kl.pos[0] ?? 0, kl.pos[1] ?? 0);
-      const alpha = Math.max(0.25, 1 - age / 45);
+      const isFf = Boolean(kl.player && kl.k_player && kl.k_side === "WEST");
+      const isBluKia = Boolean(kl.player && !isFf);
+      const isBluAiKia = Boolean(!kl.player && !kl.civ && kl.side === "WEST");
+      const isCivKia = Boolean(kl.civ || kl.side === "CIV");
       ctx.save();
       if (kl.k_pos && kl.k_pos.length >= 2 && age < 22) {
         const [kx, ky] = worldToScreen(kl.k_pos[0] ?? 0, kl.k_pos[1] ?? 0);
-        ctx.strokeStyle = `rgba(248, 113, 113, ${(alpha * 0.9).toFixed(3)})`;
-        ctx.lineWidth = age < 8 ? 2.2 : 1.4;
-        ctx.setLineDash(age < 8 ? [] : [5, 4]);
+        ctx.strokeStyle = isFf
+          ? `rgba(250, 204, 21, ${alpha.toFixed(3)})`
+          : `rgba(248, 113, 113, ${(alpha * 0.9).toFixed(3)})`;
+        ctx.lineWidth = fresh ? 2.4 : 1.5;
+        ctx.setLineDash(fresh ? [] : [5, 4]);
         ctx.beginPath(); ctx.moveTo(kx, ky); ctx.lineTo(vx, vy); ctx.stroke();
         ctx.setLineDash([]);
+        if (fresh) {
+          const distM = Math.round(Math.hypot((kl.pos[0] ?? 0) - (kl.k_pos[0] ?? 0), (kl.pos[1] ?? 0) - (kl.k_pos[1] ?? 0)));
+          const wepTok = kl.wep ? (kl.wep.split("_").slice(-2, -1)[0] || kl.wep) : "";
+          const kTxt = `${wepTok}${Number.isFinite(distM) && distM > 0 ? ` ${distM}m` : ""}`.trim();
+          if (kTxt) {
+            const mx = (kx + vx) / 2;
+            const my = (ky + vy) / 2 - 6;
+            ctx.font = "600 10px 'IBM Plex Mono', monospace";
+            ctx.textAlign = "center";
+            ctx.strokeStyle = "rgba(8, 13, 20, 0.9)";
+            ctx.lineWidth = 3;
+            ctx.strokeText(kTxt, mx, my);
+            ctx.fillStyle = "#fde68a";
+            ctx.fillText(kTxt, mx, my);
+          }
+        }
       }
-      ctx.strokeStyle = `rgba(239, 68, 68, ${alpha.toFixed(3)})`;
-      ctx.lineWidth = 2;
+      const sz = fresh ? 7 : 4.5;
+      ctx.strokeStyle = (isBluKia || isFf)
+        ? `rgba(239, 68, 68, ${alpha.toFixed(3)})`
+        : isBluAiKia
+          ? `rgba(96, 165, 250, ${(alpha * 0.9).toFixed(3)})`
+          : isCivKia
+            ? `rgba(192, 132, 252, ${alpha.toFixed(3)})`
+            : `rgba(248, 113, 113, ${(alpha * 0.85).toFixed(3)})`;
+      ctx.lineWidth = fresh ? 2.6 : 1.7;
       ctx.beginPath();
-      ctx.moveTo(vx - 5, vy - 5); ctx.lineTo(vx + 5, vy + 5);
-      ctx.moveTo(vx + 5, vy - 5); ctx.lineTo(vx - 5, vy + 5);
+      ctx.moveTo(vx - sz, vy - sz); ctx.lineTo(vx + sz, vy + sz);
+      ctx.moveTo(vx + sz, vy - sz); ctx.lineTo(vx - sz, vy + sz);
       ctx.stroke();
+      if (fresh && (isBluKia || isFf || isCivKia)) {
+        const vicName = kl.name || (isCivKia ? "Civilian" : "Player");
+        ctx.font = "bold 11px 'IBM Plex Sans', sans-serif";
+        ctx.textAlign = "center";
+        ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
+        ctx.lineWidth = 3.2;
+        ctx.strokeText(`KIA ${vicName}`, vx, vy - 11);
+        ctx.fillStyle = "#fecaca";
+        ctx.fillText(`KIA ${vicName}`, vx, vy - 11);
+      }
       ctx.restore();
     }
 
@@ -837,54 +1551,95 @@ function draw(): void {
 
     for (const vg of vehicles) {
       const [sx, sy] = worldToScreen(vg.x, vg.y);
-      const vKind = G.classifyVehicle(vg.vehCls, null);
+      const vKind = G.classifyVehicle(vg.vehCls, modpack);
+      const isFoll = vg.crew.some((c) => c.uid === followUid);
       const anyKia = vg.crew.some((c) => !c.a || c.ca);
       const anyUncon = vg.crew.some((c) => c.u);
       const anyBleed = vg.crew.some((c) => c.bl > 0.01);
       const haloCol = anyKia ? "#ef4444" : anyUncon ? "#f97316" : anyBleed ? "#facc15" : "#38bdf8";
-      G.drawVehicleIcon(ctx, vKind, sx, sy, vg.dir || 0, 9.5, "#2563eb", haloCol, vg.tdir);
+      const vSize = 9.8;
+
+      ctx.save();
+      G.drawVehicleIcon(ctx, vKind, sx, sy, vg.dir || 0, vSize, "#2563eb", haloCol, vg.tdir);
+      if (isFoll) {
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.arc(sx, sy, vSize + 7, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]);
+      }
       const aiTxt = vg.aiCrew ? `+${vg.aiCrew} AI` : "";
       const lbl = `${G.shortVehicleLabel(vg.vehCls, vKind)} [${vg.crew.length}${aiTxt}]`;
+      ctx.font = "700 11px 'IBM Plex Sans', sans-serif";
+      const tw = ctx.measureText(lbl).width;
+      const by = sy - vSize - 22;
+      ctx.fillStyle = "rgba(8, 13, 20, 0.85)";
+      ctx.fillRect(sx - tw / 2 - 5, by, tw + 10, 16);
+      ctx.strokeStyle = haloCol;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(sx - tw / 2 - 5, by, tw + 10, 16);
       ctx.fillStyle = "#e0f2fe";
-      ctx.font = "700 10px 'IBM Plex Sans', sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(lbl, sx, sy - 13);
+      ctx.fillText(lbl, sx, by + 12);
+
+      if (cam.scale > 0.14 || isFoll) {
+        const names = vg.crew.slice(0, 4).map((c) => c.name.split(" ")[0]).join(", ") + (vg.crew.length > 4 ? ` +${vg.crew.length - 4}` : "");
+        ctx.font = "10px 'IBM Plex Sans', sans-serif";
+        const ntw = ctx.measureText(names).width;
+        ctx.fillStyle = "rgba(8, 13, 20, 0.78)";
+        ctx.fillRect(sx - ntw / 2 - 4, sy + vSize + 4, ntw + 8, 14);
+        ctx.fillStyle = "#bae6fd";
+        ctx.fillText(names, sx, sy + vSize + 14);
+      }
+      ctx.restore();
     }
 
     for (const s of dismounted) {
       const [sx, sy] = worldToScreen(s.x, s.y);
+      const isFoll = followUid === s.uid;
+      const rad = 5.2;
       const tSt = G.teamStyle(s.tm);
+      ctx.save();
       if (s.dir != null && s.a && !s.u) {
         G.drawFacingWedge(ctx, sx, sy, s.dir, 18, `rgba(${tSt.trail}, 0.22)`);
       }
       if (s.a && s.sp >= 0.35) {
-        G.drawSuppressionHalo(ctx, sx, sy, 5, s.sp, animNow);
+        G.drawSuppressionHalo(ctx, sx, sy, rad, s.sp, animNow);
       }
       ctx.fillStyle = "#3b82f6";
-      ctx.beginPath(); ctx.arc(sx, sy, 5, 0, Math.PI * 2); ctx.fill();
-      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = isFoll ? 3 : 2.2;
       if (!s.a || s.ca) ctx.strokeStyle = "#ef4444";
       else if (s.u) ctx.strokeStyle = "#f97316";
       else if (s.bl > 0.01) ctx.strokeStyle = "#facc15";
       else ctx.strokeStyle = "#22c55e";
-      ctx.beginPath(); ctx.arc(sx, sy, 8, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(sx, sy, rad + 3.0, 0, Math.PI * 2); ctx.stroke();
+
+      if (isFoll) {
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.arc(sx, sy, rad + 8, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]);
+      }
 
       const lbl = `${s.isMedic ? "[+] " : ""}${s.name}`;
-      ctx.font = "600 10px 'IBM Plex Sans', sans-serif";
+      ctx.font = "600 11px 'IBM Plex Sans', sans-serif";
       const tw = ctx.measureText(lbl).width;
       const hasPip = Boolean(tSt.label);
-      const pw = tw + (hasPip ? 14 : 6);
+      const pw = tw + (hasPip ? 16 : 8);
       const bx = sx - pw / 2;
-      const by = sy - 23;
-      ctx.fillStyle = "rgba(8, 13, 20, 0.78)";
-      ctx.fillRect(bx, by, pw, 13);
+      const by = sy - rad - 22;
+      ctx.fillStyle = "rgba(8, 13, 20, 0.82)";
+      ctx.fillRect(bx, by, pw, 15);
       if (hasPip) {
         ctx.fillStyle = tSt.pip;
-        ctx.fillRect(bx + 2, by + 2, 4, 9);
+        ctx.fillRect(bx + 3, by + 3, 5, 9);
       }
-      ctx.fillStyle = "#bfdbfe";
+      ctx.fillStyle = !s.a ? "#fca5a5" : s.u ? "#fdba74" : "#dbeafe";
       ctx.textAlign = "left";
-      ctx.fillText(lbl, bx + (hasPip ? 9 : 3), by + 10);
+      ctx.fillText(lbl, bx + (hasPip ? 11 : 4), by + 11.5);
+      ctx.restore();
     }
   }
 
@@ -929,7 +1684,11 @@ function renderHealth(): void {
   if ([...sel.options].some((o) => o.value === mVal)) sel.value = mVal;
 
   // Telemetry Footer
-  const costPart = llm.calls ? ` · ${llm.calls} calls (${llm.latency_p50_ms ?? 0}ms) · $${(llm.est_cost_usd ?? 0).toFixed(4)}` : "";
+  const fmtTok = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
+  const tokIn = llm.input_tokens ?? 0;
+  const tokOut = (llm.output_tokens ?? 0) + (llm.thought_tokens ?? 0);
+  const tokPart = tokIn > 0 || tokOut > 0 ? ` · ${fmtTok(tokIn)}/${fmtTok(tokOut)} tok` : "";
+  const costPart = llm.calls ? ` · ${llm.calls} calls (${llm.latency_p50_ms ?? 0}ms)${tokPart} · $${(llm.est_cost_usd ?? 0).toFixed(4)}` : "";
   byId("telemetryBar").textContent =
     `FPS ${(h.fps ?? 0).toFixed(1)} · AI ${h.ai ?? 0}${costPart}`;
 }
@@ -939,6 +1698,10 @@ function renderUI(): void {
   if (state.world && state.world.toLowerCase() !== loadedWorld.toLowerCase()) {
     void loadAtlasForWorld(state.world);
   }
+  if (!replayMode) {
+    syncTrailsFromLiveState(state);
+  }
+  syncFollowCamera();
   notifyPendingProposals(state);
   const fsmLabel = String(state.fsm_state || "STAGING").toLowerCase().replace(/_/g, " ");
   byId("statusLine").textContent =
@@ -957,7 +1720,7 @@ function renderUI(): void {
     ? `${totalP} proposals · ${Math.round((ev.agreement_rate || 0) * 100)}% agree`
     : "0 proposals";
 
-  // ACE Strip (only emphasize non-healthy states)
+  // ACE Strip (click any player chip to follow/unfollow on map)
   const strip = byId("aceStrip");
   strip.textContent = "";
   const ace = state.ace_summary || {};
@@ -969,7 +1732,9 @@ function renderUI(): void {
   }
 
   for (const p of state.players || []) {
-    const chip = document.createElement("span");
+    const uid = p.uid || p.name;
+    const chip = document.createElement("button");
+    chip.type = "button";
     let cls = "ok";
     let st = "";
     if (!p.alive) { cls = "spec"; st = "KIA"; }
@@ -977,8 +1742,19 @@ function renderUI(): void {
     else if (p.unconscious) { cls = "crit"; st = "Uncon"; }
     else if ((p.bleeding ?? 0) > 0.01) { cls = "bleed"; st = `Bleed ${p.blood_volume.toFixed(1)}L`; }
     else if (p.limping) { cls = "bleed"; st = "Limp"; }
-    chip.className = `ace-chip ${cls}`;
+    chip.className = `ace-chip clickable ${cls}${followUid === uid ? " following" : ""}`;
+    chip.dataset.uid = uid;
+    chip.title = `Click to follow ${p.name} on map`;
     chip.textContent = `${p.medic_class > 0 ? "[+] " : ""}${p.name}${st ? `: ${st}` : ""}`;
+    chip.addEventListener("click", () => {
+      followUid = followUid === uid ? null : uid;
+      syncFollowPill();
+      if (followUid && p.pos && p.pos.length >= 2) {
+        flyTo(p.pos[0] ?? cam.x, p.pos[1] ?? cam.y, Math.max(cam.scale, 0.22));
+      } else {
+        draw();
+      }
+    });
     strip.appendChild(chip);
   }
   const spectators = state.spectators || [];
@@ -988,6 +1764,7 @@ function renderUI(): void {
     sp.textContent = `Spectating (${spectators.length}): ${spectators.join(", ")}`;
     strip.appendChild(sp);
   }
+  syncFollowPill();
 
   // Feed Rows
   const feed = byId("feedList");
@@ -1031,7 +1808,10 @@ function renderUI(): void {
       top.addEventListener("click", () => panTo(tgtPt));
     }
     const left = document.createElement("span");
-    left.textContent = `${fmtTime(pr.t)} · Hat ${pr.hat} · #${pr.snapshot_id} · ${pr.latency_ms}ms`;
+    const prIn = pr.input_tokens ?? 0;
+    const prOut = (pr.output_tokens ?? 0) + (pr.thought_tokens ?? 0);
+    const prTok = prIn > 0 || prOut > 0 ? ` · ${(prIn / 1000).toFixed(1)}k/${(prOut / 1000).toFixed(1)}k tok` : "";
+    left.textContent = `${fmtTime(pr.t)} · Hat ${pr.hat} · #${pr.snapshot_id} · ${pr.latency_ms}ms${prTok}`;
     const right = document.createElement("span");
     const stBadge = document.createElement("span");
     stBadge.className = `badge ${pr.guardrail_ok ? "ok" : "bad"}`;
@@ -1174,6 +1954,14 @@ function renderUI(): void {
   }
 
   draw();
+  ensureAnimLoop();
+}
+
+function setLayerMode(mode: LayerMode): void {
+  layerMode = mode;
+  document.querySelectorAll<HTMLButtonElement>("[data-layer]").forEach((b) => b.classList.toggle("active", b.dataset.layer === mode));
+  draw();
+  ensureAnimLoop();
 }
 
 async function postJson(url: string, body: Record<string, unknown>): Promise<void> {
@@ -1189,11 +1977,7 @@ document.querySelectorAll<HTMLButtonElement>("[data-mode]").forEach((btn) => {
   btn.onclick = () => { void postJson("/api/mode", { mode: btn.dataset.mode }); };
 });
 document.querySelectorAll<HTMLButtonElement>("[data-layer]").forEach((btn) => {
-  btn.onclick = () => {
-    layerMode = (btn.dataset.layer as LayerMode) || "BOTH";
-    document.querySelectorAll<HTMLButtonElement>("[data-layer]").forEach((b) => b.classList.toggle("active", b === btn));
-    draw();
-  };
+  btn.onclick = () => setLayerMode((btn.dataset.layer as LayerMode) || "BOTH");
 });
 document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((btn) => {
   btn.onclick = () => {
@@ -1227,6 +2011,15 @@ byId<HTMLButtonElement>("btnBookmark").onclick = () => {
 byId<HTMLButtonElement>("btnResync").onclick = () => { void postJson("/api/resync", {}); };
 byId<HTMLButtonElement>("btnFitAo").onclick = fitAo;
 byId<HTMLButtonElement>("btnFitAll").onclick = fitFullMap;
+byId<HTMLButtonElement>("btnStopFollow").onclick = () => {
+  followUid = null;
+  syncFollowPill();
+  draw();
+};
+byId<HTMLSelectElement>("trailSel").addEventListener("change", (e) => {
+  trailSetting = (e.target as HTMLSelectElement).value as TrailSetting;
+  draw();
+});
 
 const notifyBtn = byId<HTMLButtonElement>("btnNotify");
 function syncNotifyBtn(): void {
@@ -1319,6 +2112,8 @@ byId<HTMLButtonElement>("btnLoadRec").addEventListener("click", async () => {
   stopReplayPlayback();
   const data = (await (await fetch(`/api/recordings/${encodeURIComponent(recSel.value)}`)).json()) as ReplayResponse;
   replayFrames = data.frames || [];
+  rebuildReplayTrails(replayFrames);
+  followUid = null;
   replayMode = true;
   if (data.world) {
     await loadAtlasForWorld(data.world);
@@ -1331,9 +2126,12 @@ byId<HTMLButtonElement>("btnLoadRec").addEventListener("click", async () => {
 byId<HTMLButtonElement>("btnExitReplay").addEventListener("click", async () => {
   stopReplayPlayback();
   replayMode = false;
+  followUid = null;
   replayBar.classList.add("hidden");
   state = (await (await fetch("/api/state", { cache: "no-store" })).json()) as CuratorState;
+  lastStateWallMs = performance.now();
   renderUI();
+  void fetchServerTrails();
 });
 slider.addEventListener("input", () => {
   stopReplayPlayback();
@@ -1378,10 +2176,38 @@ if (mapStyleSel) {
 }
 
 window.addEventListener("keydown", (e) => {
-  const tag = (e.target instanceof HTMLElement ? e.target.tagName : "") || "";
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-  if (e.key.toLowerCase() === "r") setRulerMode(!rulerMode);
-  else if (e.key.toLowerCase() === "m" && mapStyleSel) {
+  const el = e.target;
+  const tag = (el instanceof HTMLElement ? el.tagName : "") || "";
+  const inputType = el instanceof HTMLInputElement ? el.type : "";
+  const isTextInput = (
+    tag === "TEXTAREA"
+    || Boolean(el instanceof HTMLElement && el.isContentEditable)
+    || (tag === "INPUT" && !["range", "button", "checkbox", "radio"].includes(inputType))
+  );
+  if (isTextInput || tag === "SELECT") return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const k = e.key.toLowerCase();
+  if (k === "r") {
+    setRulerMode(!rulerMode);
+  } else if (k === "e") {
+    const order: readonly LayerMode[] = ["BOTH", "TRUTH", "FOW"];
+    const next = order[(order.indexOf(layerMode) + 1) % order.length];
+    if (next) setLayerMode(next);
+  } else if (k === "t") {
+    const order: readonly TrailSetting[] = ["300", "900", "full", "0"];
+    const next = order[(order.indexOf(trailSetting) + 1) % order.length];
+    if (next) {
+      trailSetting = next;
+      byId<HTMLSelectElement>("trailSel").value = trailSetting;
+      draw();
+    }
+  } else if (k === "c") {
+    if (ruler) {
+      ruler = null;
+      draw();
+    }
+  } else if (k === "m" && mapStyleSel) {
     const enabled = [...mapStyleSel.options].filter((o) => !o.disabled).map((o) => o.value as MapStyle);
     if (enabled.length > 1) {
       const next = enabled[(enabled.indexOf(mapStyle) + 1) % enabled.length];
@@ -1391,56 +2217,228 @@ window.addEventListener("keydown", (e) => {
         draw();
       }
     }
-  } else if (e.key === "Escape" && rulerMode) setRulerMode(false);
+  } else if (e.key === "Escape") {
+    if (rulerMode) setRulerMode(false);
+    else if (followUid) { followUid = null; syncFollowPill(); draw(); }
+  }
 });
 
-// Pan, zoom & tactical ruler on canvas
-canvas.addEventListener("mousedown", (e) => {
-  if (e.button !== 0) return;
-  if (rulerMode) {
-    const rect = canvas.getBoundingClientRect();
-    const pt = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
-    ruler = { a: pt, b: pt, dragging: true };
-    draw();
-    return;
-  }
-  dragging = true;
-  dragStart = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y };
-});
-window.addEventListener("mouseup", () => {
-  dragging = false;
-  if (ruler && ruler.dragging) {
-    ruler.dragging = false;
-    draw();
-  }
-});
-window.addEventListener("mousemove", (e) => {
-  const rect = canvas.getBoundingClientRect();
-  const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+// Canvas interaction (Mouse + Touch/Stylus Pan, Pinch-Zoom, Double-Tap Zoom, Tactical Ruler)
+const activePointers = new Map<number, PointerTrack>();
+let pinch: PinchState | null = null;
+let suppressUntilAllUp = false;
+let downMeta: { id: number; x: number; y: number; t: number; moved: boolean } | null = null;
+let lastTap: { t: number; x: number; y: number } | null = null;
+
+function updateCursorReadout(wx: number, wy: number): void {
   const ws = worldSize();
   if (wx >= 0 && wy >= 0 && wx <= ws && wy <= ws) {
     const elevTxt = atlas ? ` · ${elevAt(wx, wy)}m ASL` : "";
     byId("cursorReadout").textContent =
       `Grid ${String(Math.floor(wx / 100)).padStart(3, "0")} ${String(Math.floor(wy / 100)).padStart(3, "0")}${elevTxt}`;
   }
+}
+
+function startPinch(): void {
+  const pts = [...activePointers.values()];
+  const p1 = pts[0];
+  const p2 = pts[1];
+  if (!p1 || !p2) return;
+  const rect = canvas.getBoundingClientRect();
+  const midX = ((p1.x + p2.x) / 2) - rect.left;
+  const midY = ((p1.y + p2.y) / 2) - rect.top;
+  const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+  const [anchorWx, anchorWy] = screenToWorld(midX, midY);
+  flyAnim = null;
+  dragging = false;
+  if (ruler && ruler.dragging) {
+    ruler = null;
+    suppressUntilAllUp = true;
+  }
+  if (rulerMode) suppressUntilAllUp = true;
+  pinch = { dist0: dist, scale0: cam.scale, anchorWx, anchorWy };
+  draw();
+}
+
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+    document.activeElement.blur();
+  }
+  try { canvas.setPointerCapture(e.pointerId); } catch { /* pointer capture unsupported */ }
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
+
+  if (activePointers.size >= 2) {
+    downMeta = null;
+    startPinch();
+    return;
+  }
+
+  suppressUntilAllUp = false;
+  downMeta = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), moved: false };
+  const rect = canvas.getBoundingClientRect();
+  const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+  updateCursorReadout(wx, wy);
+
+  if (rulerMode) {
+    ruler = { a: [wx, wy], b: [wx, wy], dragging: true };
+    draw();
+    return;
+  }
+  flyAnim = null;
+  dragging = true;
+  dragStart = { x: e.clientX, y: e.clientY, cx: cam.x, cy: cam.y };
+});
+
+canvas.addEventListener("pointermove", (e) => {
+  const tracked = activePointers.get(e.pointerId);
+  if (tracked) {
+    tracked.x = e.clientX;
+    tracked.y = e.clientY;
+  }
+  if (downMeta && downMeta.id === e.pointerId && Math.hypot(e.clientX - downMeta.x, e.clientY - downMeta.y) > 10) {
+    downMeta.moved = true;
+  }
+
+  if (pinch && activePointers.size >= 2) {
+    const pts = [...activePointers.values()];
+    const p1 = pts[0];
+    const p2 = pts[1];
+    if (p1 && p2) {
+      const rect = canvas.getBoundingClientRect();
+      const midX = ((p1.x + p2.x) / 2) - rect.left;
+      const midY = ((p1.y + p2.y) / 2) - rect.top;
+      const dist = Math.max(10, Math.hypot(p2.x - p1.x, p2.y - p1.y));
+      cam.scale = Math.max(0.01, Math.min(MAX_CAM_SCALE, pinch.scale0 * (dist / pinch.dist0)));
+      cam.x = pinch.anchorWx - (midX - canvas.width / 2) / cam.scale;
+      cam.y = pinch.anchorWy + (midY - canvas.height / 2) / cam.scale;
+      if (followUid) { followUid = null; syncFollowPill(); }
+      draw();
+      return;
+    }
+  }
+
+  const rect = canvas.getBoundingClientRect();
+  const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+  updateCursorReadout(wx, wy);
+
+  if (suppressUntilAllUp) return;
   if (ruler && ruler.dragging) {
     ruler.b = [wx, wy];
     draw();
     return;
   }
-  if (!dragging) return;
+  if (!dragging || !tracked) return;
+  if (followUid) { followUid = null; syncFollowPill(); }
   cam.x = dragStart.cx - (e.clientX - dragStart.x) / cam.scale;
   cam.y = dragStart.cy + (e.clientY - dragStart.y) / cam.scale;
   draw();
 });
+
+function endCanvasPointer(e: PointerEvent): void {
+  if (!activePointers.delete(e.pointerId)) return;
+
+  if (activePointers.size >= 2) {
+    startPinch();
+    return;
+  }
+
+  if (pinch) {
+    pinch = null;
+    if (activePointers.size === 1 && !rulerMode) {
+      const rem = [...activePointers.values()][0];
+      if (rem) {
+        dragging = true;
+        dragStart = { x: rem.x, y: rem.y, cx: cam.x, cy: cam.y };
+      }
+    } else {
+      dragging = false;
+    }
+    if (activePointers.size === 0) suppressUntilAllUp = false;
+    return;
+  }
+
+  dragging = false;
+  suppressUntilAllUp = false;
+
+  const now = performance.now();
+  const isQuickTouchTap = (
+    e.pointerType === "touch"
+    && !rulerMode
+    && downMeta
+    && downMeta.id === e.pointerId
+    && !downMeta.moved
+    && (now - downMeta.t) < 280
+  );
+  if (isQuickTouchTap) {
+    if (lastTap && (now - lastTap.t) < 320 && Math.hypot(e.clientX - lastTap.x, e.clientY - lastTap.y) < 42) {
+      lastTap = null;
+      const rect = canvas.getBoundingClientRect();
+      const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+      if (followUid) { followUid = null; syncFollowPill(); }
+      flyTo(wx, wy, Math.min(MAX_CAM_SCALE, cam.scale * 2.0), 220);
+    } else {
+      lastTap = { t: now, x: e.clientX, y: e.clientY };
+    }
+  }
+  if (downMeta && downMeta.id === e.pointerId) downMeta = null;
+
+  if (ruler && ruler.dragging) {
+    ruler.dragging = false;
+    draw();
+  }
+}
+
+for (const evName of ["pointerup", "pointercancel", "lostpointercapture"] as const) {
+  canvas.addEventListener(evName, endCanvasPointer);
+}
+
+// Prevent Safari/iPadOS WebKit page pinch-zoom on the map canvas
+for (const evName of ["gesturestart", "gesturechange", "gestureend"]) {
+  canvas.addEventListener(evName, (e: Event) => e.preventDefault(), { passive: false });
+}
+canvas.addEventListener("touchmove", (e) => {
+  if (e.touches.length >= 2) e.preventDefault();
+}, { passive: false });
+
 canvas.addEventListener("wheel", (e) => {
   e.preventDefault();
-  const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-  cam.scale = Math.max(0.01, Math.min(2.5, cam.scale * factor));
+  flyAnim = null;
+  const rect = canvas.getBoundingClientRect();
+  const sx = e.clientX - rect.left;
+  const sy = e.clientY - rect.top;
+  const [wxBefore, wyBefore] = screenToWorld(sx, sy);
+  let factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+  if (e.ctrlKey) {
+    factor = Math.exp(-Math.max(-40, Math.min(40, e.deltaY)) * 0.012);
+  }
+  cam.scale = Math.max(0.01, Math.min(MAX_CAM_SCALE, cam.scale * factor));
+  const [wxAfter, wyAfter] = screenToWorld(sx, sy);
+  cam.x += wxBefore - wxAfter;
+  cam.y += wyBefore - wyAfter;
   draw();
 }, { passive: false });
 
 window.addEventListener("resize", resize);
+if (typeof ResizeObserver !== "undefined") {
+  const mapParent = canvas.parentElement;
+  if (mapParent) {
+    const mapRo = new ResizeObserver(() => {
+      const r = mapParent.getBoundingClientRect();
+      const cw = Math.max(300, Math.floor(r.width));
+      const ch = Math.max(200, Math.floor(r.height));
+      if (cw !== canvas.width || ch !== canvas.height) resize();
+    });
+    mapRo.observe(mapParent);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    draw();
+    ensureAnimLoop();
+  }
+});
 
 async function boot(): Promise<void> {
   resize();
@@ -1453,19 +2451,30 @@ async function boot(): Promise<void> {
       const r = await fetch("/api/state", { cache: "no-store" });
       if (r.ok) {
         state = (await r.json()) as CuratorState;
+        lastStateWallMs = performance.now();
         renderUI();
       }
     } catch { /* initial state fallback */ }
   }
 
-  await pollState();
-  await loadAtlasForWorld((state && state.world) || "Altis");
+  const [mpRes] = await Promise.allSettled([
+    fetch("/api/modpack"),
+    pollState(),
+  ]);
+  if (mpRes.status === "fulfilled" && mpRes.value.ok) {
+    modpack = (await mpRes.value.json()) as ModpackCatalogData;
+  }
+  await Promise.allSettled([
+    loadAtlasForWorld((state && state.world) || "Altis"),
+    fetchServerTrails(),
+  ]);
 
   const es = new EventSource("/api/stream");
   es.addEventListener("state", (ev) => {
     lastSseAt = Date.now();
     if (replayMode) return;
     state = JSON.parse((ev as MessageEvent<string>).data) as CuratorState;
+    lastStateWallMs = performance.now();
     renderUI();
   });
   es.addEventListener("health", (ev) => {

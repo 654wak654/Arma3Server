@@ -558,6 +558,13 @@ class CommanderPicture:
                 out.append(sid)
         return out
 
+    def has_orderable_assets(self) -> bool:
+        """True if HQ believes at least one live, non-locked group or fire-support asset can receive radio orders."""
+        return any(
+            bg.believed_orderable and bg.believed_eff > 0 and bg.status != "NO_RESPONSE" and not bg.is_locked_or_qrf
+            for bg in self.groups.values()
+        )
+
     def _recompute_site(self, bs: BelievedSite) -> None:
         if bs.checkin_status == "MISSED":
             bs.believed_strength = 0
@@ -669,6 +676,8 @@ class CommanderPicture:
             if bg.believed_eff <= 0 or bg.status == "NO_RESPONSE" or bg.is_locked_or_qrf:
                 continue
             if bg.role == "FIRE_SUPPORT":
+                if not bg.believed_orderable:
+                    continue
                 fs_obj: dict[str, Any] = {
                     "gid": bg.gid,
                     "site": bg.site_id,

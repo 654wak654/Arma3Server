@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>MCo Curator</title>
   <link rel="stylesheet" href="/style.css">
@@ -38,8 +38,8 @@
   </header>
 
   <main class="workspace">
-    <section class="map-pane">
-      <div class="map-toolbar">
+    <section class="map-pane" id="mapPane">
+      <div class="map-toolbar" id="mapToolbar">
         <div class="seg" role="group" aria-label="Map layer">
           <button type="button" data-layer="BOTH" class="active">Both</button>
           <button type="button" data-layer="TRUTH">Truth</button>
@@ -50,10 +50,20 @@
           <option value="topodark">Dark Topo</option>
           <option value="sat">Satellite</option>
         </select>
+        <select id="trailSel" aria-label="Movement trails" title="Movement trails (T)">
+          <option value="300" selected>Trails 5m</option>
+          <option value="900">Trails 15m</option>
+          <option value="full">Trails full</option>
+          <option value="0">Trails off</option>
+        </select>
         <button type="button" id="btnRulerToggle" class="btn sm" aria-pressed="false" title="Measure distance and LOS (R)">Ruler</button>
         <button type="button" id="btnFitAo" class="btn sm">Fit AO</button>
         <button type="button" id="btnFitAll" class="btn sm">Full map</button>
         <span class="mono muted cursor-readout" id="cursorReadout">--- / ---</span>
+      </div>
+      <div class="follow-pill hidden" id="followPill">
+        <span id="followLabel"></span>
+        <button type="button" id="btnStopFollow" class="btn sm" aria-label="Stop following">×</button>
       </div>
       <canvas id="mapCanvas"></canvas>
       <div class="map-legend">

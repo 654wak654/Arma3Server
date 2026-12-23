@@ -89,17 +89,21 @@ class UiGroupSnapshot(TypedDict):
     tdir: int | None
     units: list[list[Any]]
     tactic: str
+    behaviour: str
     veh: str
     veh_cls: str
     veh_id: str
     site: str
     knows_max: float
+    k_pos: list[int] | None
 
 
 class UiSnapshot(TypedDict):
     world: str
     world_size: int
     op_name: str
+    op_epoch: str
+    base_pos: list[float]
     mission_time: float
     snapshot_id: int
     fsm_state: str
@@ -118,6 +122,9 @@ class UiSnapshot(TypedDict):
     markers: list[Any]
     ordnance: list[dict[str, Any]]
     recent_kills: list[dict[str, Any]]
+    recent_shots: list[dict[str, Any]]
+    recent_blasts: list[dict[str, Any]]
+    recent_uncon: list[dict[str, Any]]
     groups: list[UiGroupSnapshot]
     sites: list[dict[str, Any]]
     commander_picture: dict[str, Any]

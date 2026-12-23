@@ -101,8 +101,9 @@ def run_replay(
                 dist_intel=dist_intel,
                 gt=gt,
                 mode_override="REPLAY",
+                usage=usage,
             )
-            for pr in created:
+            for idx, pr in enumerate(created):
                 if recorded_mode == "AUTO" and pr.guardrail_ok and pr.action.get("kind") != "noop":
                     sim_action_seq += 1
                     aid = f"rep_{int(t_snap)}_{sim_action_seq}"
@@ -115,7 +116,8 @@ def run_replay(
                     if used_amb:
                         pipe.wm.ambient_spawns_used += 1
                     pipe.fsm.record_dispatched(aid, pr.action, t_snap, pic_snap=pic_snap, used_ambient=used_amb)
-                emit("proposal", t_snap, {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": usage})
+                rec_usage = usage if idx == 0 else {"input": 0, "cached": 0, "output": 0, "thought": 0, "shared_turn": True}
+                emit("proposal", t_snap, {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": rec_usage})
                 decision_stream.append({
                     "k": "prop",
                     "hat": hat,

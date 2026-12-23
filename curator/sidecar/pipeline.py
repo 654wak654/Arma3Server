@@ -12,9 +12,9 @@ from atlas import IslandAtlas, ModpackCatalog
 from c2_engine import C2Engine
 from commander_picture import CommanderPicture
 from fsm import CuratorFSM, ProposalRecord
-from gemini_client import GeminiCuratorClient
+from gemini_client import GeminiCuratorClient, estimate_usage_cost
 from schemas import EventLogEntry, PipelineStepResult, UiSnapshot
-from world_model import WorldModel, derive_epoch_seed
+from world_model import GroupState, WorldModel, derive_epoch_seed, perception_seen_age
 
 _SAFE_REJECT_PREFIXES = (
     "group_cooldown",
@@ -27,6 +27,23 @@ _SAFE_REJECT_PREFIXES = (
     "mortar_group_required",
     "relay_no_comms:diff_faction",
 )
+
+
+def _best_k_pos(g: GroupState, now: float) -> list[int] | None:
+    best_knows = 0.0
+    best_pos: list[int] | None = None
+    for p in g.perceptions:
+        kn = float(p.get("knows", 0.0))
+        if kn < 1.0 or kn < best_knows:
+            continue
+        age = perception_seen_age(p, now)
+        if age < 0.0 or age > 45.0:
+            continue
+        tp = p.get("pos_asl")
+        if tp and len(tp) >= 2 and (tp[0] != 0.0 or tp[1] != 0.0):
+            best_knows = kn
+            best_pos = [round(float(tp[0])), round(float(tp[1]))]
+    return best_pos
 
 
 class CuratorPipeline:
@@ -99,6 +116,8 @@ class CuratorPipeline:
             "world": self.wm.world,
             "world_size": self.wm.world_size,
             "op_name": self.wm.op_name or self.wm.mission or op_name_fallback,
+            "op_epoch": self.wm.epoch,
+            "base_pos": list(self.wm.base_pos),
             "mission_time": round(self.wm.mission_time, 1),
             "snapshot_id": self.wm.snapshot_id,
             "fsm_state": self.fsm.state,
@@ -116,7 +135,10 @@ class CuratorPipeline:
             "tasks": list(self.wm.tasks),
             "markers": list(self.wm.markers),
             "ordnance": [o for o in self.wm.recent_ordnance if (self.wm.mission_time - float(o.get("t", 0))) <= 90.0],
-            "recent_kills": [k for k in self.wm.recent_kills if (self.wm.mission_time - float(k.get("t", 0))) <= 60.0],
+            "recent_kills": [k for k in self.wm.recent_kills if (self.wm.mission_time - float(k.get("t", 0))) <= 70.0],
+            "recent_shots": [s for s in self.wm.recent_shots if (self.wm.mission_time - float(s.get("t", 0))) <= 6.0],
+            "recent_blasts": [b for b in self.wm.recent_blasts if (self.wm.mission_time - float(b.get("t", 0))) <= 20.0],
+            "recent_uncon": [u for u in self.wm.recent_uncon if (self.wm.mission_time - float(u.get("t", 0))) <= 30.0],
             "groups": [
                 {
                     "gid": g.gid,
@@ -133,11 +155,13 @@ class CuratorPipeline:
                     "tdir": g.turret_dir,
                     "units": list(g.units),
                     "tactic": g.lambs_tactic or g.lambs_task or g.behaviour,
+                    "behaviour": g.behaviour,
                     "veh": g.veh_cat or g.veh_cls,
                     "veh_cls": g.veh_cls,
                     "veh_id": g.veh_id,
                     "site": g.site_id,
                     "knows_max": max((p.get("knows", 0.0) for p in g.perceptions), default=0.0),
+                    "k_pos": _best_k_pos(g, self.wm.mission_time),
                 }
                 for g in self.wm.groups.values()
                 if g.count > 0
@@ -366,7 +390,7 @@ class CuratorPipeline:
             and llm.is_ready
             and not llm.in_backoff()
         ):
-            wake_a = self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
+            wake_a = self.picture.has_orderable_assets() and self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
             if wake_a and not new_intel:
                 cand_payload = self.build_hat_a_payload(llm)
                 cand_digest = self.hat_a_digest(cand_payload)
@@ -397,6 +421,7 @@ class CuratorPipeline:
         dist_intel: list[str],
         gt: str,
         mode_override: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> list[ProposalRecord]:
         cur_mode = mode_override if mode_override is not None else self.fsm.mode
         rationale = str(parsed.get("rationale", ""))
@@ -405,8 +430,9 @@ class CuratorPipeline:
         created: list[ProposalRecord] = []
         claimed_gids: set[int] = set()
         extra_maneuvers = 0
+        u_dict = usage if isinstance(usage, dict) else {}
 
-        for act in actions:
+        for idx, act in enumerate(actions):
             ok, reason = self.fsm.validate_action(hat, act, snap_id)
             if ok and isinstance(act, dict) and act.get("kind") in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
                 gid = act.get("group_id")
@@ -448,6 +474,11 @@ class CuratorPipeline:
                 self.fsm.record_civ_zone(zpos, zmood, self.wm.mission_time)
 
             hat_model, hat_thinking = llm.model_for_hat(hat)
+            u_in = int(u_dict.get("input", 0) or 0) if idx == 0 else 0
+            u_cached = int(u_dict.get("cached", 0) or 0) if idx == 0 else 0
+            u_out = int(u_dict.get("output", 0) or 0) if idx == 0 else 0
+            u_thought = int(u_dict.get("thought", 0) or 0) if idx == 0 else 0
+            u_cost = round(estimate_usage_cost(hat_model, u_dict), 6) if (idx == 0 and (u_in > 0 or u_out > 0 or u_thought > 0)) else 0.0
             pr = ProposalRecord(
                 proposal_id=self.fsm.next_proposal_id(),
                 hat=hat,
@@ -466,6 +497,11 @@ class CuratorPipeline:
                 guardrail_reason=reason,
                 status=status,
                 origin_tag="ambient_spawn" if (isinstance(act, dict) and act.get("kind") == "spawn_ambient_world") else "",
+                input_tokens=u_in,
+                cached_tokens=u_cached,
+                output_tokens=u_out,
+                thought_tokens=u_thought,
+                est_cost_usd=u_cost,
             )
             self.fsm.proposals.append(pr)
             if len(self.fsm.proposals) > 120:
