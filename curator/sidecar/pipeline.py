@@ -60,6 +60,7 @@ class CuratorPipeline:
         self.last_hat_a_digest: str = ""
         self.last_hat_a_digest_t: float = -999.0
         self._last_enemy_shot_log: dict[int, float] = {}
+        self._last_player_shot_log: dict[tuple[int, int, str], float] = {}
 
     def reset_for_epoch(self, epoch: str, world: str = "Altis", seed: int | None = None) -> int:
         s = seed if seed is not None else derive_epoch_seed(epoch, default=1337)
@@ -72,6 +73,7 @@ class CuratorPipeline:
         self.last_hat_a_digest = ""
         self.last_hat_a_digest_t = -999.0
         self._last_enemy_shot_log.clear()
+        self._last_player_shot_log.clear()
         return s
 
     def sync_epoch_for_packet(
@@ -134,6 +136,7 @@ class CuratorPipeline:
             "rally_points": list(self.wm.rally_points),
             "tasks": list(self.wm.tasks),
             "markers": list(self.wm.markers),
+            "class_names": dict(self.wm.class_names),
             "ordnance": [o for o in self.wm.recent_ordnance if (self.wm.mission_time - float(o.get("t", 0))) <= 90.0],
             "recent_kills": [k for k in self.wm.recent_kills if (self.wm.mission_time - float(k.get("t", 0))) <= 70.0],
             "recent_shots": [s for s in self.wm.recent_shots if (self.wm.mission_time - float(s.get("t", 0))) <= 6.0],
@@ -331,21 +334,27 @@ class CuratorPipeline:
                 self.log_event("CIV_KILL", f"Civilian killed{by}{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "blast":
                 cls = sd.get("cls", "vehicle/object")
-                self.log_event("BLAST", f"Explosion ({cls}){self._place_suffix(spos)}", spos, sig.get("t"))
+                cls_lbl = self.wm.class_names.get(str(cls), str(cls)) if cls else "vehicle/object"
+                self.log_event("BLAST", f"Explosion ({cls_lbl}){self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "shot":
+                sig_t = sig.get("t")
+                et = float(sig_t) if isinstance(sig_t, (int, float)) else self.wm.mission_time
                 if sd.get("player"):
                     tag = "heavy" if sd.get("heavy") else ("suppressed" if sd.get("sup") else "loud")
-                    self.log_event("SHOT", f"WEST {tag} gunfire{self._place_suffix(spos)}", spos, sig.get("t"))
+                    px = int(float(spos[0]) // 300) if isinstance(spos, list) and len(spos) >= 2 else 0
+                    py = int(float(spos[1]) // 300) if isinstance(spos, list) and len(spos) >= 2 else 0
+                    pkey = (px, py, tag)
+                    if (et - self._last_player_shot_log.get(pkey, -999.0)) >= 5.0:
+                        self._last_player_shot_log[pkey] = et
+                        self.log_event("SHOT", f"WEST {tag} gunfire{self._place_suffix(spos)}", spos, sig_t)
                 else:
                     gid = sd.get("gid", -1)
                     gid_int = int(gid) if gid is not None else -1
-                    sig_t = sig.get("t")
-                    et = float(sig_t) if isinstance(sig_t, (int, float)) else self.wm.mission_time
                     if (et - self._last_enemy_shot_log.get(gid_int, -999.0)) >= 60.0:
                         self._last_enemy_shot_log[gid_int] = et
                         grp = self.wm.groups.get(gid_int)
                         fac = grp.faction if grp else sd.get("side", "AI")
-                        self.log_event("SHOT", f"G{gid_int} ({fac}) fired{self._place_suffix(spos)}", spos, sig.get("t"))
+                        self.log_event("SHOT", f"G{gid_int} ({fac}) fired{self._place_suffix(spos)}", spos, sig_t)
             elif st == "ace_uncon":
                 self.log_event("ACE", f"{sd.get('name', 'Player')} {'unconscious' if sd.get('state') else 'conscious'}{self._place_suffix(spos)}", spos, sig.get("t"))
             elif st == "ace_captive":

@@ -15,8 +15,16 @@ export type OrdnanceKind = "smoke" | "flare" | "rocket" | "shell" | "cannon" | "
 export interface TeamStyle {
   pip: string;
   trail: string;
+  trailLight: string;
   label: string;
 }
+
+export interface DrawVehicleOptions {
+  isLightMap?: boolean;
+  showHullWedge?: boolean;
+}
+
+export type ClassNameMap = Record<string, string>;
 
 export interface ModpackCatalogData {
   vehicles?: Record<string, string>;
@@ -228,11 +236,11 @@ interface TileCacheEntry {
 }
 
 export const TEAM_STYLES: Record<string, TeamStyle> & { MAIN: TeamStyle } = {
-  MAIN: { pip: "#93c5fd", trail: "59, 130, 246", label: "" },
-  RED: { pip: "#f87171", trail: "248, 113, 113", label: "R" },
-  BLUE: { pip: "#38bdf8", trail: "56, 189, 248", label: "B" },
-  GREEN: { pip: "#4ade80", trail: "74, 222, 128", label: "G" },
-  YELLOW: { pip: "#facc15", trail: "250, 204, 21", label: "Y" },
+  MAIN: { pip: "#93c5fd", trail: "59, 130, 246", trailLight: "37, 99, 235", label: "" },
+  RED: { pip: "#f87171", trail: "248, 113, 113", trailLight: "220, 38, 38", label: "R" },
+  BLUE: { pip: "#38bdf8", trail: "56, 189, 248", trailLight: "2, 132, 199", label: "B" },
+  GREEN: { pip: "#4ade80", trail: "74, 222, 128", trailLight: "22, 163, 74", label: "G" },
+  YELLOW: { pip: "#facc15", trail: "250, 204, 21", trailLight: "202, 138, 4", label: "Y" },
 };
 
 const ARMA_COLOR_MAP: Record<string, RgbaTuple> & { Default: RgbaTuple } = {
@@ -297,12 +305,56 @@ export function classifyVehicle(cls?: string | null, modpack?: ModpackCatalogDat
   if (/plane|f35|su25|su34|a10|c130|cessna|jas39|l39|av8|gr9|vtol|mv22|an2|b737|c47|p8|fighter|cas_01/i.test(low)) return "PLANE";
   if (cat === "AIR_SENSOR" || /heli|uh1|uh60|ch47|ch53|mi8|mi17|mi24|mi35|mi6|ka5|ka6|ah1|ah6|mh6|mh47|mh60|wildcat|merlin|puma|aw159|412|huey/i.test(low)) return "HELI";
   if (cat === "ARMORED_LR" || /tank|mbt|t55|t72|t90|t34|leopard|m1a1|m1a2|m60|challenger|bmp|bradley|btr|lav25|apc|m113|m112|boxer|fv432|fv510|mtlb|brdm|zsu|2s6|aav|mcv80|m163|mastiff|ridgback|wolfhound/i.test(low)) return "ARMOR";
-  if (cat === "ARMED_TECH" || /armed|hmg|gmg|m2|mk19|m134|m240|dshkm|pk_|kord|at_|tow|spg9|ags30|zu23|mlrs|ub32/i.test(low)) return "ARMED_VEH";
+  if (cat === "ARMED_TECH" || /(?:^|[^a-z])armed|lmg|hmg|gmg|m2|mk19|m134|m240|dshkm|pk_|kord|at_|tow|spg9|ags30|zu23|mlrs|ub32/i.test(low)) return "ARMED_VEH";
   return "VEH";
 }
 
-export function shortVehicleLabel(cls?: string | null, kind?: string): string {
-  const low = String(cls || "").toLowerCase();
+export function formatClassName(cls?: string | null, classNames?: ClassNameMap | null): string {
+  const raw = String(cls || "").trim();
+  if (!raw) return "";
+  const mapped = classNames && classNames[raw];
+  if (mapped) return mapped.replace(/\u00a0/g, " ").trim();
+  const cleaned = raw
+    .replace(/^(?:CUP|ACE|RHS|RHSUSAF|RHSAFRF|UK3CB|BWA3|MCo|NRC)_(?:O_KPA_CUP_)?/i, "")
+    .replace(/^(?:B|O|I|C|I_G|I_C|O_G)_(?:T_)?/i, "")
+    .replace(/^(?:arifle|srifle|lmg|mmg|smg|hgun|launch|sgun|Vhmg|Vmg|Land|Box|Module)_/i, "")
+    .replace(/_(?:IND_G|SYNDIKAT|SYND|NAPA|F)$/i, "")
+    .replace(/_(?:veh|F)$/i, "")
+    .replace(/_/g, " ")
+    .trim();
+  return cleaned || raw;
+}
+
+export function formatWeaponName(raw?: string | null, classNames?: ClassNameMap | null, compact = false): string {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = /^([^\s(]+)\s*\(([^)]+)\)$/.exec(s);
+  if (m) {
+    const vCls = m[1] || "";
+    const wCls = m[2] || "";
+    const vName = formatClassName(vCls, classNames);
+    const wName = /horn|fakeweapon|mastersafe|smokelauncher|flare/i.test(wCls) ? "" : formatClassName(wCls, classNames);
+    if (!wName) return vName;
+    const vLow = vName.toLowerCase();
+    const wLow = wName.toLowerCase();
+    if (compact) {
+      return vLow.includes(wLow) ? vName.replace(/\s*\((?:Raised|Low|CAS)\)$/i, "") : wName;
+    }
+    if (vLow.includes(wLow)) return vName;
+    return `${vName} (${wName})`;
+  }
+  const name = formatClassName(s, classNames);
+  if (!compact) return name;
+  return name.replace(/\s*\((?:Grip|Tan|Black|Olive|Woodland|Desert|Sand|Camo|Khaki|Hex|Green|Arid|Tropic)\)$/i, "");
+}
+
+export function shortVehicleLabel(cls?: string | null, kind?: string, classNames?: ClassNameMap | null): string {
+  const raw = String(cls || "").trim();
+  if (raw && classNames && classNames[raw]) {
+    const dn = classNames[raw].replace(/\u00a0/g, " ").replace(/\s*\((?:Raised|Low|CAS)\)$/i, "").trim();
+    if (dn && dn.length <= 22) return dn;
+  }
+  const low = raw.toLowerCase();
   if (/uh60|mh60/.test(low)) return "UH-60";
   if (/ch47|mh47/.test(low)) return "CH-47";
   if (/ah64|apache/.test(low)) return "AH-64";
@@ -350,12 +402,19 @@ export function drawVehicleIcon(
   fillCol: string,
   strokeCol: string,
   turretDirDeg?: number | null,
+  opts?: DrawVehicleOptions,
 ): void {
+  const isLightMap = Boolean(opts?.isLightMap);
+  const showHullWedge = opts?.showHullWedge !== false;
   const hasTurret = turretDirDeg != null && !Number.isNaN(Number(turretDirDeg));
   const tRelRad = hasTurret ? (((Number(turretDirDeg) - (dirDeg || 0)) * Math.PI) / 180) : 0;
 
   if (hasTurret && (kind === "ARMOR" || kind === "ARMED_VEH" || kind === "HELI" || kind === "STATIC" || kind === "MORTAR")) {
-    drawFacingWedge(ctx, sx, sy, Number(turretDirDeg), size * 2.5, "rgba(226, 232, 240, 0.16)");
+    const tWedge = isLightMap ? "rgba(15, 23, 42, 0.28)" : "rgba(226, 232, 240, 0.24)";
+    drawFacingWedge(ctx, sx, sy, Number(turretDirDeg), size * 2.6, tWedge);
+  } else if (showHullWedge && kind === "VEH") {
+    const hWedge = isLightMap ? "rgba(15, 23, 42, 0.18)" : "rgba(186, 230, 253, 0.16)";
+    drawFacingWedge(ctx, sx, sy, dirDeg, size * 2.1, hWedge);
   }
 
   ctx.save();
@@ -420,9 +479,14 @@ export function drawVehicleIcon(
     ctx.fill();
     ctx.stroke();
   } else if (kind === "ARMOR") {
-    // Heavy tracked boxy hull + independent turret & cannon barrel
+    // Heavy tracked hull with front glacis chevron + independent turret & cannon barrel
     ctx.fillRect(-s * 0.72, -s * 0.88, s * 1.44, s * 1.76);
     ctx.strokeRect(-s * 0.72, -s * 0.88, s * 1.44, s * 1.76);
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.72, -s * 0.44);
+    ctx.lineTo(0, -s * 0.88);
+    ctx.lineTo(s * 0.72, -s * 0.44);
+    ctx.stroke();
     ctx.save();
     if (hasTurret) ctx.rotate(tRelRad);
     ctx.beginPath();
@@ -435,15 +499,23 @@ export function drawVehicleIcon(
     ctx.stroke();
     ctx.restore();
   } else if (kind === "ARMED_VEH") {
-    // Boxy chassis + independent weapon mount pip
-    ctx.fillRect(-s * 0.58, -s * 0.82, s * 1.16, s * 1.64);
-    ctx.strokeRect(-s * 0.58, -s * 0.82, s * 1.16, s * 1.64);
+    // Tapered-hood chassis + independent weapon mount pip
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.34, -s * 0.92);
+    ctx.lineTo(s * 0.34, -s * 0.92);
+    ctx.lineTo(s * 0.58, -s * 0.52);
+    ctx.lineTo(s * 0.58, s * 0.82);
+    ctx.lineTo(-s * 0.58, s * 0.82);
+    ctx.lineTo(-s * 0.58, -s * 0.52);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
     ctx.save();
-    ctx.translate(0, -s * 0.12);
+    ctx.translate(0, -s * 0.08);
     if (hasTurret) ctx.rotate(tRelRad);
     ctx.beginPath();
     ctx.moveTo(0, -s * 0.03);
-    ctx.lineTo(0, -s * 1.05);
+    ctx.lineTo(0, -s * 1.08);
     ctx.stroke();
     ctx.beginPath();
     ctx.arc(0, 0, s * 0.24, 0, Math.PI * 2);
@@ -496,12 +568,20 @@ export function drawVehicleIcon(
     ctx.fill();
     ctx.stroke();
   } else {
-    // Standard boxy wheeled vehicle / truck
-    ctx.fillRect(-s * 0.56, -s * 0.82, s * 1.12, s * 1.64);
-    ctx.strokeRect(-s * 0.56, -s * 0.82, s * 1.12, s * 1.64);
+    // Tapered-nose wheeled vehicle / MRAP / truck
     ctx.beginPath();
-    ctx.moveTo(-s * 0.56, -s * 0.25);
-    ctx.lineTo(s * 0.56, -s * 0.25);
+    ctx.moveTo(0, -s * 1.02);
+    ctx.lineTo(s * 0.54, -s * 0.50);
+    ctx.lineTo(s * 0.54, s * 0.82);
+    ctx.lineTo(-s * 0.54, s * 0.82);
+    ctx.lineTo(-s * 0.54, -s * 0.50);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(-s * 0.44, -s * 0.24);
+    ctx.lineTo(0, -s * 0.48);
+    ctx.lineTo(s * 0.44, -s * 0.24);
     ctx.stroke();
   }
   ctx.restore();
@@ -607,6 +687,34 @@ export function drawSuppressionHalo(
   ctx.restore();
 }
 
+export function drawHeadingPip(
+  ctx: CanvasRenderingContext2D,
+  sx: number,
+  sy: number,
+  dirDeg: number | null | undefined,
+  offsetR: number,
+  size: number,
+  fillCol: string,
+  strokeCol = "rgba(8, 13, 20, 0.92)",
+): void {
+  if (dirDeg == null || Number.isNaN(dirDeg)) return;
+  ctx.save();
+  ctx.translate(sx, sy);
+  ctx.rotate((dirDeg * Math.PI) / 180);
+  ctx.beginPath();
+  ctx.moveTo(0, -(offsetR + size * 1.45));
+  ctx.lineTo(size * 0.85, -(offsetR - size * 0.15));
+  ctx.lineTo(-size * 0.85, -(offsetR - size * 0.15));
+  ctx.closePath();
+  ctx.fillStyle = fillCol;
+  ctx.fill();
+  ctx.strokeStyle = strokeCol;
+  ctx.lineWidth = 1.1;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+  ctx.restore();
+}
+
 export function drawEnemyDiamond(
   ctx: CanvasRenderingContext2D,
   sx: number,
@@ -614,7 +722,13 @@ export function drawEnemyDiamond(
   r: number,
   fillCol: string,
   combatRing: boolean,
+  dirDeg?: number | null,
+  isLightMap = false,
 ): void {
+  if (dirDeg != null && !Number.isNaN(dirDeg)) {
+    const wedgeRgb = fillCol === "#ef4444" ? "239, 68, 68" : "249, 115, 22";
+    drawFacingWedge(ctx, sx, sy, dirDeg, r * 2.6, `rgba(${wedgeRgb}, ${isLightMap ? 0.28 : 0.20})`);
+  }
   ctx.save();
   ctx.beginPath();
   ctx.moveTo(sx, sy - r);
@@ -628,6 +742,9 @@ export function drawEnemyDiamond(
   ctx.lineWidth = combatRing ? 1.8 : 1.1;
   ctx.stroke();
   ctx.restore();
+  if (dirDeg != null && !Number.isNaN(dirDeg)) {
+    drawHeadingPip(ctx, sx, sy, dirDeg, r * 0.95, 2.7, combatRing ? "#fde047" : fillCol);
+  }
 }
 
 export function drawFriendlyBox(
@@ -637,7 +754,12 @@ export function drawFriendlyBox(
   r: number,
   fillCol: string,
   combatRing: boolean,
+  dirDeg?: number | null,
+  isLightMap = false,
 ): void {
+  if (dirDeg != null && !Number.isNaN(dirDeg)) {
+    drawFacingWedge(ctx, sx, sy, dirDeg, r * 2.6, `rgba(59, 130, 246, ${isLightMap ? 0.28 : 0.20})`);
+  }
   const hw = r * 1.15;
   const hh = r * 0.78;
   ctx.save();
@@ -653,6 +775,9 @@ export function drawFriendlyBox(
   ctx.lineWidth = combatRing ? 1.8 : 1.2;
   ctx.strokeRect(sx - hw, sy - hh, hw * 2, hh * 2);
   ctx.restore();
+  if (dirDeg != null && !Number.isNaN(dirDeg)) {
+    drawHeadingPip(ctx, sx, sy, dirDeg, r * 1.0, 2.7, combatRing ? "#fde047" : "#93c5fd");
+  }
 }
 
 export function drawEnemySoldier(
@@ -755,7 +880,7 @@ export function splitMountedSquadUnits(
   let vehX = fallbackX;
   let vehY = fallbackY;
   let vehDir: number | null = fallbackDir ?? null;
-  if (mounted.length > 0) {
+  if (mounted.length > 0 && dismounted.length > 0) {
     let sx = 0;
     let sy = 0;
     for (const mu of mounted) {
@@ -769,6 +894,8 @@ export function splitMountedSquadUnits(
     } else if (vehDir == null && mounted[0]?.[2] != null) {
       vehDir = mounted[0][2];
     }
+  } else if (vehDir == null && mounted[0]?.[2] != null) {
+    vehDir = mounted[0][2];
   }
   return { mounted, dismounted, vehX, vehY, vehDir };
 }

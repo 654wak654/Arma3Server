@@ -214,6 +214,7 @@ class WorldModel:
         self.sites: dict[str, SiteCluster] = {}
         self.tasks: list[dict[str, Any]] = []
         self.markers: list[Any] = []
+        self.class_names: dict[str, str] = {}
         self.assets: list[list[Any]] = []
         self.recent_ordnance: list[dict[str, Any]] = []
         self.recent_kills: list[dict[str, Any]] = []
@@ -267,6 +268,7 @@ class WorldModel:
         self.sites.clear()
         self.tasks.clear()
         self.markers.clear()
+        self.class_names.clear()
         self.assets.clear()
         self.recent_ordnance.clear()
         self.recent_kills.clear()
@@ -713,6 +715,10 @@ class WorldModel:
                         is_dynamic_spawn=is_dyn,
                         confirmed=False,
                     )
+            if isinstance(pkt.get("class_names"), dict):
+                for cn_k, cn_v in pkt["class_names"].items():
+                    if cn_k and cn_v:
+                        self.class_names[str(cn_k)] = str(cn_v)
             signals.append({"type": "scan_started", "resync": is_resync, "t": t})
 
         elif kind == "scan_groups":
@@ -827,6 +833,8 @@ class WorldModel:
                         existing.veh_id = str(gd["vid"] or "")
                     if "b" in gd:
                         existing.behaviour = str(gd["b"])
+                    if "u" in gd and isinstance(gd["u"], list):
+                        existing.units = gd["u"]
                     existing.count = cnt
                     existing.confirmed = True
                     existing.last_obs_t = self.mission_time
@@ -908,12 +916,18 @@ class WorldModel:
 
         elif kind == "events":
             for ev in pkt.get("ev", []):
-                self.recent_events.append(ev)
-                if len(self.recent_events) > 250:
-                    self.recent_events.pop(0)
                 ek = ev.get("e", "")
                 ed = ev.get("d", {})
                 et = float(ev.get("t", t))
+                if ek == "class_names":
+                    if isinstance(ed, dict):
+                        for cn_k, cn_v in ed.items():
+                            if cn_k and cn_v:
+                                self.class_names[str(cn_k)] = str(cn_v)
+                    continue
+                self.recent_events.append(ev)
+                if len(self.recent_events) > 400:
+                    self.recent_events.pop(0)
                 if ek == "zeus_edit":
                     is_tac = self._is_tactical_zeus_edit(ed)
                     if is_tac:
@@ -1117,6 +1131,24 @@ class WorldModel:
                                             sg.turret_dir = sdir
                                         else:
                                             sg.direction = sdir
+                                    if not sg.veh_cls and sg.units:
+                                        suid = int(ed["u_id"]) if "u_id" in ed else None
+                                        for u in sg.units:
+                                            if isinstance(u, list) and len(u) >= 3 and (suid is None or (len(u) >= 6 and u[5] == suid)):
+                                                u[0] = round(spos[0])
+                                                u[1] = round(spos[1])
+                                                if sdir is not None:
+                                                    u[2] = sdir
+                                                break
+                                elif spos is not None and "u_id" in ed and sg.units:
+                                    suid = int(ed["u_id"])
+                                    for u in sg.units:
+                                        if isinstance(u, list) and len(u) >= 6 and u[5] == suid:
+                                            u[0] = round(spos[0])
+                                            u[1] = round(spos[1])
+                                            if sdir is not None:
+                                                u[2] = sdir
+                                            break
                     if spos is not None:
                         self.recent_shots.append({
                             "t": et,
@@ -1124,7 +1156,7 @@ class WorldModel:
                             "sup": bool(ed.get("sup")),
                             "heavy": bool(ed.get("heavy")),
                         })
-                        if len(self.recent_shots) > 40:
+                        if len(self.recent_shots) > 120:
                             self.recent_shots.pop(0)
                     signals.append({"type": "shot", "data": ed, "t": et})
                 elif ek == "ace_uncon":

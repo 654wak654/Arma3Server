@@ -94,6 +94,7 @@ class C2Engine:
         self._seq = 0
         self._last_visual_relay_by_gid: dict[int, float] = {}
         self._last_acoustic_relay_by_gid: dict[int, float] = {}
+        self._last_shot_cell: dict[tuple[int, int, str], float] = {}
         self._last_isolated_log_by_gid: dict[int, float] = {}
         self._pending_blasts: dict[str, dict[str, Any]] = {}
         self._blast_los_chunks: dict[str, int] = {}
@@ -111,6 +112,7 @@ class C2Engine:
         self.pending_los_commands.clear()
         self._last_visual_relay_by_gid.clear()
         self._last_acoustic_relay_by_gid.clear()
+        self._last_shot_cell.clear()
         self._last_isolated_log_by_gid.clear()
         self._pending_blasts.clear()
         self._blast_los_chunks.clear()
@@ -583,8 +585,15 @@ class C2Engine:
         if not sdata.get("player"):
             return
         spos = [float(v) for v in sdata.get("pos", [0, 0, 0])]
+        if len(spos) < 2:
+            return
         sup = bool(sdata.get("sup", False))
         heavy = bool(sdata.get("heavy", False))
+        loud = "h" if heavy else ("s" if sup else "l")
+        cell_key = (math.floor(spos[0] / 300.0), math.floor(spos[1] / 300.0), loud)
+        if (now - self._last_shot_cell.get(cell_key, -999.0)) < 5.0:
+            return
+        self._last_shot_cell[cell_key] = now
         base_hear_r = 1200.0 if heavy else (160.0 if sup else 550.0)
 
         candidates: list[tuple[float, GroupState]] = []

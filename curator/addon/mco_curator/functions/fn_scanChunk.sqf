@@ -56,6 +56,36 @@ switch (_step) do {
             MCO_CURATOR_Meta = _meta;
         };
 
+        private _classNames = createHashMap;
+        if (!isNil "MCO_CURATOR_NoteClassName") then {
+            {
+                if (!isNull _x && { alive _x } && { !(_x isKindOf "WeaponHolder") } && { !(_x isKindOf "ThingEffect") }) then {
+                    [typeOf _x, "CfgVehicles"] call MCO_CURATOR_NoteClassName;
+                    {
+                        if ([_x] call MCO_CURATOR_IsLethalWeapon) then {
+                            [_x, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
+                        };
+                    } forEach (_x weaponsTurret [0]);
+                };
+            } forEach vehicles;
+            {
+                if (!isNull _x && { alive _x }) then {
+                    {
+                        if ([_x] call MCO_CURATOR_IsLethalWeapon) then {
+                            [_x, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
+                        };
+                    } forEach [primaryWeapon _x, secondaryWeapon _x, handgunWeapon _x];
+                };
+            } forEach allUnits;
+            {
+                MCO_CURATOR_SentClassNames set [_x, _y];
+            } forEach MCO_CURATOR_PendingClassNames;
+            MCO_CURATOR_PendingClassNames = createHashMap;
+            {
+                _classNames set [_x, _y];
+            } forEach MCO_CURATOR_SentClassNames;
+        };
+
         private _enemySides = if (!isNil "MCO_CURATOR_EnemySides") then { call MCO_CURATOR_EnemySides } else { [east, independent] };
         private _pkt = createHashMapFromArray [
             ["k", "scan_meta"],
@@ -75,6 +105,7 @@ switch (_step) do {
             ["lambs_share_range", missionNamespace getVariable ["lambs_main_combatShareRange", 60]],
             ["lambs_radio_shout", missionNamespace getVariable ["lambs_main_radioShout", 60]],
             ["meta", _meta],
+            ["class_names", _classNames],
             ["markers", _mkrs],
             ["tasks", _tasks]
         ];

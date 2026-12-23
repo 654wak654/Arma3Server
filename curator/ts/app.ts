@@ -259,6 +259,7 @@ interface CuratorState {
   rally_points?: [unknown, number, number, ...unknown[]][];
   tasks?: TaskItem[];
   markers?: RawMapMarker[];
+  class_names?: Record<string, string>;
   ordnance?: OrdnanceEvent[];
   recent_kills?: KillItem[];
   recent_shots?: ShotItem[];
@@ -1294,7 +1295,7 @@ function draw(): void {
         }
         const [dsx, dsy] = worldToScreen(disWx, disWy);
         const sepPx = Math.hypot(dsx - vsx, dsy - vsy);
-        const vTag = ` ${G.shortVehicleLabel(vCls, vKind)}`;
+        const vTag = ` ${G.shortVehicleLabel(vCls, vKind, state.class_names)}`;
         const radioTag = isFriendly ? "" : ` ${g.radio}`;
 
         if (showEnemyUnits) {
@@ -1314,6 +1315,7 @@ function draw(): void {
               isFriendly ? "#2563eb" : col,
               inCombat ? "#fde047" : (isFriendly ? "#38bdf8" : "#0b111b"),
               g.tdir,
+              { isLightMap },
             );
             if (sepPx >= 26) {
               drawGroupLabel(`G${g.gid}(${split.mounted.length})${vTag}`, vsx, vsy);
@@ -1337,8 +1339,9 @@ function draw(): void {
             ctx.restore();
           }
           if (skipVehicleDraw || sepPx > 10) {
-            if (isFriendly) G.drawFriendlyBox(ctx, dsx, dsy, 5.8, col, inCombat);
-            else G.drawEnemyDiamond(ctx, dsx, dsy, 5.8, col, inCombat);
+            const disDir = disLdr?.[2] ?? split.dismounted[0]?.[2] ?? g.dir;
+            if (isFriendly) G.drawFriendlyBox(ctx, dsx, dsy, 5.8, col, inCombat, disDir, isLightMap);
+            else G.drawEnemyDiamond(ctx, dsx, dsy, 5.8, col, inCombat, disDir, isLightMap);
           }
           if (!skipVehicleDraw) {
             G.drawVehicleIcon(
@@ -1351,6 +1354,7 @@ function draw(): void {
               isFriendly ? "#2563eb" : col,
               inCombat ? "#fde047" : (isFriendly ? "#38bdf8" : "#0b111b"),
               g.tdir,
+              { isLightMap },
             );
             if (sepPx >= 26) {
               drawGroupLabel(`G${g.gid}(${split.mounted.length})${vTag}`, vsx, vsy);
@@ -1379,11 +1383,18 @@ function draw(): void {
             isFriendly ? "#2563eb" : col,
             inCombat ? "#fde047" : (isFriendly ? "#38bdf8" : "#0b111b"),
             g.tdir,
+            { isLightMap },
           );
         } else if (!isCiv && showEnemyUnits && Array.isArray(g.units) && g.units.length > 0) {
           [lblX, lblY] = G.drawSquadUnits(ctx, g.units, sx, sy, col, g.side, worldToScreen, cam.scale, {
             presenterMode: false,
             isLightMap,
+          });
+        } else if (isCiv && vCls) {
+          const civKind = G.classifyVehicle(vCls, modpack) || "VEH";
+          G.drawVehicleIcon(ctx, civKind, sx, sy, g.dir ?? 0, 5.8, "#9333ea", "#e9d5ff", null, {
+            isLightMap,
+            showHullWedge: false,
           });
         } else if (isCiv) {
           ctx.fillStyle = col;
@@ -1391,12 +1402,12 @@ function draw(): void {
           ctx.arc(sx, sy, 3.5, 0, Math.PI * 2);
           ctx.fill();
         } else if (isFriendly) {
-          G.drawFriendlyBox(ctx, sx, sy, 5.8, col, inCombat);
+          G.drawFriendlyBox(ctx, sx, sy, 5.8, col, inCombat, g.dir, isLightMap);
         } else {
-          G.drawEnemyDiamond(ctx, sx, sy, 5.8, col, inCombat);
+          G.drawEnemyDiamond(ctx, sx, sy, 5.8, col, inCombat, g.dir, isLightMap);
         }
 
-        const vTag = vKind ? ` ${G.shortVehicleLabel(vCls, vKind)}` : "";
+        const vTag = vKind ? ` ${G.shortVehicleLabel(vCls, vKind, state.class_names)}` : "";
         const gLbl = isFriendly ? `G${g.gid}(${g.eff})${vTag}` : `G${g.gid}(${g.eff}) ${g.radio}${vTag}`;
         drawGroupLabel(gLbl, lblX, lblY);
       }
@@ -1447,7 +1458,7 @@ function draw(): void {
       ctx.lineWidth = 2.6;
       ctx.fill();
       ctx.stroke();
-      const bLbl = `BLAST ${bl.cls || ""}`.trim();
+      const bLbl = `BLAST ${G.formatClassName(bl.cls, state.class_names)}`.trim();
       ctx.font = "bold 11px 'IBM Plex Mono', monospace";
       ctx.textAlign = "center";
       ctx.strokeStyle = "rgba(8, 13, 20, 0.92)";
@@ -1505,7 +1516,7 @@ function draw(): void {
         ctx.setLineDash([]);
         if (fresh) {
           const distM = Math.round(Math.hypot((kl.pos[0] ?? 0) - (kl.k_pos[0] ?? 0), (kl.pos[1] ?? 0) - (kl.k_pos[1] ?? 0)));
-          const wepTok = kl.wep ? (kl.wep.split("_").slice(-2, -1)[0] || kl.wep) : "";
+          const wepTok = kl.wep ? G.formatWeaponName(kl.wep, state.class_names, true) : "";
           const kTxt = `${wepTok}${Number.isFinite(distM) && distM > 0 ? ` ${distM}m` : ""}`.trim();
           if (kTxt) {
             const mx = (kx + vx) / 2;
@@ -1560,7 +1571,7 @@ function draw(): void {
       const vSize = 9.8;
 
       ctx.save();
-      G.drawVehicleIcon(ctx, vKind, sx, sy, vg.dir || 0, vSize, "#2563eb", haloCol, vg.tdir);
+      G.drawVehicleIcon(ctx, vKind, sx, sy, vg.dir || 0, vSize, "#2563eb", haloCol, vg.tdir, { isLightMap });
       if (isFoll) {
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 1.5;
@@ -1569,7 +1580,7 @@ function draw(): void {
         ctx.setLineDash([]);
       }
       const aiTxt = vg.aiCrew ? `+${vg.aiCrew} AI` : "";
-      const lbl = `${G.shortVehicleLabel(vg.vehCls, vKind)} [${vg.crew.length}${aiTxt}]`;
+      const lbl = `${G.shortVehicleLabel(vg.vehCls, vKind, state.class_names)} [${vg.crew.length}${aiTxt}]`;
       ctx.font = "700 11px 'IBM Plex Sans', sans-serif";
       const tw = ctx.measureText(lbl).width;
       const by = sy - vSize - 22;
@@ -1601,7 +1612,8 @@ function draw(): void {
       const tSt = G.teamStyle(s.tm);
       ctx.save();
       if (s.dir != null && s.a && !s.u) {
-        G.drawFacingWedge(ctx, sx, sy, s.dir, 18, `rgba(${tSt.trail}, 0.22)`);
+        const wRgb = isLightMap ? tSt.trailLight : tSt.trail;
+        G.drawFacingWedge(ctx, sx, sy, s.dir, 22, `rgba(${wRgb}, ${isLightMap ? 0.30 : 0.26})`);
       }
       if (s.a && s.sp >= 0.35) {
         G.drawSuppressionHalo(ctx, sx, sy, rad, s.sp, animNow);
@@ -1614,6 +1626,9 @@ function draw(): void {
       else if (s.bl > 0.01) ctx.strokeStyle = "#facc15";
       else ctx.strokeStyle = "#22c55e";
       ctx.beginPath(); ctx.arc(sx, sy, rad + 3.0, 0, Math.PI * 2); ctx.stroke();
+      if (s.dir != null && s.a && !s.u) {
+        G.drawHeadingPip(ctx, sx, sy, s.dir, rad + 3.0, 3.4, tSt.pip);
+      }
 
       if (isFoll) {
         ctx.strokeStyle = "#ffffff";

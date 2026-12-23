@@ -286,7 +286,7 @@ class GeminiCuratorClient:
         sector_lc = wm.atlas.landcover_summary(c[0], c[1]) if (c and wm.atlas) else ""
 
         all_matching_events = [
-            ev for ev in wm.recent_events[-80:]
+            ev for ev in wm.recent_events
             if (
                 ev.get("e") in ("civ_killed", "blast", "shot", "ord_impact")
                 or (ev.get("e") == "ordnance" and ev.get("d", {}).get("k") in ("mortar", "rocket", "grenade", "shell", "bomb", "cannon"))

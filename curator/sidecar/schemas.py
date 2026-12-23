@@ -120,6 +120,7 @@ class UiSnapshot(TypedDict):
     rally_points: list[Any]
     tasks: list[dict[str, Any]]
     markers: list[Any]
+    class_names: dict[str, str]
     ordnance: list[dict[str, Any]]
     recent_kills: list[dict[str, Any]]
     recent_shots: list[dict[str, Any]]

@@ -2418,6 +2418,215 @@ class TestCuratorRemediation(unittest.TestCase):
         res_ready = pipe.step({"k": "slice_c", "t": 355.0, "ep": "ep_bw2_29", "fps": 50, "ai": 5}, llm)
         self.assertTrue(res_ready["wake_a"])
 
+    def test_30_fast_combat_units_turret_and_shot_dedup(self) -> None:
+        """Verify slice_m COMBAT u[] updates (FOW-safe), AI shot u_id anchoring, and C2/log 300m acoustic dedup."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=30, mode="SHADOW")
+        pipe.reset_for_epoch("ep_30", world="Altis", seed=30)
+
+        pipe.step(
+            {
+                "k": "scan_meta",
+                "t": 100.0,
+                "ep": "ep_30",
+                "resync": False,
+                "world": "Altis",
+                "worldSize": 30720,
+                "mission": "CO33_MCo_Base",
+                "opName": "Test30",
+                "run_id": 30,
+                "has_mco_op": True,
+                "base_pos": [20793, 7249],
+                "meta": {"epoch": "ep_30", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+                "markers": [],
+                "tasks": [],
+            },
+            llm,
+        )
+        pipe.step(
+            {
+                "k": "scan_groups",
+                "t": 101.0,
+                "ep": "ep_30",
+                "g": [
+                    {
+                        "gid": 1,
+                        "sd": "GUER",
+                        "fac": "IND_G_F",
+                        "fcoef": 0.85,
+                        "n": 2,
+                        "p": [5100, 16100, 50],
+                        "dir": 90,
+                        "b": "AWARE",
+                        "lk": False,
+                        "vc": "",
+                        "lrp": True,
+                        "srr": True,
+                        "vr": False,
+                        "ldr": "I_G_Soldier_SL_F",
+                        "lt": "",
+                        "wp": 1,
+                        "u": [[5100, 16100, 90, 0, "L", 101], [5110, 16105, 90, 0, "G", 102]],
+                    },
+                    {
+                        "gid": 2,
+                        "sd": "GUER",
+                        "fac": "IND_G_F",
+                        "fcoef": 0.85,
+                        "n": 2,
+                        "p": [5200, 16100, 50],
+                        "dir": 180,
+                        "tdir": 180,
+                        "b": "AWARE",
+                        "lk": False,
+                        "vc": "I_G_HMG_02_high_F",
+                        "lrp": False,
+                        "srr": True,
+                        "vr": False,
+                        "ldr": "I_G_Soldier_F",
+                        "lt": "",
+                        "wp": 1,
+                        "u": [[5200, 16100, 180, 0, "LV", 201], [5204, 16102, 180, 0, "", 202]],
+                    },
+                ],
+            },
+            llm,
+        )
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_30", "resync": False}, llm)
+        pipe.step(
+            {
+                "k": "slice_a",
+                "t": 104.0,
+                "ep": "ep_30",
+                "p": [
+                    {"uid": "p1", "n": "Ozan", "p": [4950, 16100, 45], "dir": 90, "a": True},
+                    {"uid": "p2", "n": "Bora", "p": [4965, 16108, 45], "dir": 85, "a": True},
+                ],
+            },
+            llm,
+        )
+
+        # 1. slice_m COMBAT foot u[] and stationary static tdir update WorldModel + UI with ZERO Hat A FOW leak
+        hat_a_before = json.dumps(pipe.build_hat_a_payload(llm), sort_keys=True)
+        pipe.step(
+            {
+                "k": "slice_m",
+                "t": 104.0,
+                "ep": "ep_30",
+                "g": [
+                    {
+                        "gid": 1,
+                        "sd": "GUER",
+                        "fac": "IND_G_F",
+                        "n": 2,
+                        "p": [5080, 16104, 50],
+                        "dir": 270,
+                        "v": [-4.0, 0.5],
+                        "vc": "",
+                        "b": "COMBAT",
+                        "u": [[5080, 16104, 270, 0, "L", 101], [5092, 16110, 265, 0, "G", 102]],
+                    },
+                    {
+                        "gid": 2,
+                        "sd": "GUER",
+                        "fac": "IND_G_F",
+                        "n": 2,
+                        "p": [5200, 16100, 50],
+                        "dir": 180,
+                        "tdir": 255,
+                        "vc": "I_G_HMG_02_high_F",
+                        "vid": "2:22",
+                        "b": "COMBAT",
+                    },
+                ],
+                "p": [],
+            },
+            llm,
+        )
+        self.assertEqual(hat_a_before, json.dumps(pipe.build_hat_a_payload(llm), sort_keys=True))
+        self.assertEqual(pipe.wm.groups[1].units, [[5080, 16104, 270, 0, "L", 101], [5092, 16110, 265, 0, "G", 102]])
+        self.assertEqual(pipe.wm.groups[2].turret_dir, 255)
+        self.assertEqual(len(pipe.wm.groups[2].units), 2)
+
+        # 2. AI shot with u_id updates only that soldier in u[] without moving multi-man group pos
+        pipe.step(
+            {
+                "k": "events",
+                "t": 109.5,
+                "ep": "ep_30",
+                "ev": [{"t": 109.5, "e": "shot", "d": {"player": False, "gid": 1, "u_id": 102, "side": "GUER", "dir": 240, "pos": [5088, 16114, 50]}}],
+            },
+            llm,
+        )
+        self.assertEqual(pipe.wm.groups[1].pos[:2], [5080.0, 16104.0])
+        self.assertEqual(pipe.wm.groups[1].units[1][:3], [5088, 16114, 240])
+
+        # 3. Rapid per-player shots in same 300m cell dedup C2 acoustic relays & event_log (1 relay, 1 log) while recording both shots + player anchors
+        pipe.step(
+            {
+                "k": "events",
+                "t": 112.0,
+                "ep": "ep_30",
+                "ev": [
+                    {"t": 111.0, "e": "shot", "d": {"player": True, "uid": "p1", "name": "Ozan", "pos": [4955, 16102, 45], "dir": 92, "sup": False, "heavy": False}},
+                    {"t": 111.5, "e": "shot", "d": {"player": True, "uid": "p2", "name": "Bora", "pos": [4970, 16112, 45], "dir": 88, "sup": False, "heavy": False}},
+                ],
+            },
+            llm,
+        )
+        acou_relays = [r for r in pipe.c2.pending_relays.values() if r.kind == "acoustic_fire"]
+        self.assertEqual(len(acou_relays), 1)
+        west_shot_logs = [e for e in pipe.event_log if e["cat"] == "SHOT" and e["text"].startswith("WEST loud")]
+        self.assertEqual(len(west_shot_logs), 1)
+        self.assertEqual(pipe.wm.players["p1"].direction, 92)
+        self.assertEqual(pipe.wm.players["p2"].direction, 88)
+        self.assertGreaterEqual(len(pipe.wm.recent_shots), 3)
+
+        # 4. Hat B payload preserves civ_killed even after 100 rapid shot events
+        pipe.step(
+            {
+                "k": "events",
+                "t": 120.0,
+                "ep": "ep_30",
+                "ev": [{"t": 120.0, "e": "civ_killed", "d": {"gid": 99, "pos": [4990, 16105, 45], "k_player": True}}],
+            },
+            llm,
+        )
+        flood_shots = [
+            {"t": 121.0 + i * 0.2, "e": "shot", "d": {"player": False, "gid": 1, "u_id": 101, "side": "GUER", "pos": [5080, 16104, 50]}}
+            for i in range(100)
+        ]
+        pipe.step({"k": "events", "t": 141.0, "ep": "ep_30", "ev": flood_shots}, llm)
+        hb_pl = llm.build_hat_b_payload(pipe.wm, pipe.fsm)
+        self.assertTrue(any(e["e"] == "civ_killed" for e in hb_pl["recent_local_events"]))
+
+        # 5. class_names metadata merges from scan_meta + events without leaking into Hat A or recent_events
+        hat_a_cn_before = json.dumps(pipe.build_hat_a_payload(llm), sort_keys=True)
+        ev_cnt_before = len(pipe.wm.recent_events)
+        pipe.step(
+            {
+                "k": "events",
+                "t": 141.0,
+                "ep": "ep_30",
+                "ev": [
+                    {
+                        "t": 141.0,
+                        "e": "class_names",
+                        "d": {
+                            "CUP_arifle_Mk17_STD_FG": "Mk 17 Standard (Grip)",
+                            "CUP_I_Hilux_DSHKM_IND_G_F": "Hilux (DShKM)",
+                        },
+                    },
+                ],
+            },
+            llm,
+        )
+        self.assertEqual(hat_a_cn_before, json.dumps(pipe.build_hat_a_payload(llm), sort_keys=True))
+        self.assertEqual(len(pipe.wm.recent_events), ev_cnt_before)
+        ui_cn = pipe.ui_snapshot(health={})
+        self.assertEqual(ui_cn["class_names"]["CUP_arifle_Mk17_STD_FG"], "Mk 17 Standard (Grip)")
+        self.assertEqual(ui_cn["class_names"]["CUP_I_Hilux_DSHKM_IND_G_F"], "Hilux (DShKM)")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

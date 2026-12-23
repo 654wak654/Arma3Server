@@ -12,6 +12,7 @@ if (_gid < 0) exitWith { nil };
 if (_alive isEqualTo []) exitWith {
     if (_isInitial || { _grp getVariable ["mco_curator_deadSent", false] }) exitWith { nil };
     _grp setVariable ["mco_curator_deadSent", true];
+    if (!isNil "MCO_CURATOR_LastGroupTdir") then { MCO_CURATOR_LastGroupTdir deleteAt _gid; };
     createHashMapFromArray [
         ["gid", _gid],
         ["sd", str _sd],
@@ -24,7 +25,6 @@ if (_grp getVariable ["mco_curator_deadSent", false]) then {
 };
 
 private _ldr = leader _grp;
-private _pos = getPosASL _ldr;
 private _uncon = { _x getVariable ["ACE_isUnconscious", false] } count _alive;
 private _cap = { _x getVariable ["ace_captives_isHandcuffed", false] } count _alive;
 
@@ -58,6 +58,7 @@ private _locked = if (_sd == west) then {
     }
 };
 private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
+if (_vehCls != "" && { !isNil "MCO_CURATOR_NoteClassName" }) then { [_vehCls, "CfgVehicles"] call MCO_CURATOR_NoteClassName; };
 private _vehKind = if (!_inVeh) then { "" } else {
     if (_v isKindOf "StaticMortar") then { "STATIC_MORTAR" } else {
         if (_v isKindOf "StaticAAWeapon") then { "STATIC_AA" } else {
@@ -108,45 +109,22 @@ private _fac = faction _ldr;
 private _coefNs = missionNamespace getVariable ["mco_factionCoefNamespace", objNull];
 private _fCoef = if (!isNull _coefNs && { _fac != "" }) then { _coefNs getVariable [_fac, -1] } else { -1 };
 
-private _unitsArr = [];
-private _uCap = (count _alive) min 24;
-for "_ui" from 0 to (_uCap - 1) do {
-    private _eu = _alive select _ui;
-    private _ep = getPosASL _eu;
-    private _euInVeh = (vehicle _eu) isNotEqualTo _eu;
-    private _eDir = if (_euInVeh) then { round (getDir (vehicle _eu)) } else { [eyeDirection _eu, getDir _eu] call MCO_CURATOR_VecDir };
-    private _eSt = if (_eu getVariable ["ace_captives_isHandcuffed", false]) then { 2 } else { if (_eu getVariable ["ACE_isUnconscious", false]) then { 1 } else { 0 } };
-    private _eRole = "";
-    if (_eu isEqualTo _ldr) then {
-        _eRole = if (_euInVeh) then { "LV" } else { "L" };
-    } else {
-        if (_euInVeh) then {
-            _eRole = "V";
-        } else {
-            if ((secondaryWeapon _eu) != "") then {
-                _eRole = "A";
-            } else {
-                if ((_eu getUnitTrait "medic") || { (_eu getVariable ["ace_medical_medicClass", 0]) > 0 }) then {
-                    _eRole = "M";
-                } else {
-                    private _pw = toLowerANSI (primaryWeapon _eu);
-                    if ("lmg" in _pw || { "mmg" in _pw } || { "m249" in _pw } || { "m240" in _pw } || { "pkm" in _pw } || { "pkp" in _pw } || { "rpk" in _pw } || { "mg3" in _pw }) then {
-                        _eRole = "G";
-                    };
-                };
-            };
-        };
-    };
-    private _eUid = [_eu] call MCO_CURATOR_AssignUid;
-    _unitsArr pushBack [round (_ep select 0), round (_ep select 1), _eDir, _eSt, _eRole, _eUid];
-};
+private _unitsArr = [_alive, _ldr] call MCO_CURATOR_SerializeUnits;
 
 private _motObj = if (_inVeh) then { _v } else { _ldr };
+private _pos = getPosASL _motObj;
 private _vel = velocity _motObj;
 private _vx = round ((_vel select 0) * 10) / 10;
 private _vy = round ((_vel select 1) * 10) / 10;
 private _ldrDir = if (_inVeh) then { round (getDir _v) } else { [eyeDirection _ldr, getDir _ldr] call MCO_CURATOR_VecDir };
 private _tDir = if (_inVeh) then { [_v] call MCO_CURATOR_TurretDir } else { -1 };
+if (!isNil "MCO_CURATOR_LastGroupTdir") then {
+    if (_tDir >= 0) then {
+        MCO_CURATOR_LastGroupTdir set [_gid, _tDir];
+    } else {
+        MCO_CURATOR_LastGroupTdir deleteAt _gid;
+    };
+};
 
 private _row = createHashMapFromArray [
     ["gid", _gid],
