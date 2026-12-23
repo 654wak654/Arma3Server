@@ -278,7 +278,7 @@ class OpRecorder:
         self._upload_threads.append(t)
         t.start()
 
-    def close(self, wait_upload: bool = False, wait_timeout_s: float = 20.0) -> None:
+    def close(self, wait_upload: bool = False, wait_timeout_s: float = 40.0) -> None:
         finished: Path | None = None
         if self._fp is not None:
             finished = self.path

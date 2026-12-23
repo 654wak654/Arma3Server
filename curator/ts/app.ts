@@ -664,6 +664,7 @@ function syncMapStyleOptions(): void {
   if (mapStyle === "sat" && !hasSat && hasTopo) mapStyle = "topo";
   sel.classList.toggle("hidden", !hasTopo && !hasSat);
   sel.value = mapStyle;
+  updateTopGridInset();
 }
 
 async function loadAtlasForWorld(worldName: string): Promise<void> {
@@ -730,19 +731,29 @@ function elevAt(wx: number, wy: number): number {
   return atlas._elev[iy * g.nx + ix] ?? 0;
 }
 
+let cachedTopInset = 54;
+
+function updateTopGridInset(): void {
+  const bar = document.getElementById("mapToolbar");
+  if (!bar) {
+    cachedTopInset = 54;
+    return;
+  }
+  cachedTopInset = Math.max(24, Math.ceil(bar.offsetTop + bar.offsetHeight + 12));
+}
+
 function resize(): void {
   const parent = canvas.parentElement;
   if (!parent) return;
   const r = parent.getBoundingClientRect();
   canvas.width = Math.max(300, Math.floor(r.width));
   canvas.height = Math.max(200, Math.floor(r.height));
+  updateTopGridInset();
   draw();
 }
 
 function topGridInset(): number {
-  const bar = document.getElementById("mapToolbar");
-  if (!bar) return 54;
-  return Math.max(24, Math.ceil(bar.offsetTop + bar.offsetHeight + 12));
+  return cachedTopInset;
 }
 
 function fitFullMap(): void {

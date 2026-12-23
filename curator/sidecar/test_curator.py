@@ -2627,6 +2627,125 @@ class TestCuratorRemediation(unittest.TestCase):
         self.assertEqual(ui_cn["class_names"]["CUP_arifle_Mk17_STD_FG"], "Mk 17 Standard (Grip)")
         self.assertEqual(ui_cn["class_names"]["CUP_I_Hilux_DSHKM_IND_G_F"], "Hilux (DShKM)")
 
+    def test_31_defaults_hydration_and_sse_guard(self) -> None:
+        """Verify scan_meta.defaults cleanly hydrates omitted slice_a/slice_b fields (including reversion to default), SSE skips ui_state when idle, and close timeout is 40s."""
+        import inspect
+        import queue
+        import tempfile
+
+        from recorder import OpRecorder
+        from schemas import UiSnapshot
+        from server import CuratorApp
+        from world_model import WorldModel
+
+        # 1. Recorder close timeout doubled to 40s while keeping ZSTD_LEVEL = 19
+        sig = inspect.signature(OpRecorder.close)
+        self.assertEqual(sig.parameters["wait_timeout_s"].default, 40.0)
+
+        # 2. scan_meta.defaults hydration in WorldModel resets fields back to default when omitted on later sweeps
+        wm = WorldModel(ModpackCatalog.load(), seed=1337)
+        slice_a_defs = {"a": True, "u": False, "ca": False, "bv": 6, "bl": 0, "ow": 0, "fr": False, "lm": False, "pn": 0, "md": 0, "sp": 0, "vh": "", "vid": "", "vd": 0, "vf": 0, "spc": False, "tm": "MAIN"}
+        slice_b_defs = {"uc": 0, "cap": 0, "b": "AWARE", "lk": False, "lt": "", "ut": "", "vc": "", "vk": "", "lrp": False, "srr": True, "vr": False, "nvg": False, "at": False, "vmob": True, "vgun": True, "ma": -1, "qt": False, "orig": "mission", "fcoef": -1, "k": []}
+        wm.ingest_packet({
+            "k": "scan_meta",
+            "t": 100.0,
+            "ep": "ep_31",
+            "world": "Altis",
+            "worldSize": 30720,
+            "opName": "DefaultsTest",
+            "base_pos": [4000, 14000],
+            "defaults": {"slice_a": slice_a_defs, "slice_b": slice_b_defs},
+        })
+        wm.ingest_packet({
+            "k": "scan_groups",
+            "t": 100.0,
+            "g": [{
+                "gid": 1,
+                "sd": "GUER",
+                "fac": "IND_G_F",
+                "n": 3,
+                "eff": 2,
+                "uc": 1,
+                "p": [5000, 16000, 40],
+                "dir": 90,
+                "u": [[5000, 16000, 90, 0, "L", 1]],
+                "b": "COMBAT",
+                "lt": "taskAssault",
+                "vc": "CUP_I_Hilux_unarmed_IND_G_F",
+                "srr": False,
+                "qt": True,
+                "k": [["Ozan", 3.0, True, 99.0, 2.0, [4900, 16000, 40], 1.0, ""]],
+            }],
+        })
+        g1 = wm.groups[1]
+        self.assertEqual(g1.unconscious, 1)
+        self.assertEqual(g1.behaviour, "COMBAT")
+        self.assertEqual(g1.lambs_tactic, "taskAssault")
+        self.assertFalse(g1.has_sr_radio)
+        self.assertTrue(g1.scripted_qrf_active)
+        self.assertEqual(len(g1.perceptions), 1)
+
+        # Next sweep omits fields that reverted to default -> must reset, not keep stale state
+        wm.ingest_packet({
+            "k": "slice_b",
+            "t": 115.0,
+            "sw": 1,
+            "fin": True,
+            "g": [{
+                "gid": 1,
+                "sd": "GUER",
+                "fac": "IND_G_F",
+                "n": 3,
+                "eff": 3,
+                "p": [5010, 16005, 40],
+                "dir": 95,
+                "u": [[5010, 16005, 95, 0, "L", 1]],
+            }],
+        })
+        self.assertEqual(g1.unconscious, 0)
+        self.assertEqual(g1.behaviour, "AWARE")
+        self.assertEqual(g1.lambs_tactic, "")
+        self.assertTrue(g1.has_sr_radio)
+        self.assertFalse(g1.scripted_qrf_active)
+        self.assertEqual(g1.perceptions, [])
+
+        # slice_a player defaults hydrate cleanly (on-foot vf=0, bv=6.0, a=True, tm=MAIN)
+        wm.ingest_packet({
+            "k": "slice_a",
+            "t": 116.0,
+            "p": [{"uid": "p1", "n": "Ozan", "grp": "Alpha", "p": [4900, 16000, 40], "dir": 180}],
+            "spec": [],
+            "fobs": [],
+            "rps": [],
+        })
+        p1 = wm.players["p1"]
+        self.assertTrue(p1.alive)
+        self.assertEqual(p1.blood_volume, 6.0)
+        self.assertEqual(p1.veh_fuel, 0.0)
+        self.assertEqual(p1.team, "MAIN")
+
+        # 3. CuratorApp.broadcast_state() skips ui_state() when no SSE clients are connected
+        with tempfile.TemporaryDirectory() as td:
+            app = CuratorApp(dry_mock=True, allow_unauthenticated=True)
+            app.recorder = OpRecorder(out_dir=Path(td), enabled=False)
+            ui_calls = 0
+            orig_ui_state = app.ui_state
+
+            def counted_ui_state() -> UiSnapshot:
+                nonlocal ui_calls
+                ui_calls += 1
+                return orig_ui_state()
+
+            app.ui_state = counted_ui_state  # type: ignore[method-assign]
+            app.broadcast_state()
+            self.assertEqual(ui_calls, 0)
+
+            q: queue.Queue[str] = queue.Queue(maxsize=4)
+            app.sse_clients.append(q)
+            app.broadcast_state()
+            self.assertEqual(ui_calls, 1)
+            self.assertFalse(q.empty())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

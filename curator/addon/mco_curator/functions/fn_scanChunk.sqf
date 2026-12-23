@@ -59,7 +59,7 @@ switch (_step) do {
         private _classNames = createHashMap;
         if (!isNil "MCO_CURATOR_NoteClassName") then {
             {
-                if (!isNull _x && { alive _x } && { !(_x isKindOf "WeaponHolder") } && { !(_x isKindOf "ThingEffect") }) then {
+                if (!isNull _x && { alive _x } && { _x isKindOf "AllVehicles" }) then {
                     [typeOf _x, "CfgVehicles"] call MCO_CURATOR_NoteClassName;
                     {
                         if ([_x] call MCO_CURATOR_IsLethalWeapon) then {
@@ -109,6 +109,12 @@ switch (_step) do {
             ["markers", _mkrs],
             ["tasks", _tasks]
         ];
+        if (!isNil "MCO_CURATOR_SliceADefaults" && { !isNil "MCO_CURATOR_SliceBDefaults" }) then {
+            _pkt set ["defaults", createHashMapFromArray [
+                ["slice_a", MCO_CURATOR_SliceADefaults],
+                ["slice_b", MCO_CURATOR_SliceBDefaults]
+            ]];
+        };
         [_pkt] call mco_curator_fnc_sendPacket;
     };
 

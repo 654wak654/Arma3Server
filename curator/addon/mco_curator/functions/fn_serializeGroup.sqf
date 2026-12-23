@@ -209,4 +209,8 @@ if (_includePercep && { _sd in _enemySides }) then {
     _row set ["k", _percep];
 };
 
+if (!isNil "MCO_CURATOR_StripDefaults") then {
+    [_row, MCO_CURATOR_SliceBDefaults] call MCO_CURATOR_StripDefaults;
+};
+
 _row

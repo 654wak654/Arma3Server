@@ -48,6 +48,7 @@ private _arr = [];
 
     private _tm = _u getVariable ["mco_curator_tm", ""];
     if (_tm == "") then { _tm = assignedTeam _u; };
+    if (_tm == "") then { _tm = "MAIN"; };
 
     private _pRow = createHashMapFromArray [
         ["uid", _pUid],
@@ -75,6 +76,9 @@ private _arr = [];
     ];
     if (abs _vx >= 0.2 || { abs _vy >= 0.2 }) then { _pRow set ["v", [_vx, _vy]]; };
     if (_tDir >= 0) then { _pRow set ["tdir", _tDir]; };
+    if (!isNil "MCO_CURATOR_StripDefaults") then {
+        [_pRow, MCO_CURATOR_SliceADefaults] call MCO_CURATOR_StripDefaults;
+    };
     _arr pushBack _pRow;
 } forEach _players;
 

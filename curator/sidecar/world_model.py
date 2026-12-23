@@ -215,6 +215,7 @@ class WorldModel:
         self.tasks: list[dict[str, Any]] = []
         self.markers: list[Any] = []
         self.class_names: dict[str, str] = {}
+        self.packet_defaults: dict[str, dict[str, Any]] = {}
         self.assets: list[list[Any]] = []
         self.recent_ordnance: list[dict[str, Any]] = []
         self.recent_kills: list[dict[str, Any]] = []
@@ -269,6 +270,7 @@ class WorldModel:
         self.tasks.clear()
         self.markers.clear()
         self.class_names.clear()
+        self.packet_defaults.clear()
         self.assets.clear()
         self.recent_ordnance.clear()
         self.recent_kills.clear()
@@ -719,10 +721,18 @@ class WorldModel:
                 for cn_k, cn_v in pkt["class_names"].items():
                     if cn_k and cn_v:
                         self.class_names[str(cn_k)] = str(cn_v)
+            raw_defs = pkt.get("defaults")
+            if isinstance(raw_defs, dict):
+                for dk in ("slice_a", "slice_b"):
+                    dv = raw_defs.get(dk)
+                    if isinstance(dv, dict):
+                        self.packet_defaults[dk] = dict(dv)
             signals.append({"type": "scan_started", "resync": is_resync, "t": t})
 
         elif kind == "scan_groups":
-            for gd in pkt.get("g", []):
+            sb_defs = self.packet_defaults.get("slice_b")
+            for raw_gd in pkt.get("g", []):
+                gd = {**sb_defs, **raw_gd} if (sb_defs and int(raw_gd.get("n", 0)) > 0) else raw_gd
                 self._upsert_group(gd, from_scan=True)
 
         elif kind == "scan_assets":
@@ -738,7 +748,9 @@ class WorldModel:
             self.spectators = list(pkt.get("spec", []))
             spec_names = set(self.spectators)
             seen_uids = set()
-            for pd in pkt.get("p", []):
+            sa_defs = self.packet_defaults.get("slice_a")
+            for raw_pd in pkt.get("p", []):
+                pd = {**sa_defs, **raw_pd} if sa_defs else raw_pd
                 uid = str(pd.get("uid", pd.get("n", "")))
                 pname = str(pd.get("n", ""))
                 seen_uids.add(uid)
@@ -862,7 +874,9 @@ class WorldModel:
                         self._record_player_trail(uid, t, pl.pos, pl.vehicle, pl.team, pl.alive)
 
         elif kind == "slice_b":
-            for gd in pkt.get("g", []):
+            sb_defs = self.packet_defaults.get("slice_b")
+            for raw_gd in pkt.get("g", []):
+                gd = {**sb_defs, **raw_gd} if (sb_defs and int(raw_gd.get("n", 0)) > 0) else raw_gd
                 self._upsert_group(gd, from_scan=False)
             if pkt.get("fin", False):
                 # Reap groups absent from 2 consecutive complete sweeps (deleted/auto-deleted or lost n=0 tombstone)

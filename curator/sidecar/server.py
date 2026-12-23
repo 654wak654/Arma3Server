@@ -473,16 +473,26 @@ class CuratorApp:
         self.pipeline.log_event(cat, text, pos, t)
 
     def broadcast_sse(self, event_name: str, data: Mapping[str, Any]) -> None:
-        msg = f"event: {event_name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
         with self.lock:
-            for q in self.sse_clients:
-                try:
+            if not self.sse_clients:
+                return
+            clients = list(self.sse_clients)
+        msg = f"event: {event_name}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
+        for q in clients:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                with contextlib.suppress(queue.Empty):
+                    q.get_nowait()
+                with contextlib.suppress(queue.Full):
                     q.put_nowait(msg)
-                except queue.Full:
-                    with contextlib.suppress(queue.Empty):
-                        q.get_nowait()
-                    with contextlib.suppress(queue.Full):
-                        q.put_nowait(msg)
+
+    def broadcast_state(self) -> None:
+        with self.lock:
+            if not self.sse_clients:
+                return
+            snap = self.ui_state()
+        self.broadcast_sse("state", snap)
 
     def drain_commands_ndjson(self, ack_cseq: int | None = None) -> str:
         lines: list[str] = []
@@ -549,12 +559,13 @@ class CuratorApp:
             elif not self.wm.scan_completed and self._epoch_first_pkt_wall > 0.0 and (now_w - self._epoch_first_pkt_wall) > 45.0:
                 self._resync_pending = True
                 self._epoch_first_pkt_wall = now_w
-            health_payload = self.health_summary()
-            hkey = json.dumps(health_payload, sort_keys=True, separators=(",", ":"))
-            if hkey != self._last_health_key or (now_w - self._last_health_push) >= 15.0:
-                self._last_health_key = hkey
-                self._last_health_push = now_w
-                push_health = True
+            if self.sse_clients:
+                health_payload = self.health_summary()
+                hkey = json.dumps(health_payload, sort_keys=True, separators=(",", ":"))
+                if hkey != self._last_health_key or (now_w - self._last_health_push) >= 15.0:
+                    self._last_health_key = hkey
+                    self._last_health_push = now_w
+                    push_health = True
         if push_health and health_payload is not None:
             self.broadcast_sse("health", health_payload)
         return self.drain_commands_ndjson(ack_cseq=ack_cseq)
@@ -634,7 +645,7 @@ class CuratorApp:
                         elif pr.status in ("approved", "executed"):
                             pr.status = "rejected"
                         break
-                self.broadcast_sse("state", self.ui_state())
+                self.broadcast_state()
                 return self.drain_commands_ndjson(ack_cseq=ack_cseq)
 
             res = self.pipeline.step(pkt, self.llm, llm_busy=self._llm_busy, allow_stand_downs=True)
@@ -692,7 +703,7 @@ class CuratorApp:
             )
 
         if should_push_state:
-            self.broadcast_sse("state", self.ui_state())
+            self.broadcast_state()
 
         if wake_a:
             threading.Thread(target=self._run_llm_turn, args=("A",), daemon=True).start()
@@ -772,7 +783,7 @@ class CuratorApp:
                     self._llm_busy = True
                     self.fsm.last_hat_b_call = self.wm.mission_time
                     wake_b_followup = True
-        self.broadcast_sse("state", self.ui_state())
+        self.broadcast_state()
         if wake_b_followup:
             threading.Thread(target=self._run_llm_turn, args=("B",), daemon=True).start()
 
@@ -834,7 +845,7 @@ class CuratorApp:
             if should_wake:
                 self._llm_busy = True
                 self.fsm.last_hat_a_call = self.wm.mission_time
-        self.broadcast_sse("state", self.ui_state())
+        self.broadcast_state()
         if should_wake:
             threading.Thread(target=self._run_llm_turn, args=("A",), daemon=True).start()
 
@@ -848,7 +859,7 @@ class CuratorApp:
                     if not approve:
                         pr.status = "rejected"
                         self.recorder.write("proposal_decision", self.wm.mission_time, {"proposal_id": prop_id, "approved": False, "status": pr.status, "by": author})
-                        self.broadcast_sse("state", self.ui_state())
+                        self.broadcast_state()
                         return True, "rejected"
 
                     age_s = self.wm.mission_time - pr.t
@@ -857,7 +868,7 @@ class CuratorApp:
                         pr.guardrail_ok = False
                         pr.guardrail_reason = f"expired_card:{int(max(0.0, age_s))}s"
                         self.recorder.write("proposal_decision", self.wm.mission_time, {"proposal_id": prop_id, "approved": False, "status": pr.status, "reason": pr.guardrail_reason, "by": author})
-                        self.broadcast_sse("state", self.ui_state())
+                        self.broadcast_state()
                         return False, pr.guardrail_reason
 
                     ok, reason = self.fsm.validate_action(pr.hat, pr.action, pr.snapshot_id)
@@ -870,13 +881,13 @@ class CuratorApp:
                             if isinstance(ogid, int) and ogid >= 0:
                                 self.picture.record_order_unreachable(ogid, self.wm.mission_time)
                         self.recorder.write("proposal_decision", self.wm.mission_time, {"proposal_id": prop_id, "approved": False, "status": pr.status, "reason": reason, "by": author})
-                        self.broadcast_sse("state", self.ui_state())
+                        self.broadcast_state()
                         return False, reason
 
                     pr.status = "approved"
                     pr.action_id = self._dispatch_action_locked(pr.action, pr.snapshot_id, pr.t, max_age=125)
                     self.recorder.write("proposal_decision", self.wm.mission_time, {"proposal_id": prop_id, "approved": True, "status": pr.status, "action_id": pr.action_id, "by": author})
-                    self.broadcast_sse("state", self.ui_state())
+                    self.broadcast_state()
                     return True, "approved"
         return False, "not_found"
 
@@ -886,7 +897,7 @@ class CuratorApp:
                 if pr.proposal_id == prop_id:
                     pr.rating = max(-1, min(1, int(rating)))
                     self.recorder.write("proposal_rating", self.wm.mission_time, {"proposal_id": prop_id, "rating": pr.rating, "by": author})
-                    self.broadcast_sse("state", self.ui_state())
+                    self.broadcast_state()
                     return True
         return False
 
@@ -895,7 +906,7 @@ class CuratorApp:
             bm = {"t": round(self.wm.mission_time, 1), "label": label or "Bookmark", "author": author, "state": self.fsm.state}
             self.fsm.bookmarks.append(bm)
             self.recorder.write("bookmark", self.wm.mission_time, bm)
-        self.broadcast_sse("state", self.ui_state())
+        self.broadcast_state()
         return bm
 
     def health_summary(self) -> HealthSummary:
@@ -1281,7 +1292,7 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
                 with app.lock:
                     app.fsm.mode = mode
                     app.recorder.write("mode_change", app.wm.mission_time, {"mode": mode, "by": author})
-                app.broadcast_sse("state", app.ui_state())
+                app.broadcast_state()
                 self._send_json(200, {"ok": True, "mode": mode})
                 return
 
@@ -1302,7 +1313,7 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
                         "hat_b_model": app.llm.hat_b_model,
                         "hat_b_thinking": app.llm.hat_b_thinking_level,
                     }
-                app.broadcast_sse("state", app.ui_state())
+                app.broadcast_state()
                 self._send_json(200, res)
                 return
 

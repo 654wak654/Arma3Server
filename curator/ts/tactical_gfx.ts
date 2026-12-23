@@ -293,20 +293,34 @@ export function teamStyle(tm?: string | null): TeamStyle {
   return TEAM_STYLES[String(tm || "MAIN").toUpperCase()] ?? TEAM_STYLES.MAIN;
 }
 
+const _vehCatDefaultCache = new Map<string, VehicleKind>();
+const _vehCatModpackCache = new WeakMap<Record<string, string>, Map<string, VehicleKind>>();
+
 export function classifyVehicle(cls?: string | null, modpack?: ModpackCatalogData | null): VehicleKind {
   if (!cls) return "";
+  const vehMap = modpack?.vehicles;
+  let cache = vehMap ? _vehCatModpackCache.get(vehMap) : _vehCatDefaultCache;
+  if (!cache) {
+    cache = new Map<string, VehicleKind>();
+    if (vehMap) _vehCatModpackCache.set(vehMap, cache);
+  }
+  const hit = cache.get(cls);
+  if (hit !== undefined) return hit;
+
   const low = String(cls).toLowerCase();
-  const cat = (modpack && modpack.vehicles && modpack.vehicles[cls]) ? modpack.vehicles[cls] : "";
+  const cat = (vehMap && vehMap[cls]) ? vehMap[cls] : "";
   const isWheeled = /hilux|offroad|uaz|ural|kamaz|tigr|hmmwv|m1151|m1025|m1038|m1165|m1240|m1245|m1277|mrap|datsun|lr_|truck|van|suv|pickup|lsv|jeep|dingo|fennek|rg31|maxxpro|jackal|coyote/i.test(low);
-  if (cat === "UAV_SENSOR" || /uav|mq9|pchela|drone/i.test(low)) return "UAV";
-  if (cat === "STATIC_MORTAR" || (!isWheeled && /mortar|2b14|m252|podnos|m82/i.test(low))) return "MORTAR";
-  if (cat === "STATIC_MG" || cat === "STATIC_AA" || (!isWheeled && /static|tripod|dshkm|kord|spg9|zu23|igla|kornet|metis|tow_tripod|mk19_tripod|aaa_system|sam_system|ship_mrls/i.test(low))) return "STATIC";
-  if (/boat|sdv|rhib|ship|zodiac|rubber/i.test(low)) return "BOAT";
-  if (/plane|f35|su25|su34|a10|c130|cessna|jas39|l39|av8|gr9|vtol|mv22|an2|b737|c47|p8|fighter|cas_01/i.test(low)) return "PLANE";
-  if (cat === "AIR_SENSOR" || /heli|uh1|uh60|ch47|ch53|mi8|mi17|mi24|mi35|mi6|ka5|ka6|ah1|ah6|mh6|mh47|mh60|wildcat|merlin|puma|aw159|412|huey/i.test(low)) return "HELI";
-  if (cat === "ARMORED_LR" || /tank|mbt|t55|t72|t90|t34|leopard|m1a1|m1a2|m60|challenger|bmp|bradley|btr|lav25|apc|m113|m112|boxer|fv432|fv510|mtlb|brdm|zsu|2s6|aav|mcv80|m163|mastiff|ridgback|wolfhound/i.test(low)) return "ARMOR";
-  if (cat === "ARMED_TECH" || /(?:^|[^a-z])armed|lmg|hmg|gmg|m2|mk19|m134|m240|dshkm|pk_|kord|at_|tow|spg9|ags30|zu23|mlrs|ub32/i.test(low)) return "ARMED_VEH";
-  return "VEH";
+  let res: VehicleKind = "VEH";
+  if (cat === "UAV_SENSOR" || /uav|mq9|pchela|drone/i.test(low)) res = "UAV";
+  else if (cat === "STATIC_MORTAR" || (!isWheeled && /mortar|2b14|m252|podnos|m82/i.test(low))) res = "MORTAR";
+  else if (cat === "STATIC_MG" || cat === "STATIC_AA" || (!isWheeled && /static|tripod|dshkm|kord|spg9|zu23|igla|kornet|metis|tow_tripod|mk19_tripod|aaa_system|sam_system|ship_mrls/i.test(low))) res = "STATIC";
+  else if (/boat|sdv|rhib|ship|zodiac|rubber/i.test(low)) res = "BOAT";
+  else if (/plane|f35|su25|su34|a10|c130|cessna|jas39|l39|av8|gr9|vtol|mv22|an2|b737|c47|p8|fighter|cas_01/i.test(low)) res = "PLANE";
+  else if (cat === "AIR_SENSOR" || /heli|uh1|uh60|ch47|ch53|mi8|mi17|mi24|mi35|mi6|ka5|ka6|ah1|ah6|mh6|mh47|mh60|wildcat|merlin|puma|aw159|412|huey/i.test(low)) res = "HELI";
+  else if (cat === "ARMORED_LR" || /tank|mbt|t55|t72|t90|t34|leopard|m1a1|m1a2|m60|challenger|bmp|bradley|btr|lav25|apc|m113|m112|boxer|fv432|fv510|mtlb|brdm|zsu|2s6|aav|mcv80|m163|mastiff|ridgback|wolfhound/i.test(low)) res = "ARMOR";
+  else if (cat === "ARMED_TECH" || /(?:^|[^a-z])armed|lmg|hmg|gmg|m2|mk19|m134|m240|dshkm|pk_|kord|at_|tow|spg9|ags30|zu23|mlrs|ub32/i.test(low)) res = "ARMED_VEH";
+  cache.set(cls, res);
+  return res;
 }
 
 export function formatClassName(cls?: string | null, classNames?: ClassNameMap | null): string {

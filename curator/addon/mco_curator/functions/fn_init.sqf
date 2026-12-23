@@ -24,6 +24,10 @@ MCO_CURATOR_WorkQueue = [];
 MCO_CURATOR_ShotThrottle = createHashMap;
 MCO_CURATOR_SupCache = createHashMap;
 MCO_CURATOR_LethalWepCache = createHashMap;
+MCO_CURATOR_RealTurretWepCache = createHashMap;
+MCO_CURATOR_RadioItemCache = createHashMap;
+MCO_CURATOR_LrPackCache = createHashMap;
+MCO_CURATOR_MgWepCache = createHashMap;
 MCO_CURATOR_SentClassNames = createHashMap;
 MCO_CURATOR_PendingClassNames = createHashMap;
 MCO_CURATOR_OrdThrottle = createHashMap;
@@ -51,6 +55,58 @@ MCO_CURATOR_ActiveSliceB = [];
 MCO_CURATOR_ActiveSweepId = 0;
 MCO_CURATOR_ScanPending = true;
 MCO_CURATOR_ScanTok = 0;
+
+// Authoritative omitted defaults for slice_a & slice_b (also recorded in scan_meta.defaults)
+MCO_CURATOR_SliceADefaults = createHashMapFromArray [
+    ["a", true],
+    ["u", false],
+    ["ca", false],
+    ["bv", 6],
+    ["bl", 0],
+    ["ow", 0],
+    ["fr", false],
+    ["lm", false],
+    ["pn", 0],
+    ["md", 0],
+    ["sp", 0],
+    ["vh", ""],
+    ["vid", ""],
+    ["vd", 0],
+    ["vf", 0],
+    ["spc", false],
+    ["tm", "MAIN"]
+];
+MCO_CURATOR_SliceBDefaults = createHashMapFromArray [
+    ["uc", 0],
+    ["cap", 0],
+    ["b", "AWARE"],
+    ["lk", false],
+    ["lt", ""],
+    ["ut", ""],
+    ["vc", ""],
+    ["vk", ""],
+    ["lrp", false],
+    ["srr", true],
+    ["vr", false],
+    ["nvg", false],
+    ["at", false],
+    ["vmob", true],
+    ["vgun", true],
+    ["ma", -1],
+    ["qt", false],
+    ["orig", "mission"],
+    ["fcoef", -1],
+    ["k", []]
+];
+MCO_CURATOR_StripDefaults = {
+    params ["_row", "_defaults"];
+    {
+        if (_x in _row && { (_row get _x) isEqualTo _y }) then {
+            _row deleteAt _x;
+        };
+    } forEach _defaults;
+    _row
+};
 
 // Shared server-side helpers (single source of truth across scan, slice, assignGid, and actions)
 MCO_CURATOR_EnemySides = {
@@ -112,13 +168,18 @@ MCO_CURATOR_TurretDir = {
     private _isRealWep = {
         params ["_wn"];
         if !(_wn isEqualType "" && { _wn != "" }) exitWith { false };
-        if (
+        if (_wn in MCO_CURATOR_RealTurretWepCache) exitWith { MCO_CURATOR_RealTurretWepCache get _wn };
+        private _ok = false;
+        if !(
             (_wn isKindOf ["CarHorn", configFile >> "CfgWeapons"])
             || { _wn isKindOf ["CMFlareLauncher", configFile >> "CfgWeapons"] }
             || { _wn isKindOf ["SmokeLauncher", configFile >> "CfgWeapons"] }
-        ) exitWith { false };
-        private _wl = toLowerANSI _wn;
-        !("mastersafe" in _wl) && { !("horn" in _wl) } && { !("fakeweapon" in _wl) }
+        ) then {
+            private _wl = toLowerANSI _wn;
+            _ok = !("mastersafe" in _wl) && { !("horn" in _wl) } && { !("fakeweapon" in _wl) };
+        };
+        MCO_CURATOR_RealTurretWepCache set [_wn, _ok];
+        _ok
     };
     private _w = _v currentWeaponTurret [0];
     if !([_w] call _isRealWep) then {
@@ -197,6 +258,11 @@ MCO_CURATOR_ResolveUnitWeapon = {
     if (_v isNotEqualTo _u) then {
         private _tp = _v unitTurret _u;
         private _vw = if !(_tp isEqualTo []) then { _v currentWeaponTurret _tp } else { currentWeapon _v };
+        if (!([_vw] call MCO_CURATOR_IsLethalWeapon) && { !(_tp isEqualTo []) }) then {
+            private _ws = _v weaponsTurret _tp;
+            private _wIdx = _ws findIf { [_x] call MCO_CURATOR_IsLethalWeapon };
+            if (_wIdx >= 0) then { _vw = _ws select _wIdx; };
+        };
         if ([_vw] call MCO_CURATOR_IsLethalWeapon) exitWith {
             [typeOf _v, "CfgVehicles"] call MCO_CURATOR_NoteClassName;
             [_vw, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
@@ -236,9 +302,19 @@ MCO_CURATOR_SerializeUnits = {
                     if ((_eu getUnitTrait "medic") || { (_eu getVariable ["ace_medical_medicClass", 0]) > 0 }) then {
                         _eRole = "M";
                     } else {
-                        private _pw = toLowerANSI (primaryWeapon _eu);
-                        if ("lmg" in _pw || { "mmg" in _pw } || { "m249" in _pw } || { "m240" in _pw } || { "pkm" in _pw } || { "pkp" in _pw } || { "rpk" in _pw } || { "mg3" in _pw }) then {
-                            _eRole = "G";
+                        private _pwRaw = primaryWeapon _eu;
+                        if (_pwRaw != "") then {
+                            private _isMg = if (_pwRaw in MCO_CURATOR_MgWepCache) then {
+                                MCO_CURATOR_MgWepCache get _pwRaw
+                            } else {
+                                private _pw = toLowerANSI _pwRaw;
+                                private _m = ("lmg" in _pw) || { "mmg" in _pw } || { "m249" in _pw } || { "m240" in _pw } || { "pkm" in _pw } || { "pkp" in _pw } || { "rpk" in _pw } || { "mg3" in _pw };
+                                MCO_CURATOR_MgWepCache set [_pwRaw, _m];
+                                _m
+                            };
+                            if (_isMg) then {
+                                _eRole = "G";
+                            };
                         };
                     };
                 };
@@ -252,14 +328,27 @@ MCO_CURATOR_SerializeUnits = {
 
 MCO_CURATOR_HasLrPack = {
     params ["_u"];
-    (_u getVariable ["lambs_danger_dangerRadio", false])
-    || { "b_radiobag_01_" in (toLowerANSI (backpack _u)) }
-    || { getNumber (configFile >> "CfgVehicles" >> backpack _u >> "tf_hasLRradio") == 1 }
+    if (_u getVariable ["lambs_danger_dangerRadio", false]) exitWith { true };
+    private _bp = backpack _u;
+    if (_bp == "") exitWith { false };
+    if (_bp in MCO_CURATOR_LrPackCache) exitWith { MCO_CURATOR_LrPackCache get _bp };
+    private _ok = ("b_radiobag_01_" in (toLowerANSI _bp))
+        || { getNumber (configFile >> "CfgVehicles" >> _bp >> "tf_hasLRradio") == 1 };
+    MCO_CURATOR_LrPackCache set [_bp, _ok];
+    _ok
 };
 
 MCO_CURATOR_HasSrRadio = {
     params ["_u"];
-    (((assignedItems _u) + (items _u)) findIf { _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"] }) >= 0
+    (((assignedItems _u) + (items _u)) findIf {
+        if (_x in MCO_CURATOR_RadioItemCache) then {
+            MCO_CURATOR_RadioItemCache get _x
+        } else {
+            private _isRad = _x isKindOf ["ItemRadio", configFile >> "CfgWeapons"];
+            MCO_CURATOR_RadioItemCache set [_x, _isRad];
+            _isRad
+        }
+    }) >= 0
 };
 
 MCO_CURATOR_GiveSrRadio = {
