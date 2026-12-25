@@ -158,6 +158,11 @@ class GroupState:
     episode_casualties: int = 0
     last_stand_down: float = -999.0
     confirmed: bool = True
+    lock_reason: str = ""      # raw SQF `lkr` (explicit|captive|sleeper|hvt|garrison|triggerman|spotter|pinned)
+    lock_class: str = ""       # derived: "" | explicit | captive | sleeper | hvt | garrison | triggerman | spotter | core | satellite | pinned
+    objective_id: str = ""
+    objective_role: str = ""   # "core" | "satellite" | ""
+    last_order_kind: str = ""
 
     @property
     def combat_effective(self) -> int:
@@ -186,6 +191,22 @@ class SiteCluster:
     hq_known: bool = True
 
 
+@dataclass
+class Objective:
+    obj_id: str
+    name: str
+    anchor: list[float]
+    site_id: str
+    source: str  # "task" | "hidden"
+    radius: float
+
+
+LOCK_STAY_CLASSES = ("explicit", "captive", "sleeper", "hvt", "garrison", "triggerman", "spotter", "overwatch", "core", "pinned")
+OBJ_CORE_RADIUS_M = 250.0
+OBJ_ORBIT_RADIUS_M = 800.0
+_DONE_TASK_STATES = ("SUCCEEDED", "FAILED", "CANCELED")
+
+
 class WorldModel:
     def __init__(self, catalog: ModpackCatalog, seed: int = 1337) -> None:
         self.catalog = catalog
@@ -212,6 +233,8 @@ class WorldModel:
 
         self.groups: dict[int, GroupState] = {}
         self.sites: dict[str, SiteCluster] = {}
+        self.objectives: dict[str, Objective] = {}
+        self.lkr_live: bool = False
         self.tasks: list[dict[str, Any]] = []
         self.markers: list[Any] = []
         self.class_names: dict[str, str] = {}
@@ -267,6 +290,8 @@ class WorldModel:
         self.rally_points.clear()
         self.groups.clear()
         self.sites.clear()
+        self.objectives.clear()
+        self.lkr_live = False
         self.tasks.clear()
         self.markers.clear()
         self.class_names.clear()
@@ -598,6 +623,178 @@ class WorldModel:
             new_sites[sid] = sc
 
         self.sites = new_sites
+        self.rebuild_objectives()
+
+    def _site_fort_score(self, sc: SiteCluster) -> float:
+        score = float(sc.start_strength)
+        for gid in sc.gids:
+            g = self.groups.get(gid)
+            if g is None:
+                continue
+            if g.locked:
+                score += 4.0
+            if g.veh_cat == "STATIC_MORTAR":
+                score += 8.0
+            elif g.veh_cat in ("STATIC_MG", "STATIC_AA", "ARMORED_LR", "ARMED_TECH"):
+                score += 3.0
+        return score
+
+    def _near_emplacement(self, g: GroupState, radius: float = 80.0) -> bool:
+        """Legacy fallback: a pinned group posted at a static weapon emplacement (roadblock / outpost)."""
+        for o in self.groups.values():
+            if o.gid == g.gid or o.side != g.side or o.veh_cat not in ("STATIC_MG", "STATIC_AA"):
+                continue
+            if math.hypot(o.start_pos[0] - g.start_pos[0], o.start_pos[1] - g.start_pos[1]) <= radius:
+                return True
+        return False
+
+    def rebuild_objectives(self) -> None:
+        """Anchor main objectives to defended compound sites and classify each enemy group's lock purpose."""
+        nai_radius: dict[str, float] = {}
+        for m in self.markers:
+            if not isinstance(m, dict):
+                continue
+            mid = str(m.get("id", ""))
+            sz = m.get("sz")
+            if mid.startswith("mco_nai_") and isinstance(sz, list) and len(sz) >= 2:
+                with contextlib.suppress(TypeError, ValueError):
+                    nai_radius[mid[len("mco_nai_"):]] = max(float(sz[0]), float(sz[1]))
+
+        def _task_pos(tk: dict[str, Any]) -> list[float] | None:
+            tp = tk.get("pos")
+            if isinstance(tp, list) and len(tp) >= 2 and isinstance(tp[0], (int, float)) and isinstance(tp[1], (int, float)) and (tp[0] or tp[1]):
+                return [float(tp[0]), float(tp[1])]
+            return None
+
+        enemy_sites = [sc for sc in self.sites.values() if sc.start_strength > 0 and not is_looter_faction(sc.faction)]
+        objectives: dict[str, Objective] = {}
+        anchored_sites: set[str] = set()
+        done_pts: list[list[float]] = []
+        done_anchors: list[list[float]] = []
+        done_sites: set[str] = set()
+
+        def _match_anchor(tid: str, tpos: list[float]) -> tuple[list[float], SiteCluster | None, float]:
+            rad = nai_radius.get(tid, 0.0)
+            search_r = rad + 150.0 if rad > 0.0 else 300.0
+            best: SiteCluster | None = None
+            best_score = -1.0
+            for sc in enemy_sites:
+                d_t = math.hypot(sc.pos[0] - tpos[0], sc.pos[1] - tpos[1])
+                if d_t > search_r:
+                    continue
+                sc_score = self._site_fort_score(sc) / (1.0 + d_t / 300.0)
+                if sc_score > best_score:
+                    best_score = sc_score
+                    best = sc
+            anchor = [best.pos[0], best.pos[1]] if best is not None else tpos
+            return anchor, best, rad
+
+        for tk in self.tasks:
+            tpos = _task_pos(tk)
+            if tpos is None:
+                continue
+            tid = str(tk.get("id", ""))
+            anchor, best, rad = _match_anchor(tid, tpos)
+            if str(tk.get("state", "")) in _DONE_TASK_STATES:
+                done_pts.append(tpos)
+                done_anchors.append(anchor)
+                if best is not None:
+                    done_sites.add(best.site_id)
+                continue
+            # NAI circles are deliberately offset from the real compound; exact task markers sit on it
+            if best is not None:
+                anchored_sites.add(best.site_id)
+            objectives[tid] = Objective(
+                obj_id=tid,
+                name=str(tk.get("title") or tid),
+                anchor=anchor,
+                site_id=best.site_id if best is not None else "",
+                source="task",
+                radius=rad if rad > 0.0 else 300.0,
+            )
+        # Major unrevealed fortified / mortar / HVT compounds (e.g. Tier-3 hidden objectives outside existing objective orbits)
+        for sc in enemy_sites:
+            if sc.site_id in anchored_sites or sc.site_id in done_sites:
+                continue
+            members = [self.groups[g] for g in sc.gids if g in self.groups]
+            has_mortar = any(m.veh_cat == "STATIC_MORTAR" for m in members)
+            has_armor = any(m.veh_cat == "ARMORED_LR" for m in members)
+            has_hvt = any(m.lock_reason == "hvt" for m in members)
+            min_str = 4 if (has_hvt or has_mortar) else 12
+            if sc.start_strength < min_str:
+                continue
+            n_locked = sum(1 for m in members if m.locked)
+            min_sep = 700.0 if (has_mortar or has_hvt) else OBJ_ORBIT_RADIUS_M
+            if any(math.hypot(sc.pos[0] - o.anchor[0], sc.pos[1] - o.anchor[1]) <= min_sep for o in objectives.values()):
+                continue
+            if any(math.hypot(sc.pos[0] - p[0], sc.pos[1] - p[1]) <= min_sep for p in (*done_pts, *done_anchors)):
+                continue
+            if has_mortar or has_armor or has_hvt or n_locked >= 2:
+                oid = f"hidden_{sc.site_id}"
+                objectives[oid] = Objective(obj_id=oid, name=sc.name, anchor=[sc.pos[0], sc.pos[1]], site_id=sc.site_id, source="hidden", radius=500.0)
+        self.objectives = objectives
+
+        for g in self.groups.values():
+            if not self.is_enemy_side(g.side) or g.start_count <= 0:
+                continue
+            if (g.site_id and g.site_id in done_sites) or any(
+                math.hypot(g.start_pos[0] - da[0], g.start_pos[1] - da[1]) <= OBJ_CORE_RADIUS_M
+                for da in done_anchors
+            ):
+                g.objective_id, g.objective_role = "", "done_core"
+                g.lock_class = self._derive_lock_class(g)
+                continue
+            best_o: Objective | None = None
+            best_d = 1e9
+            for o in objectives.values():
+                d = math.hypot(g.start_pos[0] - o.anchor[0], g.start_pos[1] - o.anchor[1])
+                if d < best_d:
+                    best_d = d
+                    best_o = o
+            if best_o is not None and (best_d <= OBJ_CORE_RADIUS_M or (best_o.site_id and g.site_id == best_o.site_id)):
+                g.objective_id, g.objective_role = best_o.obj_id, "core"
+            else:
+                sc = self.sites.get(g.site_id) if g.site_id else None
+                orbit_pos = sc.pos if (sc is not None and len(sc.gids) >= 2) else g.start_pos
+                sat_o: Objective | None = None
+                sat_d = 1e9
+                for o in objectives.values():
+                    d = math.hypot(orbit_pos[0] - o.anchor[0], orbit_pos[1] - o.anchor[1])
+                    if d < sat_d:
+                        sat_d = d
+                        sat_o = o
+                if sat_o is not None and sat_d <= OBJ_ORBIT_RADIUS_M:
+                    g.objective_id, g.objective_role = sat_o.obj_id, "satellite"
+                else:
+                    g.objective_id, g.objective_role = "", ""
+            g.lock_class = self._derive_lock_class(g)
+
+    def _derive_lock_class(self, g: GroupState) -> str:
+        if not g.locked:
+            return ""
+        r = g.lock_reason
+        if r in ("explicit", "captive", "sleeper", "hvt", "triggerman", "spotter", "overwatch"):
+            return r
+        if g.count > 0 and g.captives >= g.count:
+            return "captive"
+        if not self.lkr_live:
+            # Legacy recordings (no `lkr`): 1-man pins are IED triggermen, 2-man foot pins are FO spotter OPs
+            if g.start_count <= 1 and not g.veh_cls:
+                return "triggerman"
+            if g.start_count == 2 and not g.veh_cls:
+                return "spotter"
+        if g.objective_role in ("core", "done_core"):
+            return "core"
+        if r == "garrison":
+            return "garrison"
+        if g.start_count <= 1 and not g.veh_cls:
+            return "pinned" if self._near_emplacement(g, 50.0) else "triggerman"
+        if g.objective_role == "satellite":
+            # Legacy: only outposts posted at a weapon emplacement are releasable (keeps town sleepers put)
+            if not self.lkr_live and not self._near_emplacement(g):
+                return "pinned"
+            return "satellite"
+        return "pinned"
 
     def _is_tactical_zeus_edit(self, ed: dict[str, Any]) -> bool:
         """True if a Zeus edit touches enemy/civ groups or AO units (not base/admin/BLUFOR logistics)."""
@@ -727,6 +924,7 @@ class WorldModel:
                     dv = raw_defs.get(dk)
                     if isinstance(dv, dict):
                         self.packet_defaults[dk] = dict(dv)
+                self.lkr_live = "lkr" in self.packet_defaults.get("slice_b", {})
             signals.append({"type": "scan_started", "resync": is_resync, "t": t})
 
         elif kind == "scan_groups":
@@ -926,6 +1124,8 @@ class WorldModel:
                 for tk in self.tasks:
                     if prev_states.get(tk["id"]) != tk["state"] and tk["state"] in ("SUCCEEDED", "FAILED"):
                         signals.append({"type": "task_resolved", "task": tk, "t": t})
+                if self.sites:
+                    self.rebuild_objectives()
             self.snapshot_id += 1
 
         elif kind == "events":
@@ -1266,15 +1466,21 @@ class WorldModel:
                     )
                     if resolved_tk is not None:
                         signals.append({"type": "task_resolved", "task": resolved_tk, "t": et})
+                    if self.sites:
+                        self.rebuild_objectives()
                 elif ek == "marker_set":
                     mid = str(ed.get("id", ""))
                     if mid:
                         self._upsert_marker(ed)
+                        if mid.startswith("mco_nai_") and self.sites:
+                            self.rebuild_objectives()
                         signals.append({"type": "marker_set", "data": ed, "t": et})
                 elif ek == "marker_del":
                     mid = str(ed.get("id", ""))
                     if mid:
                         self._delete_marker(mid)
+                        if mid.startswith("mco_nai_") and self.sites:
+                            self.rebuild_objectives()
                         signals.append({"type": "marker_del", "data": ed, "t": et})
                 elif ek == "ordnance":
                     if ed.get("k") in ("rocket", "mortar", "shell", "bomb", "cannon"):
@@ -1457,6 +1663,9 @@ class WorldModel:
             existing.units = list(gd["u"])
         existing.behaviour = str(gd.get("b", existing.behaviour))
         existing.locked = True if sd == "WEST" else bool(gd.get("lk", existing.locked))
+        if "lkr" in gd:
+            existing.lock_reason = str(gd["lkr"] or "")
+            self.lkr_live = True
         existing.lambs_tactic = str(gd.get("lt", existing.lambs_tactic))
         existing.lambs_task = str(gd.get("ut", existing.lambs_task))
         existing.veh_cls = veh_cls

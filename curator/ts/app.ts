@@ -972,7 +972,7 @@ function draw(): void {
 
     // FOW Intel uncertainty circles + fresh arrival pulse ring
     for (const it of state.fow_intel || []) {
-      if (!it.reported_pos) continue;
+      if (!it.reported_pos || it.kind === "local_move") continue;
       const age = it.t != null ? Math.max(0, nowMT - Number(it.t)) : 60;
       if (it.t != null && age > 420) continue;
       const alpha = it.t != null ? Math.max(0.18, 1 - age / 420) : 1;
@@ -1003,7 +1003,11 @@ function draw(): void {
       ctx.textAlign = "center";
       ctx.strokeStyle = `rgba(8, 13, 20, ${(Math.max(0.55, alpha) * 0.92).toFixed(3)})`;
       ctx.lineWidth = 3;
-      const fLbl = it.kind === "missed_checkin" ? "SILENT?" : `INTEL ±${Math.round(it.uncertainty_m)}m`;
+      const fLbl = it.kind === "missed_checkin"
+        ? "SILENT?"
+        : it.kind === "battle"
+          ? `BATTLE ±${Math.round(it.uncertainty_m)}m`
+          : `INTEL ±${Math.round(it.uncertainty_m)}m`;
       ctx.strokeText(fLbl, sx, sy - radPx - 4);
       ctx.fillStyle = `rgba(254, 240, 138, ${Math.max(0.55, alpha).toFixed(3)})`;
       ctx.fillText(fLbl, sx, sy - radPx - 4);

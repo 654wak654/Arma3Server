@@ -292,9 +292,9 @@ body {
 .ev-row.clickable:hover { background: var(--panel-alt); }
 .ev-cat { font-weight: 600; font-size: 10px; color: var(--muted); }
 .ev-row.cat-KILL .ev-cat, .ev-row.cat-CIV_KILL .ev-cat, .ev-row.cat-BLAST .ev-cat { color: #f87171; }
-.ev-row.cat-SHOT .ev-cat, .ev-row.cat-CONTACT .ev-cat, .ev-row.cat-ACE .ev-cat, .ev-row.cat-ORD .ev-cat { color: #e3b341; }
+.ev-row.cat-SHOT .ev-cat, .ev-row.cat-CONTACT .ev-cat, .ev-row.cat-ACE .ev-cat, .ev-row.cat-ORD .ev-cat, .ev-row.cat-BATTLE .ev-cat { color: #e3b341; }
 .ev-row.cat-RELAY .ev-cat, .ev-row.cat-FOW .ev-cat { color: #b993f8; }
-.ev-row.cat-FSM .ev-cat, .ev-row.cat-STAND_DOWN .ev-cat, .ev-row.cat-AUDIT .ev-cat { color: var(--accent); }
+.ev-row.cat-FSM .ev-cat, .ev-row.cat-STAND_DOWN .ev-cat, .ev-row.cat-LOCAL .ev-cat, .ev-row.cat-AUDIT .ev-cat { color: var(--accent); }
 .ev-row.cat-ZEUS .ev-cat, .ev-row.cat-TASK .ev-cat { color: #56d364; }
 
 /* Flat proposal rows (left border strictly reserved for pending approval / rejection) */

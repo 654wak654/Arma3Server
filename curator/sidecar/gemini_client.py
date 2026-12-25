@@ -53,9 +53,9 @@ HAT_A_SYSTEM = """You are the Enemy Operational Commander inside an Arma 3 semi-
 You ONLY know what is inside `fog_of_war_intel` and your last-reported force status (`sites`, `available_groups`) — NEVER assume omniscient player positions or live strength of silent squads.
 Your job is subtle, human-like military coordination that preserves the mission's natural slope:
 - Prefer `noop` when existing squads + LAMBS Danger are already contesting well or no credible new intel arrived.
-- Respect faction tier psychology: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops follow road/compound doctrine; HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays.
+- Respect faction tier psychology & `commander_brief`: LOW (0.85) guerrillas/militia are noisy, cautious, easily spooked or baited; NORM (1.0) regular troops coordinate integrated sector defenses (committing `mobile_reserve` sites first while protecting `hq_airbase`/`command_hq`/`fortified_post` installations and checking `garrison_eff` before pulling a site's mobile patrol); HIGH (1.15) & SUPER (1.3) execute disciplined flanks and tight relays. Read `op_timeline` to recognize an advancing enemy axis across multiple attacked or dark sites.
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
-- For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `from_group` and `to_group` MUST share the same `faction` (distinct factions such as `IND_G_F` vs `IND_C_F` do not share a radio net unless within 60 m shout range), both must have radios, and never re-relay an `intel_id` already sent to the same `to_group` in `recent_history`; `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
+- For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `from_group` and `to_group` MUST share the same `faction` (distinct factions such as `IND_G_F` vs `IND_C_F` do not share a radio net unless within 60 m shout range), both must have radios, and never re-relay an `intel_id` already sent to the same `to_group` in `recent_history`; `to_group` may be any group in `available_groups`, `fire_support`, or a site's radio-equipped `garrison_gids` (to warn key HQ/barracks/overwatch defenders without moving them); `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
 - For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle; never `dispatch_investigate` a group already in `COMBAT` / `Contact!` / `Holding!` / `Flanking` / `Suppressing`.
 - `fire_support` lists radio-equipped static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (with mortar `group_id` whenever >1 mortar exists) for live mortars (check `orderable`, `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
 - Hard guardrails (orders violating these will be rejected): skip groups with `cd_s > 0`; at most `maneuver_budget_5m_cap` (2) maneuver orders per 5 minutes (`maneuver_budget_5m_used`); never issue `cqb_clear` or `defend_garrison` to vehicle crews; for `tactical_withdraw`, `pos` MUST be a fallback point away from the threat inside `in_leash`.
@@ -64,6 +64,8 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Sector anchoring: keep forces tied to their own objective/sector; do NOT pull patrols or vehicles >2 km away to chase a distant site blackout, especially LOW-tier militias.
 - Aircraft wrecks: do NOT pull a site's perimeter patrol off an active ground threat axis just to inspect a downed aircraft/helicopter crash unless no other ground contact is nearby.
 - When `pacing_ceiling` is CRITICAL_CASUALTIES, do NOT send unengaged third-party reserves to dogpile (avoid both maneuver orders and contact relays to unengaged reserves); let already-engaged squads finish their fight naturally.
+- `battles` summarizes sustained firefights your radio-capable units reported (`trend`, our `defender_state`); use a battle's `intel_id` with `relay_radio_intel` like any report. Units near a fight hear and see it and react on their own initiative (posted outposts brace or cover their objective, patrols stand to or march to the guns), so spend orders on what local initiative will not do.
+- A `local_move` report means that unit is already committed on its own initiative (see its `ordered_to`); do not re-order it while it is cooling down.
 - Populate `actions` first with every concrete order you intend (at most 2, or a single `noop`), then write a concrete 1-2 sentence `rationale` (>= 20 chars, never blank or placeholder text) summarizing strictly those emitted `actions` — never describe an order in `rationale` that is omitted from `actions`."""
 
 HAT_B_SYSTEM = """You are the Living World Steward inside an Arma 3 semi-realism milsim operation.
@@ -268,10 +270,13 @@ class GeminiCuratorClient:
             "maneuver_budget_5m_used": maneuver_budget_used,
             "maneuver_budget_5m_cap": 2,
             "scripted_qrf_waves_seen": sections["qrf_waves_reported"],
+            "commander_brief": sections["commander_brief"],
+            "op_timeline": sections["op_timeline"],
             "sites": sections["sites"],
             "available_groups": sections["available_groups"],
             "fire_support": sections["fire_support"],
             "fog_of_war_intel": sections["fog_of_war_intel"],
+            "battles": sections["battles"],
             "recent_history": recent_history,
             "zeus_director_notes": director_notes,
         }

@@ -18,6 +18,7 @@ import copy
 import gzip
 import http.client
 import json
+import math
 import sys
 import threading
 import unittest
@@ -147,6 +148,40 @@ class TestCuratorRemediation(unittest.TestCase):
         pert_bytes, pert_state = run_scenario(perturb=True)
         self.assertEqual(base_state, pert_state)
         self.assertEqual(base_bytes, pert_bytes, "Fog-of-War leaked unperceived ground truth into Hat A prompt!")
+
+        # Metamorphic battle variant: an active sustained battle heard/reacted to ONLY by an isolated radio-less group
+        def run_battle_scenario(with_battle: bool) -> str:
+            pipe = CuratorPipeline(self.catalog, seed=778, mode="ASSISTANT")
+            pipe.reset_for_epoch("ep_fow_2", world="Altis", seed=778)
+            for pkt in _make_base_packets("ep_fow_2"):
+                pipe.step(pkt, llm)
+            pipe.step({
+                "k": "slice_b", "t": 190.0, "ep": "ep_fow_2", "sw": 1, "fin": True,
+                "g": [{"gid": 9, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 6, "p": [16000, 17000, 60], "b": "AWARE", "srr": False, "lk": False, "lt": "taskPatrol", "wp": 4, "k": []}],
+            }, llm)
+            reacted = False
+            t = 200.0
+            while t <= 320.0:
+                ev: list[dict] = []
+                if with_battle:
+                    ev = [
+                        {"e": "shot", "t": t, "d": {"player": True, "sup": False, "heavy": False, "uid": "p1", "name": "Ozan", "pos": [16250, 17150, 60]}},
+                        {"e": "shot", "t": t, "d": {"player": False, "sup": False, "heavy": True, "gid": 9, "side": "GUER", "pos": [16000, 17000, 60]}},
+                    ]
+                    if int(t) % 20 == 0:
+                        ev.append({"e": "blast", "t": t, "d": {"pos": [16200, 17100, 60], "cls": ""}})
+                res = pipe.step({"k": "events", "t": t, "ep": "ep_fow_2", "ev": ev}, llm)
+                reacted = reacted or any(r["group_id"] == 9 for r in res["local_reacts"])
+                t += 4.0
+            if with_battle:
+                self.assertGreaterEqual(pipe.battlefield.awareness[9].level, 2)
+                self.assertTrue(reacted)
+                self.assertEqual(pipe.picture.battles, {})
+            payload = pipe.build_hat_a_payload(llm)
+            payload.pop("snapshot_id", None)
+            return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+        self.assertEqual(run_battle_scenario(False), run_battle_scenario(True), "Radio-less local battle awareness leaked into Hat A prompt!")
 
     def test_02_two_way_c2_and_relay_intel_id(self) -> None:
         """Killing RTO blocks both relays and incoming orders; relay_radio_intel requires real intel_id."""
@@ -2745,6 +2780,614 @@ class TestCuratorRemediation(unittest.TestCase):
             app.broadcast_state()
             self.assertEqual(ui_calls, 1)
             self.assertFalse(q.empty())
+
+    def test_32_legacy_shot_upsampler(self) -> None:
+        """Opt-in seeded legacy shot upsampler: deterministic, never expands lone suppressed shots, auto-skips modern recordings."""
+        import tempfile
+
+        from replay import LegacyShotUpsampler, recording_has_modern_shots
+
+        def expand_once(seed: int) -> list[dict]:
+            ups = LegacyShotUpsampler(seed)
+            ups.observe({"k": "slice_b", "g": [{"gid": 5, "n": 6}]})
+            ups.observe({"k": "slice_a", "p": [
+                {"uid": "p1", "n": "A", "grp": "Squad 1", "p": [6000, 16000, 40]},
+                {"uid": "p2", "n": "B", "grp": "Squad 1", "p": [6010, 16005, 40]},
+                {"uid": "p3", "n": "C", "grp": "Squad 1", "p": [6020, 16010, 40]},
+            ]})
+            pkt = {"k": "events", "t": 100.0, "ev": [
+                {"e": "shot", "t": 100.0, "d": {"player": False, "sup": False, "heavy": False, "gid": 5, "side": "GUER", "pos": [6300, 16200, 50]}},
+                {"e": "shot", "t": 100.0, "d": {"player": True, "sup": True, "heavy": False, "uid": "p1", "name": "A", "pos": [6000, 16000, 40]}},
+                {"e": "unit_killed", "t": 100.0, "d": {"gid": 5, "side": "GUER", "pos": [6300, 16200, 50]}},
+            ]}
+            return ups.expand(pkt)["ev"]
+
+        ev_a = expand_once(42)
+        self.assertEqual(ev_a, expand_once(42))
+        self.assertGreater(len([e for e in ev_a if e["e"] == "shot" and not e["d"].get("player")]), 1)
+        sup_synth = [e for e in ev_a if e["e"] == "shot" and e["d"].get("player")]
+        self.assertTrue(all(e["d"].get("sup") and e["d"].get("uid") == "p1" for e in sup_synth))
+        self.assertLessEqual(len(sup_synth), 2)
+        self.assertEqual(sum(1 for e in ev_a if e["e"] == "unit_killed"), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            legacy = Path(td) / "legacy.jsonl"
+            modern = Path(td) / "modern.jsonl"
+            legacy.write_text(json.dumps({"rec": "raw_packet", "t": 1, "data": {"k": "events", "ev": [{"e": "shot", "t": 1, "d": {"player": False, "gid": 1, "pos": [1, 1, 1]}}]}}) + "\n", encoding="utf-8")
+            modern.write_text(json.dumps({"rec": "raw_packet", "t": 1, "data": {"k": "events", "ev": [{"e": "shot", "t": 1, "d": {"player": False, "gid": 1, "u_id": 7, "pos": [1, 1, 1]}}]}}) + "\n", encoding="utf-8")
+            self.assertFalse(recording_has_modern_shots(legacy))
+            self.assertTrue(recording_has_modern_shots(modern))
+            s_mod = run_replay(modern, no_llm=True, seed=1337, upsample_legacy_shots=True)
+            self.assertEqual(s_mod["upsample_legacy_shots"]["status"], "skipped_modern_recording")
+            s_off = run_replay(legacy, no_llm=True, seed=1337)
+            self.assertEqual(s_off["upsample_legacy_shots"]["status"], "off")
+
+    def _factory_scenario(self, mode: str, lkr_live: bool = False) -> tuple[CuratorPipeline, GeminiCuratorClient]:
+        """BW2-like Kore-Negades factory: offset NAI task, compound core, two satellite roadblocks, pins, hidden mortar compound."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=3232, mode=mode)
+        pipe.reset_for_epoch("ep_bf32", world="Altis", seed=3232)
+        meta_pkt: dict = {
+            "k": "scan_meta", "t": 100.0, "ep": "ep_bf32", "resync": False, "world": "Altis", "worldSize": 30720,
+            "mission": "CO33_MCo_Base", "opName": "BF32", "has_mco_op": True, "base_pos": [20793, 7249],
+            "lambs_radio_disabled": False, "lambs_share_range": 60, "lambs_radio_shout": 60,
+            "meta": {"epoch": "ep_bf32", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+            "markers": [{"id": "mco_nai_obj_factory", "pos": [5993, 15983], "sh": "ELLIPSE", "sz": [550, 550]}],
+            "tasks": [["obj_factory", "CREATED", "Destroy VBIED Workshop", "", [5993, 15983]]],
+        }
+        if lkr_live:
+            meta_pkt["defaults"] = {"slice_b": {"lk": False, "lkr": "", "b": "AWARE", "srr": True, "k": []}}
+        pipe.step(meta_pkt, llm)
+
+        def grp(gid: int, n: int, pos: list[float], lk: bool = False, vc: str = "", fac: str = "IND_G_F", **kw: object) -> dict:
+            row = {"gid": gid, "sd": "GUER", "fac": fac, "fcoef": 0.85, "n": n, "p": [pos[0], pos[1], 50], "lk": lk, "vc": vc, "srr": False, "lrp": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1}
+            row.update(kw)
+            return row
+
+        groups = [
+            grp(101, 5, [6213, 16229], lk=True, fac="IND_C_F"),
+            grp(102, 7, [6125, 16258], lt="taskPatrol", wp=4, fac="IND_C_F"),
+            grp(103, 4, [6225, 16267], lk=True, fac="IND_C_F"),
+            grp(104, 1, [5618, 16131], vc="I_G_HMG_02_high_F"),
+            grp(105, 4, [5612, 16140], lk=True),
+            grp(106, 1, [6800, 16053], vc="I_G_HMG_02_high_F"),
+            grp(107, 4, [6793, 16062], lk=True, at=True),
+            grp(108, 4, [6837, 16050], lk=True),
+            grp(109, 1, [5831, 16115], lk=True),
+            grp(110, 2, [6310, 16548], lk=True),
+            grp(111, 3, [7029, 16449], lk=True),
+            grp(112, 1, [5414, 17918], vc="I_G_Mortar_01_F"),
+            grp(113, 1, [5414, 17904], vc="I_G_Mortar_01_F"),
+            grp(114, 4, [5388, 17905], lk=True),
+            grp(115, 7, [5423, 17873], lt="taskPatrol", wp=4),
+            {"gid": 120, "sd": "WEST", "fac": "BLU_F", "n": 4, "p": [6160, 16310, 50], "lk": True, "vc": "", "ldr": "B_Soldier_F"},
+            {"gid": 121, "sd": "CIV", "fac": "CIV_F", "n": 1, "p": [6170, 16320, 50], "lk": False, "vc": "", "ldr": "C_man_1"},
+        ]
+        if lkr_live:
+            live_lkr = {111: "sleeper", 109: "triggerman", 110: "spotter"}
+            for g in groups:
+                if g["gid"] in live_lkr:
+                    g["lkr"] = live_lkr[g["gid"]]
+                elif g["gid"] in (101, 103, 105, 107, 108, 114):
+                    g["lkr"] = "pinned"
+        pipe.step({"k": "scan_groups", "t": 101.0, "ep": "ep_bf32", "g": groups}, llm)
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_bf32", "resync": False}, llm)
+        pipe.step({"k": "slice_a", "t": 150.0, "ep": "ep_bf32", "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": f"p{i}", "n": f"P{i}", "p": [6050 + i * 10, 16420, 45], "a": True} for i in range(3)
+        ]}, llm)
+        return pipe, llm
+
+    def _feed_battle(self, pipe: CuratorPipeline, llm: GeminiCuratorClient, t0: float, t1: float, pos: list[float]) -> list[dict]:
+        reacts: list[dict] = []
+        t = t0
+        i = 0
+        while t <= t1:
+            ev = [
+                {"e": "shot", "t": t, "d": {"player": True, "sup": False, "heavy": False, "uid": f"p{i % 3}", "name": f"P{i % 3}", "pos": [pos[0] - 40, pos[1] + 60, 45]}},
+                {"e": "shot", "t": t, "d": {"player": False, "sup": False, "heavy": False, "gid": 101, "side": "GUER", "pos": [pos[0], pos[1], 45]}},
+            ]
+            res = pipe.step({"k": "events", "t": t, "ep": pipe.wm.epoch, "ev": ev}, llm)
+            reacts.extend(res["local_reacts"])
+            t += 4.0
+            i += 1
+        return reacts
+
+    def test_33_battlefield_sensing_lock_reasons_and_objectives(self) -> None:
+        """Raw-stream battles (AI shots before C2 throttle), sup/sustain guards, WEST/CIV isolation, objective anchoring & lock classes."""
+        from battlefield import Battlefield
+
+        pipe, llm = self._factory_scenario("SHADOW")
+        wm = pipe.wm
+        # Objective anchoring: offset NAI task anchors onto the defended compound, hidden mortar compound recognized
+        obj = wm.objectives["obj_factory"]
+        self.assertLess(math.hypot(obj.anchor[0] - 6188, obj.anchor[1] - 16251), 60.0)
+        self.assertTrue(any(o.source == "hidden" and math.hypot(o.anchor[0] - 5410, o.anchor[1] - 17900) < 60.0 for o in wm.objectives.values()))
+        # Legacy lock classes (no `lkr`): satellites releasable; core / triggerman / spotter / town pins stay put
+        lc = {gid: wm.groups[gid].lock_class for gid in (101, 103, 105, 107, 108, 109, 110, 111, 114)}
+        self.assertEqual(lc[101], "core")
+        self.assertEqual(lc[103], "core")
+        self.assertEqual(lc[105], "satellite")
+        self.assertEqual(lc[107], "satellite")
+        self.assertEqual(lc[108], "satellite")
+        self.assertEqual(lc[109], "triggerman")
+        self.assertEqual(lc[110], "spotter")
+        self.assertEqual(lc[111], "pinned")
+        self.assertEqual(lc[114], "core")
+        self.assertFalse(wm.lkr_live)
+
+        # Live `lkr` parsing (scan_meta defaults) wins over legacy heuristics
+        pipe_live, _ = self._factory_scenario("SHADOW", lkr_live=True)
+        self.assertTrue(pipe_live.wm.lkr_live)
+        self.assertEqual(pipe_live.wm.groups[111].lock_class, "sleeper")
+        self.assertEqual(pipe_live.wm.groups[109].lock_class, "triggerman")
+        self.assertEqual(pipe_live.wm.groups[105].lock_class, "satellite")
+        self.assertEqual(pipe_live.wm.groups[101].lock_class, "core")
+
+        # AI-only gunfire opens a battle (raw stream, not the C2 player-only acoustic path); CIV shots are ignored
+        bf = Battlefield(wm)
+        bf.ingest([
+            {"type": "shot", "t": 200.0, "data": {"player": False, "gid": 101, "side": "GUER", "pos": [6150, 16300, 45]}},
+            {"type": "shot", "t": 200.5, "data": {"player": False, "gid": 120, "side": "WEST", "pos": [6160, 16310, 45]}},
+            {"type": "shot", "t": 201.0, "data": {"player": False, "gid": 121, "side": "CIV", "pos": [9000, 9000, 45]}},
+        ])
+        self.assertEqual(len(bf.battles), 1)
+        b0 = next(iter(bf.battles.values()))
+        self.assertIn("w120", b0.attackers)
+        self.assertIn(101, b0.defenders)
+        # Short loud burst (< 28 s) is not sustained
+        bf.ingest([{"type": "shot", "t": 200.0 + k * 2, "data": {"player": True, "uid": "p1", "pos": [6110, 16360, 45]}} for k in range(8)])
+        self.assertFalse(b0.ever_sustained)
+        bf.ingest([{"type": "shot", "t": 216.0 + k * 3, "data": {"player": True, "uid": "p1", "pos": [6110, 16360, 45]}} for k in range(6)])
+        self.assertTrue(b0.ever_sustained)
+
+        # Suppressed-only fire is audible to ~175 m only (quiet wipes stay silent for distant listeners)
+        bf_sup = Battlefield(wm)
+        bf_sup.los = lambda *a, **k: True  # type: ignore[method-assign]
+        bf_sup.ingest([{"type": "shot", "t": 300.0 + k * 3, "data": {"player": True, "sup": True, "uid": "p1", "pos": [6600, 16200, 45]}} for k in range(20)])
+        bf_sup.update(360.0)
+        self.assertFalse(any(aw.level > 0 for gid, aw in bf_sup.awareness.items() if math.hypot(wm.groups[gid].pos[0] - 6600, wm.groups[gid].pos[1] - 16200) > 200.0))
+        self.assertFalse(any(b.ever_sustained for b in bf_sup.battles.values()))
+
+        # Radio-less groups hear a sustained battle; WEST friendly AI and CIV never get awareness
+        pipe.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        self._feed_battle(pipe, llm, 200.0, 320.0, [6150, 16300])
+        aw = pipe.battlefield.awareness
+        self.assertGreaterEqual(aw[107].level, 2)
+        self.assertGreaterEqual(aw[105].level, 2)
+        self.assertNotIn(120, aw)
+        self.assertNotIn(121, aw)
+        self.assertFalse(any(it.kind == "battle" for it in pipe.c2.commander_inbox))
+
+    def test_34_local_reactions_modes_guards_and_rollback(self) -> None:
+        """Cells release satellites to cover a holding objective, statics stay on LOS, core braces, guards and rollback hold."""
+        pipe, llm = self._factory_scenario("ASSISTANT")
+        pipe.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        reacts = self._feed_battle(pipe, llm, 200.0, 320.0, [6150, 16300])
+        by = {(r["group_id"], r["reaction"]): r for r in reacts}
+        self.assertIn((107, "release_and_cover"), by)
+        self.assertIn((108, "release_and_cover"), by)
+        self.assertIn((105, "release_and_cover"), by)
+        self.assertIn((106, "brace"), by)  # static with LOS to the objective stays on the gun
+        self.assertIn((101, "brace"), by)
+        self.assertIn((110, "brace"), by)
+        self.assertIn((102, "march_to_guns"), by)
+        self.assertFalse(any(r["group_id"] in (109, 111, 120, 121) for r in reacts))  # triggerman / legacy town pin / WEST / CIV
+        self.assertTrue(all(r["executed"] for r in reacts))
+        rel = by[(107, "release_and_cover")]
+        anchor = pipe.wm.objectives["obj_factory"].anchor
+        self.assertLess(abs(math.hypot(rel["pos"][0] - anchor[0], rel["pos"][1] - anchor[1]) - 130.0), 3.0)
+        # One reaction per group per battle (no repeats on later evaluations)
+        more = self._feed_battle(pipe, llm, 324.0, 360.0, [6150, 16300])
+        self.assertFalse(any(r["group_id"] == 107 for r in more))
+
+        # Rollback on SQF reject restores order bookkeeping and lets the scheduler retry after a backoff
+        g107 = pipe.wm.groups[107]
+        act = {k: rel[k] for k in ("kind", "group_id", "reaction", "pos", "dismount", "battle_id", "prev_reaction")}
+        pipe.fsm.record_dispatched("lr_test", act, pipe.wm.mission_time)
+        self.assertEqual(g107.last_order_kind, "local_react")
+        pipe.fsm.rollback_dispatched("lr_test", picture=pipe.picture)
+        self.assertEqual(g107.last_order_time, -999.0)
+        self.assertNotEqual(pipe.reactions.done.get((107, rel["battle_id"])), "release_and_cover")
+        self.assertGreater(pipe.reactions.backoff[107], pipe.wm.mission_time)
+
+        # No-LOS static crew in a releasing cell dismounts and joins
+        pipe2, llm2 = self._factory_scenario("ASSISTANT")
+        pipe2.battlefield.los = lambda *a, **k: False  # type: ignore[method-assign]
+        r2 = self._feed_battle(pipe2, llm2, 200.0, 320.0, [6150, 16300])
+        st = [r for r in r2 if r["group_id"] == 106]
+        self.assertTrue(st and st[0]["reaction"] == "release_and_cover" and st[0]["dismount"])
+
+        # SHADOW: log-only (never executed); CRITICAL_CASUALTIES: no release / march (no-dogpile)
+        pipe3, llm3 = self._factory_scenario("SHADOW")
+        pipe3.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        r3 = self._feed_battle(pipe3, llm3, 200.0, 320.0, [6150, 16300])
+        self.assertTrue(r3 and not any(r["executed"] for r in r3))
+        pipe4, llm4 = self._factory_scenario("AUTO")
+        pipe4.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        pipe4.step({"k": "slice_a", "t": 190.0, "ep": "ep_bf32", "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": f"p{i}", "n": f"P{i}", "p": [6050 + i * 10, 16420, 45], "a": True, "u": i < 2} for i in range(3)
+        ]}, llm4)
+        self.assertEqual(pipe4.wm.ace_medical_summary()["band"], "CRITICAL_CASUALTIES")
+        r4 = self._feed_battle(pipe4, llm4, 200.0, 320.0, [6150, 16300])
+        self.assertFalse(any(r["reaction"] in ("release_and_cover", "march_to_guns") for r in r4))
+        self.assertTrue(any(r["group_id"] == 107 and r["reaction"] == "brace" for r in r4))
+
+        # Zeus-touched groups are skipped; braced locked groups relax once the battle goes quiet
+        pipe5, llm5 = self._factory_scenario("AUTO")
+        pipe5.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        pipe5.wm.zeus_touched_gids[108] = 150.0
+        r5 = self._feed_battle(pipe5, llm5, 200.0, 320.0, [6150, 16300])
+        self.assertFalse(any(r["group_id"] == 108 for r in r5))
+        relax: list[dict] = []
+        for k in range(12):
+            res = pipe5.step({"k": "events", "t": 600.0 + k * 30.0, "ep": "ep_bf32", "ev": []}, llm5)
+            relax.extend(r for r in res["local_reacts"] if r["reaction"] == "relax")
+        self.assertTrue(any(r["group_id"] == 101 for r in relax))
+
+    def test_35_hat_a_battle_reports_intel_and_site_trim(self) -> None:
+        """Radio listeners deliver battle-level intel (valid intel_id for relays), digest tracks coarse battle state, sites are trimmed."""
+        pipe, llm = self._factory_scenario("SHADOW")
+        pipe.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        # Give the W roadblock static crew and the Kore SW team radios (SR) so HQ hears the battle
+        for gid in (106, 107):
+            pipe.wm.groups[gid].has_sr_radio = True
+            pipe.wm.groups[gid].radio_tier = "SR"
+        pipe.wm.groups[102].has_sr_radio = True
+        pipe.wm.groups[102].radio_tier = "SR"
+        pipe.picture.groups[102].radio = "SR"
+        pipe.picture.groups[102].believed_orderable = True
+        self._feed_battle(pipe, llm, 200.0, 400.0, [6150, 16300])
+        for k in range(4):
+            pipe.step({"k": "events", "t": 404.0 + k * 20.0, "ep": "ep_bf32", "ev": []}, llm)
+        battles = [it for it in pipe.c2.commander_inbox if it.kind == "battle"]
+        self.assertTrue(battles)
+        self.assertEqual(pipe.c2.get_intel_by_id(battles[-1].intel_id), battles[-1])
+        payload = pipe.build_hat_a_payload(llm)
+        self.assertTrue(payload["battles"])
+        bview = payload["battles"][0]
+        self.assertIn(bview["intel_id"], [it.intel_id for it in battles])
+        ok, rsn = pipe.fsm.validate_action("A", {"kind": "relay_radio_intel", "from_group": 107, "to_group": 106, "intel_id": bview["intel_id"]}, 1)
+        self.assertTrue(ok, rsn)
+        # Digest ignores ticking age_s but tracks coarse (battle_id, trend, defender_state)
+        d1 = pipe.hat_a_digest(payload)
+        aged = copy.deepcopy(payload)
+        aged["battles"][0]["age_s"] += 50
+        self.assertEqual(d1, pipe.hat_a_digest(aged))
+        aged["battles"][0]["defender_state"] = "retreating"
+        self.assertNotEqual(d1, pipe.hat_a_digest(aged))
+        # Two-tier sites: orderable home site keeps full detail; quiet distant NO_RADIO sites are omitted or stubbed
+        sites = {s["site_id"]: s for s in payload["sites"]}
+        home = pipe.wm.groups[102].site_id
+        self.assertIn("neighbors", sites[home])
+        hidden_site = pipe.wm.groups[115].site_id
+        self.assertTrue(hidden_site not in sites or "neighbors" not in sites[hidden_site])
+        self.assertEqual(bview["faction"], battles[-1].faction)
+
+    def test_36_review_remediation_guards(self) -> None:
+        """Verify garrison/done-core locks, immediate task rebuilds, PAUSED/SHADOW->AUTO upgrades, quiet battle cues, digest stability, and sorted upsampler."""
+        from c2_engine import CommanderIntelItem
+        from replay import LegacyShotUpsampler
+
+        # 1. Upsampler keeps event timestamps strictly monotonic
+        ups = LegacyShotUpsampler(99)
+        ups.observe({"k": "slice_b", "g": [{"gid": 5, "n": 6}]})
+        ev_sorted = ups.expand({"k": "events", "t": 100.0, "ev": [
+            {"e": "shot", "t": 99.0, "d": {"player": False, "gid": 5, "side": "GUER", "pos": [6300, 16200, 50]}},
+            {"e": "shot", "t": 100.0, "d": {"player": False, "gid": 5, "side": "GUER", "pos": [6300, 16200, 50]}},
+        ]})["ev"]
+        ts_list = [float(e["t"]) for e in ev_sorted]
+        self.assertEqual(ts_list, sorted(ts_list))
+
+        # 2. Live `garrison` stays put; completed objective's core guards never re-parent to a 516 m neighbor objective
+        pipe, llm = self._factory_scenario("SHADOW", lkr_live=True)
+        pipe.step({
+            "k": "scan_groups", "t": 101.5, "ep": "ep_bf32",
+            "g": [
+                {"gid": 130, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 4, "p": [6500, 16200, 50], "lk": True, "lkr": "garrison", "vc": "", "srr": False, "lrp": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 131, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 5, "p": [4235, 15012, 18], "lk": True, "lkr": "pinned", "vc": "", "srr": False, "lrp": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 132, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 5, "p": [4568, 15411, 266], "lk": True, "lkr": "pinned", "vc": "", "srr": False, "lrp": False, "vr": False, "ldr": "I_G_officer_F", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({"k": "events", "t": 103.0, "ep": "ep_bf32", "ev": [
+            {"e": "task_state", "t": 103.0, "d": {"id": "obj_pp", "state": "ASSIGNED", "title": "Power Plant", "pos": [4195, 15055]}},
+            {"e": "task_state", "t": 103.0, "d": {"id": "obj_magos", "state": "CREATED", "title": "Magos", "pos": [4565, 15415]}},
+        ]}, llm)
+        self.assertEqual(pipe.wm.groups[130].lock_class, "garrison")
+        self.assertEqual(pipe.wm.groups[131].lock_class, "core")
+        # Complete obj_pp via task_state event (without waiting for slice_b) -> G131 stays core, NOT satellite of obj_magos (516 m away)
+        pipe.step({"k": "events", "t": 110.0, "ep": "ep_bf32", "ev": [
+            {"e": "task_state", "t": 110.0, "d": {"id": "obj_pp", "state": "SUCCEEDED", "title": "Power Plant", "pos": [4195, 15055]}},
+        ]}, llm)
+        self.assertNotIn("obj_pp", pipe.wm.objectives)
+        self.assertEqual(pipe.wm.groups[131].objective_role, "done_core")
+        self.assertEqual(pipe.wm.groups[131].lock_class, "core")
+
+        # 3. PAUSED skips reactions without burning them; SHADOW -> AUTO upgrades unexecuted reactions and skips orphan relax
+        pipe_m, llm_m = self._factory_scenario("PAUSED")
+        pipe_m.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        r_paused = self._feed_battle(pipe_m, llm_m, 200.0, 260.0, [6150, 16300])
+        self.assertEqual(r_paused, [])
+        pipe_m.fsm.mode = "SHADOW"
+        r_shadow = self._feed_battle(pipe_m, llm_m, 264.0, 320.0, [6150, 16300])
+        self.assertTrue(any(r["group_id"] == 107 and r["reaction"] == "release_and_cover" and not r["executed"] for r in r_shadow))
+        pipe_m.fsm.mode = "AUTO"
+        r_auto = self._feed_battle(pipe_m, llm_m, 324.0, 332.0, [6150, 16300])
+        self.assertTrue(any(r["group_id"] == 107 and r["reaction"] == "release_and_cover" and r["executed"] for r in r_auto))
+
+        # 4. Quiet battle & local_move reports stay passive (no jumpiness spike, no FSM alert reset, no standalone wake); digest ignores site detail/stub flip
+        quiet_btl = CommanderIntelItem(
+            intel_id="btl_q1", t=500.0, kind="battle", source_gid=102, source_site=pipe.wm.groups[102].site_id,
+            faction="IND_C_F", tier="LOW", reported_pos=[6150, 16300], uncertainty_m=200.0,
+            distorted_text="Quiet", ground_truth_text="Quiet", battle_id="bt_q", battle_trend="quiet", battle_state="holding", battle_intensity="light",
+        )
+        local_mv = CommanderIntelItem(
+            intel_id="lmv_1", t=500.0, kind="local_move", source_gid=102, source_site=pipe.wm.groups[102].site_id,
+            faction="IND_C_F", tier="LOW", reported_pos=[6150, 16300], uncertainty_m=50.0,
+            distorted_text="Moving", ground_truth_text="Moving",
+        )
+        pipe.fsm.state = "LIVING_WORLD"
+        pipe.fsm.last_hat_a_call = 400.0
+        self.assertFalse(pipe.fsm.has_waking_intel([quiet_btl, local_mv]))
+        self.assertFalse(pipe.fsm.should_wake_hat_a([quiet_btl, local_mv], has_urgent_note=False))
+        self.assertEqual(pipe.fsm.update([quiet_btl, local_mv], [], pipe.picture), [])
+        p_full = pipe.build_hat_a_payload(llm)
+        p_stub = copy.deepcopy(p_full)
+        for s in p_stub["sites"]:
+            for k in ("terrain", "road", "landmarks", "high_ground", "assets", "neighbors", "cohesion", "report_age_s"):
+                s.pop(k, None)
+        self.assertEqual(pipe.hat_a_digest(p_full), pipe.hat_a_digest(p_stub))
+
+    def test_37_live_audit_fixes(self) -> None:
+        """Verify retreat stability, locked static/looter order, hidden HVT low-scale, mode/rollback guards, quiet delivery, and flare range."""
+        # 1. No false retreating on casualty / reinforcement arrival / 2 km roamer; real mobile withdrawal DOES trigger retreating
+        pipe, llm = self._factory_scenario("AUTO", lkr_live=True)
+        pipe.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        self._feed_battle(pipe, llm, 200.0, 260.0, [6150, 16300])
+        b = next(iter(pipe.battlefield.battles.values()))
+        self.assertEqual(pipe.battlefield.defender_state(b, 260.0), "holding")
+        # Kill core group 103 while 101 & 102 stay put -> must NOT fake retreating
+        pipe.wm.groups[103].count = 0
+        pipe.wm.groups[103].explicit_eff = 0
+        pipe.battlefield.update(270.0)
+        self.assertNotEqual(pipe.battlefield.defender_state(b, 270.0), "retreating")
+        # Move surviving mobile core defender G102 260 m away over 40 s -> genuine retreating
+        pipe.wm.groups[102].pos = [6440.0, 16440.0, 50.0]
+        pipe.battlefield.update(305.0)
+        self.assertEqual(pipe.battlefield.defender_state(b, 305.0), "retreating")
+
+        # 2. Locked static mortar never reacts; locked static HMG respects LOS/dismount; locked IND_L_F looters never release; low-scale hidden HVT recognized
+        pipe2, llm2 = self._factory_scenario("AUTO", lkr_live=True)
+        pipe2.battlefield.los = lambda *a, **k: False  # type: ignore[method-assign]
+        pipe2.step({
+            "k": "scan_groups", "t": 101.5, "ep": "ep_bf32",
+            "g": [
+                {"gid": 140, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 1, "p": [6800, 16058, 50], "lk": True, "lkr": "pinned", "vc": "I_G_Mortar_01_F", "srr": False, "lrp": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 141, "sd": "GUER", "fac": "IND_G_F", "fcoef": 0.85, "n": 1, "p": [6798, 16055, 50], "lk": True, "lkr": "pinned", "vc": "I_G_HMG_02_high_F", "srr": False, "lrp": False, "vr": False, "ldr": "I_G_Soldier_F", "lt": "", "wp": 1},
+                {"gid": 142, "sd": "GUER", "fac": "IND_L_F", "fcoef": 0.85, "n": 4, "p": [6810, 16060, 50], "lk": True, "lkr": "pinned", "vc": "", "srr": False, "lrp": False, "vr": False, "ldr": "I_L_Criminal_SG_F", "lt": "", "wp": 1},
+                {"gid": 145, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 3, "p": [9726, 22280, 20], "lk": True, "lkr": "hvt", "vc": "", "srr": False, "lrp": False, "vr": False, "ldr": "I_C_Soldier_Para_2_F", "lt": "", "wp": 1},
+                {"gid": 146, "sd": "GUER", "fac": "IND_C_F", "fcoef": 0.85, "n": 3, "p": [9708, 22270, 20], "lk": False, "lkr": "", "vc": "", "srr": False, "lrp": False, "vr": False, "ldr": "I_C_Soldier_Bandit_1_F", "lt": "taskPatrol", "wp": 4},
+            ],
+        }, llm2)
+        pipe2.wm.rebuild_sites()
+        self.assertTrue(any(o.source == "hidden" and math.hypot(o.anchor[0] - 9717, o.anchor[1] - 22275) < 60.0 for o in pipe2.wm.objectives.values()))
+        r2 = self._feed_battle(pipe2, llm2, 200.0, 320.0, [6150, 16300])
+        self.assertFalse(any(r["group_id"] == 140 for r in r2))
+        r141 = [r for r in r2 if r["group_id"] == 141]
+        self.assertTrue(r141 and r141[-1]["reaction"] == "release_and_cover" and r141[-1]["dismount"])
+        r142 = [r for r in r2 if r["group_id"] == 142]
+        self.assertTrue(r142 and all(r["reaction"] == "brace" for r in r142))
+
+        # 3. AUTO brace -> SHADOW release_and_cover -> AUTO executes release_and_cover; rollback from upgrade restores braced; relax respects backoff
+        pipe3, llm3 = self._factory_scenario("AUTO", lkr_live=True)
+        pipe3.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        # Under CRITICAL_CASUALTIES, G107 braces in AUTO (no release yet)
+        pipe3.step({"k": "slice_a", "t": 195.0, "ep": "ep_bf32", "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": f"p{i}", "n": f"P{i}", "p": [6050 + i * 10, 16420, 45], "a": True, "u": i < 2} for i in range(3)
+        ]}, llm3)
+        pipe3.step({"k": "events", "t": 200.0, "ep": "ep_bf32", "ev": [
+            {"e": "blast", "t": 200.0, "d": {"pos": [6150, 16300, 45], "cls": ""}},
+        ]}, llm3)
+        self.assertIn(107, pipe3.reactions.braced_exec)
+        # Players stabilize while in SHADOW -> shadow upgrades G107 to release_and_cover without erasing executed brace
+        pipe3.fsm.mode = "SHADOW"
+        r_sh = list(pipe3.step({"k": "slice_a", "t": 205.0, "ep": "ep_bf32", "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": f"p{i}", "n": f"P{i}", "p": [6050 + i * 10, 16420, 45], "a": True, "u": False} for i in range(3)
+        ]}, llm3)["local_reacts"])
+        r_sh.extend(self._feed_battle(pipe3, llm3, 210.0, 270.0, [6150, 16300]))
+        self.assertTrue(any(r["group_id"] == 107 and r["reaction"] == "release_and_cover" and not r["executed"] for r in r_sh))
+        self.assertIn(107, pipe3.reactions.braced_exec)  # shadow must not erase executed brace
+        pipe3.fsm.mode = "AUTO"
+        r_au = self._feed_battle(pipe3, llm3, 274.0, 282.0, [6150, 16300])
+        rel107 = [r for r in r_au if r["group_id"] == 107 and r["reaction"] == "release_and_cover" and r["executed"]]
+        self.assertTrue(rel107)
+        # Rollback failed upgrade -> restores braced state
+        pipe3.reactions.rollback({"gid": 107, "battle_id": rel107[0]["battle_id"], "reaction": "release_and_cover", "prev_reaction": "brace"})
+        self.assertIn(107, pipe3.reactions.braced_exec)
+        # Relax rollback sets backoff and prevents 5s spam
+        pipe3.reactions.rollback({"gid": 107, "battle_id": rel107[0]["battle_id"], "reaction": "relax", "prev_reaction": "brace"})
+        pipe3.wm.mission_time = 900.0
+        pipe3.reactions.backoff[107] = 960.0
+        pipe3.battlefield.eval_seq += 1
+        r_bk = pipe3.reactions.collect(905.0, execute=True)
+        self.assertFalse(any(r["group_id"] == 107 and r["reaction"] == "relax" for r in r_bk))
+
+        # 4. Quiet battle report delivers after active fight stops (even <120s after last active report) and quiet battle does not mutate hat_a_digest
+        pipe4, llm4 = self._factory_scenario("SHADOW", lkr_live=True)
+        pipe4.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        pipe4.wm.groups[106].has_sr_radio = True
+        pipe4.wm.groups[106].radio_tier = "SR"
+        pipe4.wm.groups[102].has_sr_radio = True
+        pipe4.wm.groups[102].radio_tier = "SR"
+        pipe4.picture.groups[102].radio = "SR"
+        pipe4.picture.groups[102].believed_orderable = True
+        self._feed_battle(pipe4, llm4, 200.0, 260.0, [6150, 16300])
+        for k in range(1, 25):
+            pipe4.step({"k": "events", "t": 260.0 + k * 10.0, "ep": "ep_bf32", "ev": []}, llm4)
+        quiet_reports = [it for it in pipe4.c2.commander_inbox if it.kind == "battle" and it.battle_trend == "quiet"]
+        self.assertTrue(quiet_reports)
+        p_with_q = pipe4.build_hat_a_payload(llm4)
+        p_no_q = copy.deepcopy(p_with_q)
+        p_no_q["battles"] = []
+        self.assertEqual(pipe4.hat_a_digest(p_with_q), pipe4.hat_a_digest(p_no_q))
+
+        # 5. Night flare visible beyond 3200 m (3600 m <= VIS_FLARE_M = 4000 m)
+        pipe5, llm5 = self._factory_scenario("SHADOW", lkr_live=True)
+        pipe5.wm.sun = 0.0
+        pipe5.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        pipe5.step({"k": "events", "t": 200.0, "ep": "ep_bf32", "ev": [
+            {"e": "shot", "t": 200.0, "d": {"player": True, "uid": "p1", "pos": [6150, 16300, 45]}},
+            {"e": "ordnance", "t": 201.0, "d": {"k": "flare", "pos": [6150, 16300, 150]}},
+        ]}, llm5)
+        pipe5.wm.groups[115].pos = [6150.0, 19900.0, 50.0]  # 3600 m N of flare
+        pipe5.battlefield.update(206.0)
+        self.assertIn(115, pipe5.battlefield.awareness)
+        self.assertEqual(pipe5.battlefield.awareness[115].saw, "flare")
+
+    def test_38_skybreaker_regional_commander_fixes(self) -> None:
+        """Verify overwatch lock, 800m site orbit, AA non-dismount, local march cap, CONCERNED->ALERTED stand_to, locked relay, and regional Hat A picture."""
+        from typing import Any
+
+        from c2_engine import CommanderIntelItem
+
+        pipe = CuratorPipeline(self.catalog, seed=1337, mode="AUTO")
+        llm = GeminiCuratorClient(dry_mock=True)
+        # Two objectives (Telos @ 16072,16920 & Airbase @ 14326,16300), Terminal reserve @ 14600,16750 (520m from Airbase),
+        # and Power Plant checkpoint @ 15410,16238 (951m from Telos — outside 800m orbit!)
+        pipe.step({
+            "k": "scan_meta", "t": 10.0, "ep": "ep_sb38", "world": "Altis", "worldSize": 30720,
+            "mission": "mco_altis", "opName": "SKYBREAKER_TEST", "hasMcoOp": True,
+            "basePos": [20776, 7214, 0], "sun": 1.0, "fog": 0.0, "shout": 60.0,
+            "tasks": [
+                ["MCO_T1", "ASSIGNED", "Telos", "", [16072, 16920]],
+                ["MCO_T3", "CREATED", "Airbase", "", [14326, 16300]],
+            ],
+            "markers": [], "enemySides": ["EAST"],
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 11.0, "ep": "ep_sb38",
+            "g": [
+                # Telos core: garrison + ZU-23 + 1-man AA spotter (6m from ZU-23) + elevated watchtower + mobile squad
+                {"gid": 1, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 4, "p": [16072, 16920, 15], "lk": True, "lkr": "garrison", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "", "wp": 1},
+                {"gid": 2, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "p": [16180, 16815, 15], "lk": False, "lkr": "", "vc": "CUP_O_ZU23_SLA", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier", "rnk": "PRIVATE", "lt": "", "wp": 1},
+                {"gid": 3, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "p": [16184, 16819, 15], "lk": True, "lkr": "pinned", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier", "rnk": "PRIVATE", "lt": "", "wp": 1},
+                {"gid": 4, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "p": [16108, 16829, 19], "lk": True, "lkr": "overwatch", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier", "rnk": "PRIVATE", "lt": "", "wp": 1},
+                {"gid": 5, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 6, "p": [16068, 16950, 15], "lk": False, "lkr": "", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "taskGarrison", "wp": 2},
+                # Power Plant checkpoint (~950m SW of Telos — must stay unanchored as a whole site)
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "p": [15382, 16224, 10], "lk": False, "lkr": "", "vc": "CUP_O_DSHKM_SLA", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier", "rnk": "PRIVATE", "lt": "", "wp": 1},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 3, "p": [15405, 16231, 10], "lk": False, "lkr": "", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "taskPatrol", "wp": 4},
+                {"gid": 12, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 2, "p": [15493, 16283, 45], "lk": True, "lkr": "overwatch", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "", "wp": 1},
+                # Terminal reserve (~520m NE of Airbase — satellite of MCO_T3, Tower #2 is overwatch)
+                {"gid": 20, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 2, "p": [14530, 16710, 35], "lk": True, "lkr": "overwatch", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "", "wp": 1},
+                {"gid": 21, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 6, "p": [14595, 16777, 18], "lk": False, "lkr": "", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "taskGarrison", "wp": 2},
+                {"gid": 22, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 3, "p": [14649, 16753, 18], "lk": False, "lkr": "", "vc": "CUP_O_BTR80A_SLA", "srr": True, "lrp": False, "vr": True, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "", "wp": 6},
+                # Airbase core (HVT + sleeper + explicit triggerman + mobile patrol)
+                {"gid": 30, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 3, "p": [14326, 16300, 30], "lk": True, "lkr": "hvt", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Officer", "rnk": "CAPTAIN", "lt": "", "wp": 1},
+                {"gid": 31, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 5, "p": [14350, 16260, 18], "lk": False, "lkr": "", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "taskPatrol", "wp": 4},
+                {"gid": 32, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 3, "p": [14340, 16310, 18], "lk": True, "lkr": "sleeper", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "", "wp": 1},
+                # Lone ground 1-man pin away from objectives & static guns -> generic triggerman
+                {"gid": 40, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "p": [17500, 17500, 10], "lk": True, "lkr": "pinned", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier", "rnk": "PRIVATE", "lt": "", "wp": 1},
+                # Satellite ZU-23 AA gun + ground satellite guard squad (500m from Telos) -> ground squad releases, AA gun must NOT dismount!
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "p": [16072, 16420, 15], "lk": False, "lkr": "", "vc": "CUP_O_ZU23_SLA", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier", "rnk": "PRIVATE", "lt": "", "wp": 1},
+                {"gid": 51, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 4, "p": [16080, 16425, 15], "lk": True, "lkr": "pinned", "vc": "", "srr": True, "lrp": False, "vr": False, "ldr": "CUP_O_SLA_Soldier_SL", "rnk": "SERGEANT", "lt": "", "wp": 1},
+            ],
+        }, llm)
+        pipe.step({
+            "k": "scan_assets", "t": 12.0, "ep": "ep_sb38",
+            "a": [
+                ["CUP_O_BRDM2_HQ_SLA", [16084, 16971], 0, 0, 0.0],
+                ["CUP_O_ZU23_SLA", [16180, 16815], 1, 0, 0.0],
+                ["CUP_O_Mi24_D_Dynamic_SLA", [14348, 16347], 0, 0, 0.0],
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 13.0, "ep": "ep_sb38"}, llm)
+        pipe.battlefield.los = lambda *a, **k: False  # type: ignore[method-assign]
+
+        # 1. Verify orbit, overwatch, AA spotter vs lone triggerman classification, and site roles/assets
+        self.assertEqual(pipe.wm.groups[3].lock_class, "core")        # AA spotter inside Telos -> braces
+        self.assertEqual(pipe.wm.groups[4].lock_class, "overwatch")   # Watchtower -> braces, never releases
+        self.assertEqual(pipe.wm.groups[10].objective_id, "")         # Power Plant whole site > 800m -> unanchored
+        self.assertEqual(pipe.wm.groups[11].objective_id, "")
+        self.assertEqual(pipe.wm.groups[12].objective_id, "")
+        self.assertEqual(pipe.wm.groups[12].lock_class, "overwatch")  # 61m Solar Tower
+        self.assertEqual(pipe.wm.groups[20].objective_id, "MCO_T3")   # Terminal 520m from Airbase
+        self.assertEqual(pipe.wm.groups[20].lock_class, "overwatch")  # Airport Tower #2 -> never climbs down
+        self.assertEqual(pipe.wm.groups[40].lock_class, "triggerman") # Lone ground pin away from guns/obj
+        self.assertEqual(pipe.wm.groups[51].lock_class, "satellite")  # Ground roadblock 500m S of Telos
+
+        telos_bs = pipe.picture.sites[pipe.wm.groups[1].site_id]
+        air_bs = pipe.picture.sites[pipe.wm.groups[30].site_id]
+        term_bs = pipe.picture.sites[pipe.wm.groups[21].site_id]
+        self.assertEqual(air_bs.site_role, "hq_airbase")
+        self.assertEqual(telos_bs.site_role, "fortified_post")
+        self.assertEqual(term_bs.site_role, "mobile_reserve")
+        self.assertTrue(any("COMMAND_VEH" in a for a in telos_bs.assets))
+        self.assertTrue(any("AA_GUN" in a for a in telos_bs.assets))
+
+        # 2. Sustained assault + blast at Telos:
+        #    - Watchtower G4 & AA spotter G3 brace
+        #    - Power Plant G10/G11/G12 stay at Power Plant (G11 > 800m foot cap -> stand_to, G10/G12 brace, NO release/march!)
+        #    - Satellite ground roadblock G51 releases, while ZU-23 G50 next to it NEVER dismounts!
+        #    - Airbase G31 (~1.9km away) gets CONCERNED stand_to (stored as stand_to_aware) and upgrades cleanly to ALERTED!
+        pipe.step({"k": "slice_a", "t": 195.0, "ep": "ep_sb38", "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": f"p{i}", "n": f"P{i}", "p": [15980 + i * 5, 16860, 15], "a": True} for i in range(4)
+        ]}, llm)
+        all_lr: list[dict[str, Any]] = []
+        for dt in range(0, 100, 5):
+            t = 200.0 + dt
+            evs: list[dict[str, Any]] = [
+                {"e": "shot", "t": t, "d": {"player": True, "uid": "p0", "name": "P0", "pos": [15980, 16860, 15]}},
+                {"e": "shot", "t": t, "d": {"player": True, "uid": "p1", "name": "P1", "pos": [15985, 16860, 15]}},
+            ]
+            if dt == 15:
+                evs.append({"e": "blast", "t": t, "d": {"id": "b_telos", "cls": "CUP_O_BRDM2_HQ_SLA", "lc": 0, "pos": [16084, 16971, 15]}})
+            res = pipe.step({"k": "events", "t": t, "ep": "ep_sb38", "ev": evs}, llm)
+            all_lr.extend(res["local_reacts"])
+
+        by_gid: dict[int, list[dict[str, Any]]] = {}
+        for lr in all_lr:
+            by_gid.setdefault(int(lr["group_id"]), []).append(lr)
+        self.assertTrue(by_gid.get(3) and by_gid[3][0]["reaction"] == "brace")
+        self.assertTrue(by_gid.get(4) and by_gid[4][0]["reaction"] == "brace")
+        self.assertTrue(by_gid.get(51) and any(r["reaction"] == "release_and_cover" for r in by_gid[51]))
+        self.assertTrue(by_gid.get(50) and all(r["reaction"] == "brace" and not r["dismount"] for r in by_gid[50]))
+        self.assertTrue(by_gid.get(10) and all(r["reaction"] == "brace" for r in by_gid[10]))
+        self.assertTrue(by_gid.get(11) and all(r["reaction"] == "stand_to" for r in by_gid[11]))
+        self.assertTrue(by_gid.get(12) and all(r["reaction"] == "brace" for r in by_gid[12]))
+        self.assertFalse(by_gid.get(40))
+        self.assertTrue(by_gid.get(31) and by_gid[31][0]["reaction"] == "stand_to" and by_gid[31][0]["level"] == "CONCERNED")
+        b_id = by_gid[31][0]["battle_id"]
+        self.assertEqual(pipe.reactions.done_exec.get((31, b_id)), "stand_to_aware")
+        # Rollback CONCERNED stand_to clears stand_to_aware
+        pipe.reactions.rollback({"gid": 31, "battle_id": b_id, "reaction": "stand_to", "level": "CONCERNED", "prev_reaction": ""})
+        self.assertNotIn((31, b_id), pipe.reactions.done_exec)
+
+        # 3. relay_radio_intel allowed to LOCKED core/garrison/HVT/overwatch, blocked on sleeper & triggerman
+        intel_item = next(it for it in pipe.c2.commander_inbox if it.kind != "local_move")
+        ok_gar, rsn_gar = pipe.fsm.validate_action("A", {"kind": "relay_radio_intel", "from_group": 1, "to_group": 30, "intel_id": intel_item.intel_id}, 1)
+        self.assertTrue(ok_gar, rsn_gar)
+        ok_slp, rsn_slp = pipe.fsm.validate_action("A", {"kind": "relay_radio_intel", "from_group": 1, "to_group": 32, "intel_id": intel_item.intel_id}, 1)
+        self.assertFalse(ok_slp)
+        self.assertIn("sleeper", rsn_slp)
+        ok_tm, rsn_tm = pipe.fsm.validate_action("A", {"kind": "relay_radio_intel", "from_group": 1, "to_group": 40, "intel_id": intel_item.intel_id}, 1)
+        self.assertFalse(ok_tm)
+        self.assertIn("triggerman", rsn_tm)
+
+        # 4. Hat A payload: commander_brief, op_timeline, local_move cap <= 2, garrison_gids excludes sleeper
+        for i in range(6):
+            pipe.picture.apply_delivered_intel(CommanderIntelItem(
+                intel_id=f"lmv_spam_{i}", t=310.0 + i, kind="local_move", source_gid=5,
+                source_site=telos_bs.site_id, faction="CUP_O_SLA", tier="NORM",
+                reported_pos=[15980, 16860], uncertainty_m=50.0, distorted_text="Moving", ground_truth_text="Moving",
+            ))
+        pay = pipe.build_hat_a_payload(llm)
+        lmv_shown = [it for it in pay["fog_of_war_intel"] if it["kind"] == "local_move"]
+        self.assertLessEqual(len(lmv_shown), 2)
+        self.assertIn("commander_brief", pay)
+        self.assertIn("Sahrani Liberation Army", pay["commander_brief"]["factions"][0])
+        self.assertTrue(pay["op_timeline"])
+        air_site_row = next(s for s in pay["sites"] if s["site_id"] == air_bs.site_id)
+        self.assertIn(30, air_site_row.get("garrison_gids", []))
+        self.assertNotIn(32, air_site_row.get("garrison_gids", []))
 
 
 if __name__ == "__main__":

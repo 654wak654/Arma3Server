@@ -300,6 +300,22 @@ class IslandAtlas:
                 return False
         return True
 
+    def forest_fraction_along(self, pos_a: Sequence[float], pos_b: Sequence[float], min_trees: int = 10) -> float:
+        """Fraction of 50 m forest-raster samples along a segment holding >= min_trees (0.0 when no raster)."""
+        if len(self.forest) != self.nx * self.ny or self.nx == 0:
+            return 0.0
+        ax, ay = float(pos_a[0]), float(pos_a[1])
+        bx, by = float(pos_b[0]), float(pos_b[1])
+        steps = max(2, min(24, int(math.hypot(bx - ax, by - ay) / 100.0)))
+        hits = 0
+        for i in range(steps + 1):
+            frac = i / steps
+            ix = max(0, min(self.nx - 1, int((ax + (bx - ax) * frac) / self.step)))
+            iy = max(0, min(self.ny - 1, int((ay + (by - ay) * frac) / self.step)))
+            if self.forest[iy * self.nx + ix] >= min_trees:
+                hits += 1
+        return hits / (steps + 1)
+
     def nearest_location(self, x: float, y: float) -> tuple[str, float, str]:
         best_name = f"Grid {int(x // 100):03d}{int(y // 100):03d}"
         best_d = 1e9

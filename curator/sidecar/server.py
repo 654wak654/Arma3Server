@@ -139,6 +139,7 @@ def build_replay_frames(fp: Path, catalog: ModpackCatalog, max_frames: int = 500
                     or bool(res["transitions"])
                     or bool(res["new_intel"])
                     or bool(res["stand_downs"])
+                    or bool(res["local_reacts"])
                 )
                 periodic = (kind in ("slice_a", "slice_b", "slice_m")) and ((pipe.wm.mission_time - last_periodic_t) >= 20.0)
                 if important or periodic:
@@ -682,6 +683,10 @@ class CuratorApp:
                         "t": self.wm.mission_time,
                         **sd_cmd,
                     })
+            for lr in res["local_reacts"]:
+                self.recorder.write("local_react", self.wm.mission_time, lr)
+                if lr.get("executed"):
+                    self._dispatch_local_react_locked(lr)
 
             wake_a = bool(res["wake_a"])
             wake_b = bool(res["wake_b"])
@@ -698,6 +703,7 @@ class CuratorApp:
                 or bool(res["transitions"])
                 or bool(res["new_intel"])
                 or bool(res["stand_downs"])
+                or bool(res["local_reacts"])
                 or wake_a
                 or wake_b
             )
@@ -799,6 +805,21 @@ class CuratorApp:
         hint = " — approve on curator.mcore.xyz" if tag == "PENDING" else ""
         msg = f"[AI CURATOR {tag}] Hat {pr.hat}: {kind}{target}{suffix}{hint}"
         self._enqueue_cmd_locked({"op": "zeus_notice", "msg": msg})
+
+    def _dispatch_local_react_locked(self, lr: dict[str, Any]) -> str:
+        self._action_seq += 1
+        aid = f"lr_{lr['group_id']}_{int(self.wm.mission_time)}_{self._action_seq}"
+        act = {k: lr[k] for k in ("kind", "group_id", "reaction", "pos", "dismount", "level", "battle_id", "prev_reaction") if k in lr}
+        self._enqueue_cmd_locked({
+            "op": "action",
+            "ep": self.wm.epoch,
+            "action_id": aid,
+            "snapshot_id": self.wm.snapshot_id,
+            "t": self.wm.mission_time,
+            **{k: act[k] for k in ("kind", "group_id", "reaction", "pos", "dismount", "level") if k in act},
+        })
+        self.fsm.record_dispatched(aid, act, self.wm.mission_time, max_age=65.0)
+        return aid
 
     def _dispatch_action_locked(self, act: dict[str, Any], snap_id: int, cmd_time: float, max_age: int | None = None) -> str:
         self._action_seq += 1

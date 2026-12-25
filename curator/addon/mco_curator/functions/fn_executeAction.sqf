@@ -52,6 +52,9 @@ private _isProtected = {
     if (_grp getVariable ["mco_curator_locked", false]) exitWith { "group_locked" };
     if (_grp getVariable ["lambs_danger_disableGroupAI", false]) exitWith { "lambs_disabled_locked" };
     private _ldr = leader _grp;
+    if ((combatMode _grp) == "BLUE" || { (behaviour _ldr) == "CARELESS" } || { !(_ldr checkAIFeature "TARGET") } || { !(_ldr checkAIFeature "AUTOCOMBAT") }) exitWith {
+        "sleeper_hold_fire"
+    };
     private _isGarrison =
         (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
         || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
@@ -169,7 +172,7 @@ private _isLandVeh = {
     params ["_grp"];
     private _l = leader _grp;
     private _v = vehicle _l;
-    !isNull _l && { _v isNotEqualTo _l } && { !(_v isKindOf "Air") } && { !(_v isKindOf "Ship") }
+    !isNull _l && { _v isNotEqualTo _l } && { !(_v isKindOf "StaticWeapon") } && { !(_v isKindOf "Air") } && { !(_v isKindOf "Ship") }
 };
 
 private _snapRoad = {
@@ -236,6 +239,16 @@ switch (_kind) do {
         if !(side _fg in _enemySides) exitWith { [false, "relay_sender_bad_side"] call _audit; };
         private _tgProt = [_tg] call _canReceiveIntel;
         if (_tgProt != "") exitWith { [false, format ["relay_target_%1", _tgProt]] call _audit; };
+        private _tgLdr = leader _tg;
+        if (
+            (combatMode _tg) == "BLUE"
+            || { (behaviour _tgLdr) == "CARELESS" }
+            || { !(_tgLdr checkAIFeature "TARGET") }
+            || { !(_tgLdr checkAIFeature "AUTOCOMBAT") }
+            || { ((units _tg) findIf { alive _x && { _x getVariable ["mco_is_triggerman", false] } }) >= 0 }
+        ) exitWith {
+            [false, "relay_target_sleeper_or_triggerman"] call _audit;
+        };
 
         private _delay = ((_cmd getOrDefault ["delay_s", 6]) max 3) min 15;
         private _tier = _cmd getOrDefault ["tier", "NORM"];
@@ -310,8 +323,14 @@ switch (_kind) do {
                     private _cmdr = commander _tv;
                     if (!isNull _gnr && { alive _gnr }) then { _gnr doWatch _watchAgl; };
                     if (!isNull _cmdr && { alive _cmdr }) then { _cmdr doWatch _watchAgl; };
+                    _tLdr doWatch _watchAgl;
+                } else {
+                    private _tEye = eyePos _tLdr;
+                    private _tDir = vectorNormalized [(_pos select 0) - (_tEye select 0), (_pos select 1) - (_tEye select 1), 0];
+                    if ((_tLdr distance2D _pos) > 3 && { !(lineIntersects [_tEye, _tEye vectorAdd (_tDir vectorMultiply 5), _tLdr]) }) then {
+                        _tLdr doWatch _watchAgl;
+                    };
                 };
-                _tLdr doWatch _watchAgl;
             };
         }, [_fg, _tg, _sg, _pos, _revealVal, _intelKind, _aid, _snapId, _wakeGrp], _delay] call CBA_fnc_waitAndExecute;
 
@@ -398,6 +417,7 @@ switch (_kind) do {
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
+        { _x doWatch objNull; } forEach (units _grp);
         _grp setBehaviourStrong "AWARE";
         _grp setSpeedMode "LIMITED";
         _grp setCombatMode "YELLOW";
@@ -441,6 +461,7 @@ switch (_kind) do {
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
+        { _x doWatch objNull; } forEach (units _grp);
         _grp setBehaviourStrong "AWARE";
 
         private _landVeh = [_grp] call _isLandVeh;
@@ -566,6 +587,7 @@ switch (_kind) do {
         private _orderSeq = [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
+        { _x doWatch objNull; } forEach (units _grp);
         private _v = vehicle (leader _grp);
         private _onFoot = (_v isEqualTo (leader _grp));
 
@@ -1179,6 +1201,7 @@ switch (_kind) do {
         [_grp] call _bumpOrderSeq;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
+        { _x doWatch objNull; } forEach (units _grp);
         {
             _grp forgetTarget _x;
             if ((vehicle _x) isNotEqualTo _x) then { _grp forgetTarget (vehicle _x); };
@@ -1217,6 +1240,237 @@ switch (_kind) do {
         };
 
         [true, format ["stand_down:%1", _duty]] call _audit;
+    };
+
+    // 12. local_react (deterministic local initiative: brace / relax / stand_to / march_to_guns / release_and_cover)
+    case "local_react": {
+        private _grp = [_cmd getOrDefault ["group_id", -1]] call _findGrp;
+        private _reaction = _cmd getOrDefault ["reaction", ""];
+        private _pos = [_cmd getOrDefault ["pos", []]] call _toPos3;
+        private _dismount = _cmd getOrDefault ["dismount", false];
+        private _lvl = toUpperANSI (_cmd getOrDefault ["level", "ALERTED"]);
+        private _guard = [_grp] call _canReceiveIntel;
+        if (_guard != "") exitWith { [false, _guard] call _audit; };
+        private _alive = (units _grp) select { alive _x };
+        private _ldr = leader _grp;
+        // Never blow a true-side sleeper's, suicide bomber's, or explicit triggerman's hold-fire/covert state
+        if (
+            (combatMode _grp) == "BLUE"
+            || { (behaviour _ldr) == "CARELESS" }
+            || { !(_ldr checkAIFeature "TARGET") }
+            || { !(_ldr checkAIFeature "AUTOCOMBAT") }
+            || { (_alive findIf { _x getVariable ["mco_is_triggerman", false] }) >= 0 }
+        ) exitWith {
+            [false, "sleeper_hold_fire"] call _audit;
+        };
+        if (_pos isEqualTo [] && { _reaction != "relax" }) exitWith { [false, "bad_pos"] call _audit; };
+        private _moves = _reaction in ["march_to_guns", "release_and_cover"];
+        if (_moves && { (vehicle _ldr) isKindOf "Air" }) exitWith { [false, "in_transit_air"] call _audit; };
+        private _eff = _alive select {
+            !isPlayer _x
+            && { !(_x getVariable ["ACE_isUnconscious", false]) }
+            && { lifeState _x isNotEqualTo "INCAPACITATED" }
+            && { !(captive _x) }
+            && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+            && { !(_x getVariable ["ace_captives_isSurrendering", false]) }
+            && { isNull (_x getVariable ["bis_fnc_moduleRemoteControl_owner", objNull]) }
+        };
+        if (_eff isEqualTo []) exitWith { [false, "no_effective_units"] call _audit; };
+
+        [_grp] call _wakeGrp;
+        private _reactOk = true;
+        switch (_reaction) do {
+            case "brace": {
+                _grp setBehaviour "COMBAT";
+                private _bldgGar = _grp getVariable ["mco_is_bldg_garrison", false];
+                private _watchPos = [_pos select 0, _pos select 1, 1.5];
+                {
+                    private _onFoot = (vehicle _x) isEqualTo _x;
+                    private _eye = eyePos _x;
+                    if (
+                        !_bldgGar
+                        && { _onFoot }
+                        && { (unitPos _x) == "UP" }
+                        && { ((getPosATL _x) select 2) < 2.5 }
+                        && { !(lineIntersects [_eye, _eye vectorAdd [0, 0, 6], _x]) }
+                    ) then {
+                        _x setVariable ["mco_curator_preBracePos", "UP"];
+                        _x setUnitPos "MIDDLE";
+                    };
+                    private _dir2d = vectorNormalized [(_pos select 0) - (_eye select 0), (_pos select 1) - (_eye select 1), 0];
+                    if (
+                        !_onFoot
+                        || { (_x distance2D _pos) > 3 && { !(lineIntersects [_eye, _eye vectorAdd (_dir2d vectorMultiply 5), _x]) } }
+                    ) then {
+                        _x doWatch _watchPos;
+                    };
+                } forEach _eff;
+            };
+            case "relax": {
+                private _players = (call BIS_fnc_listPlayers) select { alive _x && { side group _x == west } };
+                private _freshContact = false;
+                {
+                    private _pv = vehicle _x;
+                    private _cands = if (_pv isNotEqualTo _x) then { [_x, _pv] } else { [_x] };
+                    {
+                        if ((_grp knowsAbout _x) >= 1.5) then {
+                            private _tk = _ldr targetKnowledge _x;
+                            private _tSeen = _tk select 2;
+                            private _pErr = _tk select 5;
+                            if (_tSeen > 0 && { (time - _tSeen) <= 30 } && { _pErr < 25 }) exitWith { _freshContact = true; };
+                        };
+                    } forEach _cands;
+                    if (_freshContact) exitWith {};
+                } forEach _players;
+                if (_freshContact) then {
+                    _reactOk = false;
+                    [false, "still_in_contact"] call _audit;
+                } else {
+                    {
+                        _grp forgetTarget _x;
+                        if ((vehicle _x) isNotEqualTo _x) then { _grp forgetTarget (vehicle _x); };
+                    } forEach _players;
+                    _grp setBehaviourStrong "AWARE";
+                    {
+                        _x doWatch objNull;
+                        private _prePos = _x getVariable ["mco_curator_preBracePos", ""];
+                        if (_prePos != "" && { (vehicle _x) isEqualTo _x }) then {
+                            _x setUnitPos _prePos;
+                        };
+                        _x setVariable ["mco_curator_preBracePos", nil];
+                    } forEach _eff;
+                };
+            };
+            case "stand_to": {
+                if (_lvl == "ALERTED") then {
+                    _grp setBehaviour "COMBAT";
+                } else {
+                    if ((behaviour _ldr) isNotEqualTo "COMBAT") then {
+                        _grp setBehaviour "AWARE";
+                    };
+                };
+                _grp setCombatMode "YELLOW";
+                private _watchPos = [_pos select 0, _pos select 1, 1.5];
+                {
+                    private _onFoot = (vehicle _x) isEqualTo _x;
+                    private _eye = eyePos _x;
+                    private _dir2d = vectorNormalized [(_pos select 0) - (_eye select 0), (_pos select 1) - (_eye select 1), 0];
+                    if (
+                        !_onFoot
+                        || {
+                            (_lvl == "ALERTED" || { abs (speed _x) < 0.5 })
+                            && { (_x distance2D _pos) > 3 }
+                            && { !(lineIntersects [_eye, _eye vectorAdd (_dir2d vectorMultiply 5), _x]) }
+                        }
+                    ) then {
+                        _x doWatch _watchPos;
+                    };
+                } forEach _eff;
+            };
+            case "march_to_guns";
+            case "release_and_cover": {
+                private _orderSeq = [_grp] call _bumpOrderSeq;
+                // Full unpin sequence for posted / garrisoned satellites (no-op on free groups; skips captives/uncon)
+                _grp setVariable ["lambs_danger_disableGroupAI", false, true];
+                _grp setVariable ["mco_is_bldg_garrison", false];
+                {
+                    _x setVariable ["lambs_danger_disableAI", false, true];
+                    _x setVariable ["mco_curator_preBracePos", nil];
+                    _x enableAI "PATH";
+                    _x doWatch objNull;
+                } forEach _eff;
+                if (_dismount) then {
+                    private _vehs = [];
+                    {
+                        private _uv = vehicle _x;
+                        if (_uv isNotEqualTo _x) then {
+                            _vehs pushBackUnique _uv;
+                            unassignVehicle _x;
+                            [_x] orderGetIn false;
+                            moveOut _x;
+                        };
+                    } forEach _eff;
+                    { _grp leaveVehicle _x; } forEach _vehs;
+                };
+                _grp enableAttack true;
+                { _x setUnitPos "AUTO"; _x doFollow (leader _grp); } forEach _eff;
+                _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
+                [_grp, "AUTO"] call _unstickGrp;
+                {
+                    if (
+                        (captive _x)
+                        || { _x getVariable ["ace_captives_isHandcuffed", false] }
+                        || { _x getVariable ["ace_captives_isSurrendering", false] }
+                    ) then {
+                        doStop _x;
+                    };
+                } forEach _alive;
+                _grp enableAttack true;
+                _grp setBehaviourStrong "AWARE";
+                _grp setCombatMode "YELLOW";
+                _grp setSpeedMode "NORMAL";
+
+                private _landVeh = !_dismount && { [_grp] call _isLandVeh };
+                private _tPos = if (_landVeh) then { [_pos, 250] call _snapRoad } else { _pos };
+                if (_reaction == "march_to_guns") then {
+                    private _wpM = _grp addWaypoint [_tPos, if (_landVeh) then { 0 } else { 25 }];
+                    _wpM setWaypointType "MOVE";
+                    _wpM setWaypointBehaviour "AWARE";
+                    _wpM setWaypointSpeed "NORMAL";
+                    _wpM setWaypointCompletionRadius (if (_landVeh) then { 25 } else { 40 });
+                    private _wpS = _grp addWaypoint [_tPos, if (_landVeh) then { 0 } else { 60 }];
+                    _wpS setWaypointType "SAD";
+                    _wpS setWaypointBehaviour "COMBAT";
+                    _wpS setWaypointSpeed "LIMITED";
+                } else {
+                    private _wpC = _grp addWaypoint [_tPos, if (_landVeh) then { 0 } else { 20 }];
+                    _wpC setWaypointType "MOVE";
+                    _wpC setWaypointBehaviour "AWARE";
+                    _wpC setWaypointSpeed "NORMAL";
+                    _wpC setWaypointCompletionRadius (if (_landVeh) then { 25 } else { 35 });
+                    private _wpH = _grp addWaypoint [_tPos, if (_landVeh) then { 0 } else { 25 }];
+                    _wpH setWaypointType "HOLD";
+                    _wpH setWaypointBehaviour "AWARE";
+                    if (!_landVeh) then {
+                        [
+                            {
+                                params ["_g", "_dest", "_seq"];
+                                isNull _g
+                                || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }
+                                || { ({ alive _x } count units _g) == 0 }
+                                || { ((leader _g) distance2D _dest) <= 90 }
+                            },
+                            {
+                                params ["_g", "_dest", "_seq"];
+                                if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
+                                if (_g getVariable ["mco_curator_locked", false]) exitWith {};
+                                if (({ alive _x } count units _g) == 0) exitWith {};
+                                private _l = leader _g;
+                                if ((vehicle _l) isNotEqualTo _l || { (behaviour _l) == "COMBAT" }) exitWith {};
+                                private _blds = (nearestObjects [_dest, ["House", "Building"], 80]) select {
+                                    damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
+                                };
+                                if !(_blds isEqualTo []) then {
+                                    [_g, _dest, 80, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
+                                    _g setBehaviour "AWARE";
+                                    _g enableAttack true;
+                                };
+                            },
+                            [_grp, _tPos, _orderSeq],
+                            420,
+                            {}
+                        ] call CBA_fnc_waitUntilAndExecute;
+                    };
+                };
+            };
+            default {
+                _reactOk = false;
+                [false, format ["unknown_reaction:%1", _reaction]] call _audit;
+            };
+        };
+        if (_reactOk) then {
+            [true, format ["local_react:%1", _reaction]] call _audit;
+        };
     };
 
     default {

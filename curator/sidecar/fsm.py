@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -128,6 +129,7 @@ class CuratorFSM:
         self._action_meta: dict[str, dict[str, Any]] = {}
         self._expired_meta: dict[str, dict[str, Any]] = {}
         self.awaiting_resync: bool = False
+        self.on_local_react_rollback: Callable[[dict[str, Any]], None] | None = None
 
     def reset(self) -> None:
         self.state = "STAGING"
@@ -160,7 +162,27 @@ class CuratorFSM:
         gid = _safe_int(act.get("group_id"), -1)
         prev_order_t: float | None = None
         prev_ordered_pos: list[float] | None = None
+        prev_order_kind = ""
         used_maneuver = False
+        local_react: dict[str, Any] | None = None
+        if act.get("kind") == "local_react":
+            local_react = {
+                "gid": gid,
+                "reaction": str(act.get("reaction", "")),
+                "battle_id": str(act.get("battle_id", "")),
+                "prev_reaction": str(act.get("prev_reaction", "")),
+                "level": str(act.get("level", "")),
+            }
+            g = self.wm.groups.get(gid)
+            if g is not None and local_react["reaction"] in ("march_to_guns", "release_and_cover"):
+                prev_order_t = g.last_order_time
+                prev_ordered_pos = list(g.last_ordered_pos) if g.last_ordered_pos else None
+                prev_order_kind = g.last_order_kind
+                g.last_order_time = now
+                g.last_order_kind = "local_react"
+                apos = act.get("pos")
+                if local_react["reaction"] == "release_and_cover" and isinstance(apos, (list, tuple)) and len(apos) >= 2:
+                    g.last_ordered_pos = [float(apos[0]), float(apos[1])]
         if act.get("kind") in ("dispatch_investigate", "task_maneuver_group", "tactical_withdraw"):
             self.maneuver_times.append(now)
             used_maneuver = True
@@ -168,7 +190,9 @@ class CuratorFSM:
             if g is not None:
                 prev_order_t = g.last_order_time
                 prev_ordered_pos = list(g.last_ordered_pos) if g.last_ordered_pos else None
+                prev_order_kind = g.last_order_kind
                 g.last_order_time = now
+                g.last_order_kind = str(act.get("kind"))
                 apos = act.get("pos")
                 updates_home = (
                     act.get("kind") == "tactical_withdraw"
@@ -182,9 +206,11 @@ class CuratorFSM:
             "gid": gid,
             "prev_order_t": prev_order_t,
             "prev_ordered_pos": prev_ordered_pos,
+            "prev_order_kind": prev_order_kind,
             "used_maneuver": used_maneuver,
             "pic_snap": pic_snap,
             "used_ambient": used_ambient,
+            "local_react": local_react,
         }
         if len(self._action_meta) > 120:
             oldest = list(self._action_meta.keys())[:-80]
@@ -245,6 +271,9 @@ class CuratorFSM:
                 g.last_order_time = prev_t
                 prev_pos = meta.get("prev_ordered_pos")
                 g.last_ordered_pos = list(prev_pos) if prev_pos else None
+                g.last_order_kind = str(meta.get("prev_order_kind", ""))
+        if meta.get("local_react") and self.on_local_react_rollback is not None:
+            self.on_local_react_rollback(meta["local_react"])
         if picture is not None and meta.get("pic_snap"):
             picture.rollback_order(meta["pic_snap"])
         if unreachable and picture is not None and gid >= 0:
@@ -316,8 +345,13 @@ class CuratorFSM:
                     transitions.append(self.enter_resync(picture))
                 return transitions
 
+        def _is_active_cue(it: CommanderIntelItem) -> bool:
+            return it.kind in ("missed_checkin", "blast", "acoustic") or (
+                it.kind == "battle" and it.battle_trend != "quiet"
+            )
+
         has_new_contact = any(it.kind == "contact" for it in new_intel)
-        has_new_cue = any(it.kind in ("missed_checkin", "blast", "acoustic") for it in new_intel)
+        has_new_cue = any(_is_active_cue(it) for it in new_intel)
         if has_new_contact:
             self.last_contact_time = now
         if has_new_cue:
@@ -352,7 +386,7 @@ class CuratorFSM:
                 return math.hypot(float(pos[0]) - self.wm.base_pos[0], float(pos[1]) - self.wm.base_pos[1]) > 500.0
 
             has_staging_cue = any(
-                it.kind in ("missed_checkin", "blast", "acoustic") and _cue_outside_base(it.reported_pos)
+                _is_active_cue(it) and _cue_outside_base(it.reported_pos)
                 for it in new_intel
             )
             if has_new_contact:
@@ -415,6 +449,13 @@ class CuratorFSM:
 
         return transitions
 
+    @staticmethod
+    def has_waking_intel(new_intel: list[CommanderIntelItem]) -> bool:
+        return any(
+            it.kind != "local_move" and not (it.kind == "battle" and it.battle_trend == "quiet")
+            for it in new_intel
+        )
+
     def should_wake_hat_a(self, new_intel: list[CommanderIntelItem], has_urgent_note: bool) -> bool:
         """Idle-skip optimization: only call Gemini Hat A when earned cues or active posture warrant it."""
         if self.state in ("STAGING", "CONCLUDED"):
@@ -422,7 +463,7 @@ class CuratorFSM:
         if has_urgent_note:
             return True
         now = self.wm.mission_time
-        if new_intel and (now - self.last_hat_a_call) >= 12.0:
+        if self.has_waking_intel(new_intel) and (now - self.last_hat_a_call) >= 12.0:
             return True
         return (
             self.state in ("ALERT_INVESTIGATING", "ACTIVE_CONTACT", "REORGANIZE", "ENDGAME_CONTEST")
@@ -627,8 +668,12 @@ class CuratorFSM:
                 return False, "relay_group_dead"
             if not self.wm.is_enemy_side(fg.side) or not self.wm.is_enemy_side(tg.side):
                 return False, "relay_invalid_side"
-            if tg.locked or tg.role in ("LOCKED", "CIVILIAN", "FRIENDLY"):
-                return False, f"relay_target_protected:{tg.role}"
+            if (
+                tg.role in ("CIVILIAN", "FRIENDLY")
+                or tg.veh_cat in ("AIR_SENSOR", "UAV_SENSOR")
+                or (tg.locked and tg.lock_class in ("explicit", "captive", "sleeper", "triggerman"))
+            ):
+                return False, f"relay_target_protected:{tg.lock_class or tg.role}"
             if not self.c2.can_receive_order(fg):
                 return False, "relay_sender_no_c2"
             ok, reason = self.c2.can_communicate(fg, tg)

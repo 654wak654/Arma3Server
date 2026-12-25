@@ -9,6 +9,7 @@ pacing_ceiling, light_sun, and fog). State here mutates strictly on:
   4. Dynamic QRF radio check-in (once on arrival/dismount if it has comms)
   5. Confirmed command orders or failed Two-Way C2 order attempts
   6. Time-based jumpiness decay computed solely from believed strength
+  7. Delivered battle-level reports and local-initiative move reports (radio/shout path only)
 """
 
 from __future__ import annotations
@@ -57,6 +58,7 @@ class BelievedGroup:
     status: str = "ACTIVE"  # ACTIVE | NO_RESPONSE | UNKNOWN
     believed_orderable: bool = False
     is_locked_or_qrf: bool = False
+    lock_class: str = ""
 
 
 @dataclass
@@ -67,6 +69,7 @@ class BelievedSite:
     terrain: str
     faction: str
     tier: str
+    site_role: str = ""
     road: str = ""
     landmarks: list[str] = field(default_factory=list)
     high_ground: dict[str, Any] | None = None
@@ -89,6 +92,9 @@ class CommanderPicture:
         self.sites: dict[str, BelievedSite] = {}
         self.groups: dict[int, BelievedGroup] = {}
         self.intel_log: list[dict[str, Any]] = []
+        self.battles: dict[str, dict[str, Any]] = {}
+        self.op_timeline: list[dict[str, Any]] = []
+        self._timeline_seen: dict[str, float] = {}
         self.qrf_waves_reported: int = 0
         self._reported_qrf_gids: set[int] = set()
 
@@ -98,8 +104,20 @@ class CommanderPicture:
         self.sites.clear()
         self.groups.clear()
         self.intel_log.clear()
+        self.battles.clear()
+        self.op_timeline.clear()
+        self._timeline_seen.clear()
         self.qrf_waves_reported = 0
         self._reported_qrf_gids.clear()
+
+    def _record_timeline(self, now: float, key: str, text: str, dedup_s: float = 180.0) -> None:
+        prev_t = self._timeline_seen.get(key)
+        if prev_t is not None and (now - prev_t) < dedup_s:
+            return
+        self._timeline_seen[key] = now
+        self.op_timeline.append({"t": now, "key": key, "text": text})
+        if len(self.op_timeline) > 12:
+            self.op_timeline = self.op_timeline[-12:]
 
     def _summarize_site_assets(self, wm: WorldModel, sx: float, sy: float) -> list[str]:
         if not wm.assets:
@@ -122,14 +140,79 @@ class CommanderPicture:
             vcat = wm.catalog.vehicle_category(cls_name)
             if vcat in ("UNARMED_CIV", ""):
                 continue
+            tr = wm.catalog.vehicle_trait(cls_name)
+            if vcat == "STATIC_AA" or (vcat == "STATIC_MG" and tr.get("aa")):
+                vcat = "AA_GUN"
             if crew_cnt == 0:
-                lbl = f"empty {vcat}"
-            elif vcat in ("STATIC_MORTAR", "STATIC_AA", "STATIC_MG", "ARMORED_LR", "ARMED_TECH"):
+                if vcat == "ARMORED_LR" and ("_hq" in cl or "command" in cl):
+                    lbl = "empty COMMAND_VEH"
+                else:
+                    lbl = f"empty {vcat}"
+            elif vcat in ("STATIC_MORTAR", "AA_GUN", "STATIC_MG", "ARMORED_LR", "ARMED_TECH"):
                 lbl = vcat
             else:
                 continue
             counts[lbl] = counts.get(lbl, 0) + 1
         return [f"{n}x {lbl}" for lbl, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:4]]
+
+    @staticmethod
+    def _classify_site_role(wm: WorldModel, gids: list[int], site_id: str, site_assets: list[str]) -> str:
+        """Infer own-side baseline strategic role strictly from baseline OOB & static assets."""
+        members = [wm.groups[gid] for gid in gids if gid in wm.groups]
+        has_hvt = any(m.lock_class == "hvt" or m.lock_reason == "hvt" for m in members)
+        has_air = any("AIR_SENSOR" in a for a in site_assets)
+        has_mortar = any(m.veh_cat == "STATIC_MORTAR" for m in members)
+        has_aa = any(
+            m.veh_cat == "STATIC_AA" or bool(wm.catalog.vehicle_trait(m.veh_cls).get("aa"))
+            for m in members
+        ) or any("AA_GUN" in a for a in site_assets)
+        has_core_gar = any(m.lock_class in ("garrison", "core", "hvt") for m in members)
+        is_obj_site = any(o.site_id == site_id for o in wm.objectives.values())
+        has_stationary_asset = any(
+            any(tok in a for tok in ("COMMAND_VEH", "empty ARMORED_LR", "empty AIR_SENSOR", "AA_GUN"))
+            for a in site_assets
+        )
+        if has_hvt and has_air:
+            return "hq_airbase"
+        if has_hvt:
+            return "command_hq"
+        if has_air:
+            return "airfield_hub"
+        if has_mortar:
+            return "fire_support_base"
+        if is_obj_site or has_core_gar or has_aa or has_stationary_asset:
+            return "fortified_post"
+        mob_eff = sum(m.start_count for m in members if not m.locked and m.role in ("MOBILE_RESERVE", "SCREEN_PATROL"))
+        has_mob_veh = any(
+            not m.locked and m.veh_cat in ("ARMORED_LR", "ARMED_TECH", "TRANSPORT")
+            for m in members
+        )
+        if mob_eff >= 6 or (mob_eff >= 4 and has_mob_veh):
+            return "mobile_reserve"
+        return "outpost"
+
+    def _disambiguate_site_names(self) -> None:
+        by_name: dict[str, list[BelievedSite]] = {}
+        for bs in self.sites.values():
+            by_name.setdefault(bs.name, []).append(bs)
+        for base_name, group in by_name.items():
+            if len(group) < 2:
+                continue
+            cx = sum(s.pos[0] for s in group) / len(group)
+            cy = sum(s.pos[1] for s in group) / len(group)
+            proposed: dict[str, str] = {}
+            counts: dict[str, int] = {}
+            for s in group:
+                brg = bearing_str(s.pos[0] - cx, s.pos[1] - cy)
+                cand = f"{base_name} ({brg})"
+                proposed[s.site_id] = cand
+                counts[cand] = counts.get(cand, 0) + 1
+            for s in group:
+                cand = proposed[s.site_id]
+                if counts[cand] > 1:
+                    s.name = f"{base_name} ({s.pos[0] // 100:03d}-{s.pos[1] // 100:03d})"
+                else:
+                    s.name = cand
 
     def sync_from_scan(self, wm: WorldModel, c2: C2Engine, is_resync: bool = False) -> None:
         """Initialize HQ's baseline OOB from scan_done (never leaks silent wipes on resync)."""
@@ -141,6 +224,9 @@ class CommanderPicture:
             self.sites.clear()
             self.groups.clear()
             self.intel_log.clear()
+            self.battles.clear()
+            self.op_timeline.clear()
+            self._timeline_seen.clear()
             self.qrf_waves_reported = 0
             self._reported_qrf_gids.clear()
 
@@ -207,6 +293,7 @@ class CommanderPicture:
                 status=status,
                 believed_orderable=has_comms and (g.radio_tier in ("SR", "LR")),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
+                lock_class=g.lock_class,
             )
 
         for sid, sc in wm.sites.items():
@@ -226,6 +313,7 @@ class CommanderPicture:
                 if gid in wm.groups
             )
             site_assets = [] if (is_resync and not site_has_comms) else self._summarize_site_assets(wm, sc.pos[0], sc.pos[1])
+            s_role = self._classify_site_role(wm, sc.gids, sid, site_assets)
             bs = BelievedSite(
                 site_id=sid,
                 name=sc.name,
@@ -233,6 +321,7 @@ class CommanderPicture:
                 terrain=lc,
                 faction=sc.faction,
                 tier=sc.tier,
+                site_role=s_role,
                 road=rd,
                 landmarks=lms,
                 high_ground=hg,
@@ -247,6 +336,8 @@ class CommanderPicture:
             )
             self._recompute_site(bs)
             self.sites[sid] = bs
+        if not is_resync:
+            self._disambiguate_site_names()
 
     def _ensure_site(self, wm: WorldModel, sid: str, now: float) -> BelievedSite | None:
         """Lazily create a BelievedSite for a post-scan site once its units genuinely check in."""
@@ -321,7 +412,12 @@ class CommanderPicture:
                 status="ACTIVE",
                 believed_orderable=g.radio_tier in ("SR", "LR"),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
+                lock_class=g.lock_class,
             )
+            if g.origin == "mission":
+                place = wm.atlas.describe_pos(g.pos[0], g.pos[1]) if wm.atlas else g.site_id
+                v_lbl = g.veh_cat or "infantry"
+                self._record_timeline(now, f"qrf:{g.gid}", f"Reinforcement G{g.gid} ({v_lbl}, {g.combat_effective}) checked in near {place}", dedup_s=60.0)
             bs = self._ensure_site(wm, g.site_id, now)
             if bs is not None:
                 sc = wm.sites.get(g.site_id)
@@ -383,6 +479,9 @@ class CommanderPicture:
                 bg.last_report_t = now
                 bg.status = "ACTIVE"
                 bg.believed_orderable = bg.radio in ("SR", "LR")
+                if item.kind == "local_move" and item.reported_pos:
+                    bg.ordered_pos = [round(item.reported_pos[0]), round(item.reported_pos[1])]
+                    bg.last_order_time = now
                 if bg.site_id in self.sites:
                     bs = self.sites[bg.site_id]
                     if bs.checkin_status == "MISSED":
@@ -390,16 +489,52 @@ class CommanderPicture:
                     bs.last_report_t = now
                     self._recompute_site(bs)
 
+        src_bs = self.sites.get(item.source_site)
+        src_lbl = src_bs.name if src_bs is not None else (item.source_site or "sector")
         if item.kind == "contact":
             self._raise_site_jumpiness(item.source_site, "COMBAT_ALERT", now)
+            self._record_timeline(now, f"contact:{item.source_site}", f"{src_lbl}: confirmed enemy contact (G{item.source_gid})", dedup_s=240.0)
         elif item.kind == "blast":
             if item.reported_pos:
                 self._raise_nearby_jumpiness(item.reported_pos, item.faction, 2200.0, "JUMPY", now)
             self._raise_site_jumpiness(item.source_site, "JUMPY", now)
+            self._record_timeline(now, f"blast:{item.source_site}", f"{src_lbl}: explosion/smoke reported", dedup_s=180.0)
         elif item.kind == "acoustic":
             self._raise_site_jumpiness(item.source_site, "JUMPY", now)
+        elif item.kind == "battle" and item.battle_id:
+            if item.reported_pos and item.battle_trend != "quiet":
+                self._raise_nearby_jumpiness(item.reported_pos, item.faction, 1500.0, "JUMPY", now)
+            prev = self.battles.get(item.battle_id)
+            heard_by = sorted({*(prev["heard_by"] if prev else []), item.source_gid})
+            near = ""
+            if self.atlas is not None and item.reported_pos:
+                near = self.atlas.describe_pos(float(item.reported_pos[0]), float(item.reported_pos[1]))
+            if item.battle_trend != "quiet":
+                b_lbl = near or src_lbl
+                if prev is None or item.battle_state in ("shaken", "broken", "overrun", "retreating") or item.battle_intensity == "heavy":
+                    self._record_timeline(
+                        now,
+                        f"battle:{item.battle_id}:{item.battle_state}:{item.battle_intensity}",
+                        f"{b_lbl}: {item.battle_intensity} firefight ({item.battle_state})",
+                        dedup_s=180.0,
+                    )
+            self.battles[item.battle_id] = {
+                "battle_id": item.battle_id,
+                "intel_id": item.intel_id,
+                "faction": item.faction,
+                "near": near,
+                "pos": list(item.reported_pos) if item.reported_pos else None,
+                "err_m": item.uncertainty_m,
+                "intensity": item.battle_intensity,
+                "trend": item.battle_trend,
+                "defender_state": item.battle_state,
+                "reported_duration_s": item.battle_duration_s,
+                "t": now,
+                "heard_by": heard_by,
+            }
         elif item.kind == "missed_checkin" and item.reported_pos:
             self._raise_nearby_jumpiness(item.reported_pos, item.faction, 2000.0, "JUMPY", now)
+            self._record_timeline(now, f"dark:{item.source_site}", f"{src_lbl}: went dark (missed radio check-in)", dedup_s=300.0)
 
     def apply_checkin_update(self, upd: dict[str, Any], wm: WorldModel | None = None) -> None:
         """Update HQ belief from a scheduled site radio check-in (OK or MISSED)."""
@@ -442,6 +577,7 @@ class CommanderPicture:
                         status="ACTIVE",
                         believed_orderable=str(r.get("radio") or wg.radio_tier) in ("SR", "LR"),
                         is_locked_or_qrf=str(r.get("role") or wg.role) in ("LOCKED", "SCRIPTED_QRF"),
+                        lock_class=wg.lock_class,
                     )
                 if rgid not in bs.gids and rgid in self.groups:
                     bs.gids.append(rgid)
@@ -591,9 +727,80 @@ class CommanderPicture:
 
     def to_hat_a_sections(self, now: float, light_sun: float = 1.0) -> dict[str, Any]:
         """Serialize strictly Fog-of-War sections for Hat A's Gemini prompt."""
+        # Reserve intel window for threat/sitrep reports; cap local_move items at 2 so they never crowd out contacts/battles
+        non_lmv = [(i, it) for i, it in enumerate(self.intel_log) if it["kind"] != "local_move"][-8:]
+        lmv = [(i, it) for i, it in enumerate(self.intel_log) if it["kind"] == "local_move"][-2:]
+        picked_intel = [it for _, it in sorted(non_lmv + lmv, key=lambda x: x[0])][-10:]
+        recent_intel: list[dict[str, Any]] = [
+            {
+                "id": it["id"],
+                "age_s": int(max(0.0, now - it["t"])),
+                "kind": it["kind"],
+                "src_gid": it["src_gid"],
+                "pos": it["pos"],
+                "err_m": it["err_m"],
+                "report": it["report"],
+            }
+            for it in picked_intel
+        ]
+        battles_view: list[dict[str, Any]] = []
+        for bt in sorted(self.battles.values(), key=lambda x: (-x["t"], x["battle_id"])):
+            if (now - bt["t"]) > 600.0:
+                continue
+            battles_view.append({
+                "battle_id": bt["battle_id"],
+                "intel_id": bt["intel_id"],
+                "faction": bt.get("faction", ""),
+                "near": bt["near"],
+                "pos": bt["pos"],
+                "err_m": bt["err_m"],
+                "intensity": bt["intensity"],
+                "trend": bt["trend"],
+                "defender_state": bt["defender_state"],
+                "reported_duration_s": bt["reported_duration_s"],
+                "age_s": int(max(0.0, now - bt["t"])),
+                "heard_by": list(bt["heard_by"]),
+            })
+            if len(battles_view) >= 4:
+                break
+
+        # Two-tier sites: full detail near intel/battles, alarmed, or hosting an orderable group; else stub/omit
+        focus_pts: list[list[float]] = [
+            [float(it["pos"][0]), float(it["pos"][1])]
+            for it in recent_intel
+            if isinstance(it.get("pos"), list) and len(it["pos"]) >= 2
+        ]
+        focus_pts += [[float(b["pos"][0]), float(b["pos"][1])] for b in battles_view if isinstance(b.get("pos"), list) and len(b["pos"]) >= 2]
+        orderable_sites = {
+            bg.site_id
+            for bg in self.groups.values()
+            if bg.believed_orderable and bg.believed_eff > 0 and bg.status != "NO_RESPONSE" and not bg.is_locked_or_qrf
+        }
         all_sites = sorted(self.sites.values(), key=lambda x: x.site_id)
         sites_view = []
         for bs in all_sites:
+            detailed = (
+                bs.site_id in orderable_sites
+                or bs.checkin_status == "MISSED"
+                or bs.jumpiness == "COMBAT_ALERT"
+                or bs.cohesion in ("SHAKEN", "BROKEN", "DARK")
+                or any(math.hypot(p[0] - bs.pos[0], p[1] - bs.pos[1]) <= 700.0 for p in focus_pts)
+            )
+            if not detailed:
+                if bs.checkin_status == "NO_RADIO" and bs.jumpiness in ("COMPLACENT", "WARY"):
+                    continue
+                stub: dict[str, Any] = {
+                    "site_id": bs.site_id,
+                    "name": bs.name,
+                    "pos": list(bs.pos),
+                    "believed_strength": f"{bs.believed_strength}/{bs.start_strength}",
+                    "checkin": bs.checkin_status,
+                    "jumpiness": bs.jumpiness,
+                }
+                if bs.site_role:
+                    stub["site_role"] = bs.site_role
+                sites_view.append(stub)
+                continue
             # Nearest 3 sites (within 4km) with bearing, terrain LOS, and road distance if linked
             nbrs = []
             for ob in all_sites:
@@ -604,7 +811,7 @@ class CommanderPicture:
                     nbrs.append((d, ob))
             nbrs.sort(key=lambda x: x[0])
             nbr_rows = []
-            for d, ob in nbrs[:3]:
+            for d, ob in nbrs[: (3 if bs.site_id in orderable_sites else 2)]:
                 entry: dict[str, Any] = {
                     "site_id": ob.site_id,
                     "dist_m": round(d),
@@ -620,6 +827,24 @@ class CommanderPicture:
                             entry["bridge"] = True
                 nbr_rows.append(entry)
 
+            gar_eff = 0
+            mob_eff = 0
+            relay_garrisons: list[int] = []
+            for gid in bs.gids:
+                bg = self.groups.get(gid)
+                if bg is None or bg.believed_eff <= 0 or bg.status == "NO_RESPONSE":
+                    continue
+                if bg.role in ("LOCKED", "FIRE_SUPPORT"):
+                    gar_eff += bg.believed_eff
+                    if (
+                        bg.role == "LOCKED"
+                        and bg.believed_orderable
+                        and bg.lock_class not in ("explicit", "captive", "sleeper", "triggerman")
+                        and bg.veh not in ("AIR_SENSOR", "UAV_SENSOR")
+                    ):
+                        relay_garrisons.append(bg.gid)
+                elif not bg.is_locked_or_qrf:
+                    mob_eff += bg.believed_eff
             s_obj: dict[str, Any] = {
                 "site_id": bs.site_id,
                 "name": bs.name,
@@ -633,6 +858,13 @@ class CommanderPicture:
                 "jumpiness": bs.jumpiness,
                 "cohesion": bs.cohesion,
             }
+            if bs.site_role:
+                s_obj["site_role"] = bs.site_role
+            if gar_eff > 0 or mob_eff > 0:
+                s_obj["garrison_eff"] = gar_eff
+                s_obj["mobile_eff"] = mob_eff
+            if relay_garrisons:
+                s_obj["garrison_gids"] = sorted(relay_garrisons)[:6]
             if bs.road:
                 s_obj["road"] = bs.road
             if bs.landmarks:
@@ -645,24 +877,18 @@ class CommanderPicture:
                 s_obj["neighbors"] = nbr_rows
             sites_view.append(s_obj)
 
-        recent_intel: list[dict[str, Any]] = [
-            {
-                "id": it["id"],
-                "age_s": int(max(0.0, now - it["t"])),
-                "kind": it["kind"],
-                "src_gid": it["src_gid"],
-                "pos": it["pos"],
-                "err_m": it["err_m"],
-                "report": it["report"],
-            }
-            for it in self.intel_log[-10:]
-        ]
         latest_intel_pos: list[float] | None = None
         for it in reversed(recent_intel):
             pos_val = it.get("pos")
             if it.get("kind") == "contact" and isinstance(pos_val, list) and len(pos_val) >= 2:
                 latest_intel_pos = [float(pos_val[0]), float(pos_val[1])]
                 break
+        if latest_intel_pos is None:
+            for it in reversed(recent_intel):
+                pos_val = it.get("pos")
+                if it.get("kind") != "local_move" and isinstance(pos_val, list) and len(pos_val) >= 2:
+                    latest_intel_pos = [float(pos_val[0]), float(pos_val[1])]
+                    break
         if latest_intel_pos is None:
             for it in reversed(recent_intel):
                 pos_val = it.get("pos")
@@ -765,11 +991,43 @@ class CommanderPicture:
         if latest_intel_pos is not None:
             maneuverable.sort(key=lambda g: (g["to_intel"]["dist_m"] if "to_intel" in g else 1_000_000, g["gid"]))
 
+        fac_totals: dict[str, tuple[int, str]] = {}
+        for bs in all_sites:
+            prev_s, prev_t = fac_totals.get(bs.faction, (0, bs.tier))
+            fac_totals[bs.faction] = (prev_s + bs.start_strength, prev_t)
+        fac_labels: list[str] = []
+        for fac, (_, tier) in sorted(fac_totals.items(), key=lambda kv: (-kv[1][0], kv[0])):
+            info = self.catalog.factions.get(fac) if self.catalog is not None else None
+            fname = str(info["name"]) if (isinstance(info, dict) and info.get("name")) else fac
+            fac_labels.append(f"{fname} ({fac}, {tier})")
+        tot_start = sum(bs.start_strength for bs in all_sites)
+        tot_cur = sum(bs.believed_strength for bs in all_sites)
+        key_roles = ("hq_airbase", "command_hq", "airfield_hub", "fire_support_base", "fortified_post", "mobile_reserve")
+        key_sites = [
+            f"{bs.site_id} {bs.name} [{bs.site_role}] ({bs.believed_strength}/{bs.start_strength}, {bs.cohesion})"
+            for bs in sorted(all_sites, key=lambda s: (-s.start_strength, s.site_id))
+            if bs.site_role in key_roles
+        ][:8]
+        commander_brief: dict[str, Any] = {
+            "factions": fac_labels,
+            "believed_force": f"{tot_cur}/{tot_start} ({round(self.believed_loss_ratio() * 100)}% lost)",
+            "sites_alerted": sum(1 for bs in all_sites if bs.jumpiness in ("JUMPY", "COMBAT_ALERT")),
+            "sites_dark": sum(1 for bs in all_sites if bs.checkin_status == "MISSED"),
+            "key_sites": key_sites,
+        }
+        timeline_view = [
+            f"{max(0, round((now - float(ev['t'])) / 60.0))}m ago: {ev['text']}"
+            for ev in self.op_timeline[-8:]
+        ]
+
         return {
+            "commander_brief": commander_brief,
+            "op_timeline": timeline_view,
             "sites": sites_view,
             "available_groups": maneuverable[:25],
             "fire_support": fire_support[:12],
             "fog_of_war_intel": recent_intel,
+            "battles": battles_view,
             "qrf_waves_reported": self.qrf_waves_reported,
         }
 

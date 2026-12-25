@@ -81,6 +81,7 @@ MCO_CURATOR_SliceBDefaults = createHashMapFromArray [
     ["cap", 0],
     ["b", "AWARE"],
     ["lk", false],
+    ["lkr", ""],
     ["lt", ""],
     ["ut", ""],
     ["vc", ""],

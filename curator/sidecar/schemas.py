@@ -191,5 +191,6 @@ class PipelineStepResult(TypedDict):
     new_intel: list[Any]
     transitions: list[str]
     stand_downs: list[dict[str, Any]]
+    local_reacts: list[dict[str, Any]]
     wake_a: bool
     wake_b: bool

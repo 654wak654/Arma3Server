@@ -11,7 +11,7 @@ import collections
 import math
 import random
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from atlas import bearing_str
 from world_model import (
@@ -24,6 +24,9 @@ from world_model import (
     is_looter_faction,
     perception_seen_age,
 )
+
+if TYPE_CHECKING:
+    from battlefield import Battlefield
 
 RELAY_DELAYS = {
     "LOW": (30.0, 75.0),
@@ -50,9 +53,10 @@ class PendingRelay:
     raw_pos: list[float]
     engine_error: float
     target_count_true: int
-    kind: str  # "visual_contact" | "blast_observed" | "acoustic_fire"
+    kind: str  # "visual_contact" | "blast_observed" | "acoustic_fire" | "battle" | "local_move"
     origin: str = "mission"
     observed_vehs: list[str] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
     cancelled: bool = False
     delivered: bool = False
 
@@ -61,7 +65,7 @@ class PendingRelay:
 class CommanderIntelItem:
     intel_id: str
     t: float
-    kind: str  # "contact" | "missed_checkin" | "blast" | "acoustic"
+    kind: str  # "contact" | "missed_checkin" | "blast" | "acoustic" | "battle" | "local_move"
     source_gid: int
     source_site: str
     faction: str
@@ -81,6 +85,11 @@ class CommanderIntelItem:
     sender_veh_mob: bool | None = None
     sender_veh_gun: bool | None = None
     sender_mortar_ammo: int | None = None
+    battle_id: str = ""
+    battle_trend: str = ""
+    battle_state: str = ""
+    battle_intensity: str = ""
+    battle_duration_s: int = 0
 
 
 class C2Engine:
@@ -102,6 +111,8 @@ class C2Engine:
         self._reach_cache_key: tuple[int, float, float] = (-1, -1.0, -1.0)
         self.last_step_logs: list[dict[str, Any]] = []
         self.last_checkin_updates: list[dict[str, Any]] = []
+        self.battlefield: Battlefield | None = None
+        self._battle_report_state: dict[str, tuple[tuple[str, str, str], float]] = {}
 
     def reset(self, seed: int | None = None) -> None:
         if seed is not None:
@@ -120,6 +131,7 @@ class C2Engine:
         self._reach_cache_key = (-1, -1.0, -1.0)
         self.last_step_logs.clear()
         self.last_checkin_updates.clear()
+        self._battle_report_state.clear()
         self._seq = 0
 
     def _next_id(self, prefix: str) -> str:
@@ -300,6 +312,9 @@ class C2Engine:
             if not binfo["processed"] and (now - binfo["t"]) >= 3.0:
                 self._process_blast(bid, binfo, now)
 
+        # 1b. Battle-level reports from radio-capable listeners (one per battle phase, never per shot)
+        self._process_battle_reports(now)
+
         # 2. Advance pending relay timers (cancel if observer died or lost comms!)
         for _rid, rel in list(self.pending_relays.items()):
             if rel.cancelled or rel.delivered:
@@ -336,7 +351,14 @@ class C2Engine:
                     self._raise_site_jumpiness(grp.site_id, "COMBAT_ALERT")
                 elif rel.kind.startswith("blast_"):
                     self._raise_nearby_jumpiness(rel.raw_pos, rel.faction, 2200.0, "JUMPY")
-                else:
+                elif rel.kind == "battle":
+                    bid_r = str(rel.meta.get("battle_id", ""))
+                    r_key = rel.meta.get("state_key")
+                    if bid_r and isinstance(r_key, tuple) and len(r_key) == 3:
+                        self._battle_report_state[bid_r] = (r_key, now)
+                    if rel.meta.get("trend") != "quiet":
+                        self._raise_nearby_jumpiness(rel.raw_pos, rel.faction, 1500.0, "JUMPY")
+                elif rel.kind != "local_move":
                     self._raise_site_jumpiness(grp.site_id, "JUMPY")
 
         # 3. Advance randomly phased site check-in clocks (in World Model, independent of FSM!)
@@ -587,6 +609,10 @@ class C2Engine:
         spos = [float(v) for v in sdata.get("pos", [0, 0, 0])]
         if len(spos) < 2:
             return
+        if self.battlefield is not None:
+            near_b = self.battlefield._nearest_battle(spos, 350.0)
+            if near_b is not None and (near_b.ever_sustained or bool(near_b.blasts)):
+                return
         sup = bool(sdata.get("sup", False))
         heavy = bool(sdata.get("heavy", False))
         loud = "h" if heavy else ("s" if sup else "l")
@@ -642,7 +668,113 @@ class C2Engine:
             "pos": [round(spos[0]), round(spos[1])],
         })
 
+    def _process_battle_reports(self, now: float) -> None:
+        """Radio-capable groups that hear/see a sustained battle report it to HQ once per coarse phase change."""
+        bf = self.battlefield
+        if bf is None:
+            return
+        intensity_rank = {"light": 0, "moderate": 1, "heavy": 2}
+        for b in bf.active_battles(now, max_idle=150.0):
+            if not b.ever_sustained and not b.blasts:
+                continue
+            state = bf.defender_state(b, now)
+            trend = b.trend(now)
+            if trend == "quiet" and (now - b.last_loud_t) < 120.0:
+                trend = "fading"
+            intensity = b.intensity(now)
+            last = self._battle_report_state.get(b.battle_id)
+            if last is not None:
+                # Hysteresis: report only on defender-state change, intensity escalation, or the fight going quiet
+                l_state, l_quiet, l_int = last[0]
+                quiet_flip = (trend == "quiet") != (l_quiet == "quiet")
+                changed = (
+                    state != l_state
+                    or quiet_flip
+                    or intensity_rank.get(intensity, 0) > intensity_rank.get(l_int, 0)
+                )
+                min_gap = 60.0 if (quiet_flip and trend == "quiet") else 120.0
+                if not changed or (now - last[1]) < min_gap:
+                    continue
+            elif trend == "quiet":
+                continue
+            key = (state, "quiet" if trend == "quiet" else "active", intensity)
+            if any(
+                r.kind == "battle" and not r.delivered and not r.cancelled and r.meta.get("battle_id") == b.battle_id
+                for r in self.pending_relays.values()
+            ):
+                continue
+            best: tuple[int, float, GroupState] | None = None
+            for gid, aw in bf.awareness.items():
+                if aw.battle_id != b.battle_id or aw.level < 1:
+                    continue
+                g = self.wm.groups.get(gid)
+                if g is None or g.combat_effective <= 0 or not self.group_can_reach_command(g):
+                    continue
+                if best is None or (aw.level, -aw.dist) > (best[0], -best[1]):
+                    best = (aw.level, aw.dist, g)
+            if best is None:
+                continue
+            _, dist, g = best
+            lo, hi = RELAY_DELAYS.get(g.tier, (12.0, 30.0))
+            delay = self.rng.uniform(lo, hi)
+            rid = self._next_id("btl")
+            self.pending_relays[rid] = PendingRelay(
+                relay_id=rid,
+                from_gid=g.gid,
+                faction=g.faction,
+                tier=g.tier,
+                deliver_at=now + delay,
+                raw_pos=[b.pos[0], b.pos[1], b.pos[2]],
+                engine_error=max(80.0, dist * 0.15),
+                target_count_true=b.attacker_count(now),
+                kind="battle",
+                origin=g.origin,
+                meta={
+                    "battle_id": b.battle_id,
+                    "state_key": key,
+                    "trend": trend,
+                    "state": state,
+                    "intensity": intensity,
+                    "duration_s": int(b.duration(now)),
+                    "cues": b.cues(now),
+                },
+            )
+            self.last_step_logs.append({
+                "t": now,
+                "cat": "RELAY",
+                "text": f"G{g.gid} ({g.faction}, {g.radio_tier}/{g.tier}) reporting battle {b.battle_id} ({intensity}, {trend}, defenders {state}) — ETA {int(delay)}s",
+                "pos": [round(b.pos[0]), round(b.pos[1])],
+            })
+
+    def note_local_move(self, g: GroupState, reaction: str, target: list[Any], battle_id: str) -> None:
+        """A unit moving on its own initiative reports it to HQ only if it (or a shout-range peer) has a radio path."""
+        if g.combat_effective <= 0 or not self.group_can_reach_command(g):
+            return
+        now = self.wm.mission_time
+        lo, hi = RELAY_DELAYS.get(g.tier, (12.0, 30.0))
+        rid = self._next_id("lmv")
+        self.pending_relays[rid] = PendingRelay(
+            relay_id=rid,
+            from_gid=g.gid,
+            faction=g.faction,
+            tier=g.tier,
+            deliver_at=now + self.rng.uniform(lo, hi),
+            raw_pos=[float(target[0]), float(target[1]), 0.0],
+            engine_error=0.0,
+            target_count_true=0,
+            kind="local_move",
+            origin=g.origin,
+            meta={"reaction": reaction, "battle_id": battle_id},
+        )
+
+    def cancel_local_move(self, gid: int) -> None:
+        for rel in self.pending_relays.values():
+            if rel.kind == "local_move" and rel.from_gid == gid and not rel.delivered:
+                rel.cancelled = True
+
     def _materialize_intel(self, rel: PendingRelay, grp: GroupState, now: float) -> CommanderIntelItem:
+        if rel.kind == "local_move":
+            return self._materialize_local_move(rel, grp, now)
         nlo, nhi = NOISE_RADIUS_M.get(rel.tier, (100.0, 150.0))
         noise_r = self.rng.uniform(nlo, nhi) + rel.engine_error
         ang = self.rng.uniform(0.0, math.tau)
@@ -679,6 +811,24 @@ class C2Engine:
             distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Explosion/smoke ({how}) ~{dist}m {brg} near {place}."
             truth = f"Blast at {int(rel.raw_pos[0])},{int(rel.raw_pos[1])} detected by G{grp.gid} via {how}."
             kind = "blast"
+        elif rel.kind == "battle":
+            m = rel.meta
+            trend_txt = {"rising": "intensifying", "steady": "ongoing", "fading": "dying down", "quiet": "gone quiet"}.get(str(m.get("trend")), "ongoing")
+            state_txt = {
+                "holding": "our people are holding",
+                "shaken": "our people are taking losses",
+                "broken": "our side is badly mauled",
+                "overrun": "no friendly fire heard anymore",
+                "retreating": "our people are falling back",
+            }.get(str(m.get("state")), "no friendly position there")
+            if rel.tier == "LOW":
+                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: 'Big shooting ~{dist}m {brg} toward {place}, {trend_txt}! {state_txt.capitalize()}!'"
+            else:
+                dur_min = max(1, round(int(m.get("duration_s", 0)) / 60.0))
+                cues = ", ".join(m.get("cues") or []) or "gunfire"
+                distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: {str(m.get('intensity', 'light')).capitalize()} firefight ~{dist}m {brg} near {place} for ~{dur_min} min ({cues}), {trend_txt}; {state_txt}."
+            truth = f"Battle {m.get('battle_id')} at {int(rel.raw_pos[0])},{int(rel.raw_pos[1])} heard by G{grp.gid} ({m.get('intensity')}, {m.get('trend')}, defenders {m.get('state')})."
+            kind = "battle"
         else:
             distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Heard gunfire ~{dist}m {brg} toward {place}, no visual."
             truth = f"Player gunfire at {int(rel.raw_pos[0])},{int(rel.raw_pos[1])} heard by G{grp.gid}."
@@ -702,6 +852,44 @@ class C2Engine:
             sender_radio=grp.radio_tier,
             sender_tactic=grp.lambs_tactic or grp.lambs_task or grp.behaviour,
             sender_role=grp.role,
+            sender_veh_cls=grp.veh_cls,
+            sender_at=grp.has_at,
+            sender_veh_mob=grp.veh_can_move,
+            sender_veh_gun=grp.veh_can_fire,
+            sender_mortar_ammo=grp.mortar_ammo,
+            battle_id=str(rel.meta.get("battle_id", "")) if kind == "battle" else "",
+            battle_trend=str(rel.meta.get("trend", "")) if kind == "battle" else "",
+            battle_state=str(rel.meta.get("state", "")) if kind == "battle" else "",
+            battle_intensity=str(rel.meta.get("intensity", "")) if kind == "battle" else "",
+            battle_duration_s=int(rel.meta.get("duration_s", 0)) if kind == "battle" else 0,
+        )
+
+    def _materialize_local_move(self, rel: PendingRelay, grp: GroupState, now: float) -> CommanderIntelItem:
+        reaction = str(rel.meta.get("reaction", ""))
+        tx, ty = rel.raw_pos[0], rel.raw_pos[1]
+        place = self.wm.atlas.describe_pos(tx, ty) if self.wm.atlas else f"[{int(tx)},{int(ty)}]"
+        if reaction == "release_and_cover":
+            distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Leaving our post on our own to cover {place} — heavy fighting there."
+        else:
+            distorted = f"[{grp.radio_tier}/{rel.tier} G{grp.gid}]: Moving toward the fighting near {place} on our own."
+        return CommanderIntelItem(
+            intel_id=rel.relay_id,
+            t=now,
+            kind="local_move",
+            source_gid=grp.gid,
+            source_site=grp.site_id,
+            faction=rel.faction,
+            tier=rel.tier,
+            reported_pos=[round(tx), round(ty)],
+            uncertainty_m=50.0,
+            distorted_text=distorted,
+            ground_truth_text=f"G{grp.gid} local initiative {reaction} toward {int(tx)},{int(ty)} (battle {rel.meta.get('battle_id', '')}).",
+            origin=rel.origin,
+            sender_eff=grp.combat_effective,
+            sender_pos=[round(grp.pos[0]), round(grp.pos[1])],
+            sender_radio=grp.radio_tier,
+            sender_tactic=f"local_{reaction}",
+            sender_role="MOBILE_RESERVE" if reaction == "release_and_cover" else grp.role,
             sender_veh_cls=grp.veh_cls,
             sender_at=grp.has_at,
             sender_veh_mob=grp.veh_can_move,

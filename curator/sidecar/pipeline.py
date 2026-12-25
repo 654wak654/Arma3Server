@@ -9,6 +9,7 @@ from dataclasses import asdict
 from typing import Any
 
 from atlas import IslandAtlas, ModpackCatalog
+from battlefield import Battlefield, LocalReactionScheduler
 from c2_engine import C2Engine
 from commander_picture import CommanderPicture
 from fsm import CuratorFSM, ProposalRecord
@@ -53,9 +54,13 @@ class CuratorPipeline:
         self.wm = WorldModel(catalog, seed=seed)
         self.wm.atlas = IslandAtlas.load("Altis")
         self.c2 = C2Engine(self.wm, seed=seed + 100)
+        self.battlefield = Battlefield(self.wm)
+        self.c2.battlefield = self.battlefield
+        self.reactions = LocalReactionScheduler(self.wm, self.battlefield)
         self.picture = CommanderPicture()
         self.fsm = CuratorFSM(self.wm, self.c2)
         self.fsm.mode = mode
+        self.fsm.on_local_react_rollback = self._on_local_react_rollback
         self.event_log: collections.deque[EventLogEntry] = collections.deque(maxlen=150)
         self.last_hat_a_digest: str = ""
         self.last_hat_a_digest_t: float = -999.0
@@ -67,6 +72,8 @@ class CuratorPipeline:
         self.seed = s
         self.wm.reset_for_op(seed=s, epoch=epoch)
         self.c2.reset(seed=s + 100)
+        self.battlefield.reset()
+        self.reactions.reset()
         self.picture.reset(world=world)
         self.fsm.reset()
         self.event_log.clear()
@@ -75,6 +82,15 @@ class CuratorPipeline:
         self._last_enemy_shot_log.clear()
         self._last_player_shot_log.clear()
         return s
+
+    def _on_local_react_rollback(self, info: dict[str, Any]) -> None:
+        self.reactions.rollback(info)
+        gid = int(info.get("gid", -1))
+        if gid >= 0:
+            self.c2.cancel_local_move(gid)
+
+    def battlefield_summary(self) -> dict[str, Any]:
+        return {**self.battlefield.summary(), "local_reacts": dict(sorted(self.reactions.stats.items()))}
 
     def sync_epoch_for_packet(
         self,
@@ -275,7 +291,7 @@ class CuratorPipeline:
             "fsm_state": payload.get("fsm_state"),
             "pacing_ceiling": payload.get("pacing_ceiling"),
             "sites": [
-                {k: v for k, v in s.items() if k != "report_age_s"}
+                [s.get("site_id"), s.get("believed_strength"), s.get("checkin"), s.get("jumpiness")]
                 for s in payload.get("sites", [])
             ],
             "available_groups": [
@@ -284,6 +300,12 @@ class CuratorPipeline:
             ],
             "fire_support": payload.get("fire_support", []),
             "intel_ids": [it.get("id") for it in payload.get("fog_of_war_intel", [])],
+            "timeline_len": len(payload.get("op_timeline", [])),
+            "battles": [
+                [b.get("battle_id"), b.get("trend"), b.get("defender_state")]
+                for b in payload.get("battles", [])
+                if b.get("trend") != "quiet"
+            ],
             "notes": payload.get("zeus_director_notes"),
         }
         return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
@@ -298,6 +320,8 @@ class CuratorPipeline:
     ) -> PipelineStepResult:
         """Advance WorldModel -> C2Engine -> CommanderPicture -> CuratorFSM for one telemetry packet."""
         signals = self.wm.ingest_packet(pkt)
+        self.battlefield.ingest(signals)
+        self.battlefield.update(self.wm.mission_time)
         new_intel = self.c2.step(signals)
 
         for sig in signals:
@@ -373,6 +397,9 @@ class CuratorPipeline:
 
         for clog in self.c2.last_step_logs:
             self.log_event(clog["cat"], clog["text"], clog.get("pos"), clog.get("t"))
+        for blog in self.battlefield.new_logs:
+            self.log_event(blog["cat"], blog["text"], blog.get("pos"), blog.get("t"))
+        self.battlefield.new_logs.clear()
         for tr in transitions:
             self.log_event("FSM", f"Posture: {tr}")
         for it in new_intel:
@@ -389,6 +416,28 @@ class CuratorPipeline:
                 )
                 stand_downs.append({**sd, "executed": executed})
 
+        # Deterministic local initiative (same mode/safety semantics as stand_down_group)
+        local_reacts: list[dict[str, Any]] = []
+        if (
+            allow_stand_downs
+            and self.fsm.mode != "PAUSED"
+            and not self.fsm.awaiting_resync
+            and not self.fsm.is_zeus_yielding()
+        ):
+            executed = self.fsm.mode in ("ASSISTANT", "AUTO")
+            for lr in self.reactions.collect(self.wm.mission_time, execute=executed):
+                gid = int(lr["group_id"])
+                self.log_event(
+                    "LOCAL",
+                    f"G{gid} {lr['reaction']} ({lr['level']}, defenders {lr['defender_state'] or 'n/a'}, cell {lr['cell']}){'' if executed else ' [shadow]'}",
+                    lr.get("pos"),
+                )
+                if executed and lr["reaction"] in ("march_to_guns", "release_and_cover"):
+                    lg = self.wm.groups.get(gid)
+                    if lg is not None:
+                        self.c2.note_local_move(lg, str(lr["reaction"]), list(lr["pos"]), str(lr["battle_id"]))
+                local_reacts.append({**lr, "executed": executed})
+
         wake_a = False
         wake_b = False
         if (
@@ -400,7 +449,7 @@ class CuratorPipeline:
             and not llm.in_backoff()
         ):
             wake_a = self.picture.has_orderable_assets() and self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
-            if wake_a and not new_intel:
+            if wake_a and not self.fsm.has_waking_intel(new_intel):
                 cand_payload = self.build_hat_a_payload(llm)
                 cand_digest = self.hat_a_digest(cand_payload)
                 if cand_digest == self.last_hat_a_digest and (self.wm.mission_time - self.last_hat_a_digest_t) < 300.0:
@@ -413,6 +462,7 @@ class CuratorPipeline:
             "new_intel": new_intel,
             "transitions": transitions,
             "stand_downs": stand_downs,
+            "local_reacts": local_reacts,
             "wake_a": wake_a,
             "wake_b": wake_b,
         }

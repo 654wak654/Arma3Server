@@ -42,6 +42,11 @@ private _inVeh = _v isNotEqualTo _ldr;
 private _isGarrison =
     (_grp getVariable ["lambs_main_currentTactic", ""] == "taskGarrison")
     || { count (_ldr getVariable ["lambs_wp_eventhandlers", []]) > 0 };
+private _isHoldFire =
+    (combatMode _grp) == "BLUE"
+    || { (behaviour _ldr) == "CARELESS" }
+    || { !(_ldr checkAIFeature "TARGET") }
+    || { !(_ldr checkAIFeature "AUTOCOMBAT") };
 private _locked = if (_sd == west) then {
     true
 } else {
@@ -54,8 +59,31 @@ private _locked = if (_sd == west) then {
         (_grp getVariable ["mco_curator_locked", false])
         || { _grp getVariable ["lambs_danger_disableGroupAI", false] }
         || { !(_ldr checkAIFeature "PATH") && { !_isGarrison } }
+        || { _isHoldFire }
         || { _cap == count _alive }
     }
+};
+// Lock purpose (zero bytes on unlocked groups via MCO_CURATOR_SliceBDefaults): Python classifies core vs satellite pins
+private _lkr = "";
+if (_locked && { _sd != west }) then {
+    private _rosterRow = ((missionNamespace getVariable ["MCO_CURATOR_Meta", createHashMap]) getOrDefault ["roster", createHashMap]) getOrDefault [str _gid, []];
+    private _startCnt = (_rosterRow param [0, count _alive]) max (count _alive);
+    _lkr = call {
+        if (_grp getVariable ["mco_curator_locked", false]) exitWith { "explicit" };
+        if (_cap == count _alive || { ({ captive _x } count _alive) == count _alive }) exitWith { "captive" };
+        if (_isHoldFire) exitWith { "sleeper" };
+        if ((_alive findIf { _x getVariable ["mco_is_hvt", false] }) >= 0) exitWith { "hvt" };
+        if ((_alive findIf { _x getVariable ["mco_is_triggerman", false] }) >= 0) exitWith { "triggerman" };
+        if (_grp getVariable ["mco_is_bldg_garrison", false]) exitWith { "garrison" };
+        if (!_inVeh && { (_alive findIf { ((getPosATL _x) select 2) >= 3.5 }) >= 0 }) exitWith { "overwatch" };
+        if (
+            isNil { _grp getVariable "mco_is_bldg_garrison" }
+            && { _startCnt <= 2 }
+            && { !_inVeh }
+            && { (binocular _ldr) != "" }
+        ) exitWith { "spotter" };
+        "pinned"
+    };
 };
 private _vehCls = if (_inVeh) then { typeOf _v } else { "" };
 if (_vehCls != "" && { !isNil "MCO_CURATOR_NoteClassName" }) then { [_vehCls, "CfgVehicles"] call MCO_CURATOR_NoteClassName; };
@@ -140,6 +168,7 @@ private _row = createHashMapFromArray [
     ["u", _unitsArr],
     ["b", behaviour _ldr],
     ["lk", _locked],
+    ["lkr", _lkr],
     ["lt", _grp getVariable ["lambs_main_currentTactic", ""]],
     ["ut", _ldr getVariable ["lambs_main_currentTask", ""]],
     ["vc", _vehCls],
