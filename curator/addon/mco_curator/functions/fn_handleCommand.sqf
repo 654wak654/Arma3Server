@@ -1,8 +1,8 @@
 params ["_rawJson"];
-if (!isServer || {_rawJson isEqualTo ""}) exitWith {};
+if (!isServer || {_rawJson isEqualTo ""}) exitWith { false };
 
 private _cmd = fromJSON _rawJson;
-if !(_cmd isEqualType createHashMap) exitWith {};
+if !(_cmd isEqualType createHashMap) exitWith { false };
 
 private _op = _cmd getOrDefault ["op", ""];
 private _cmdEp = _cmd getOrDefault ["ep", ""];
@@ -11,11 +11,14 @@ if (_op != "resync" && { _cmdEp != "" } && { _curEp != "" } && { _cmdEp isNotEqu
     if (_op == "action") then {
         [_cmd getOrDefault ["action_id", ""], _cmd getOrDefault ["snapshot_id", -1], _cmd getOrDefault ["kind", ""], false, "stale_epoch"] call MCO_CURATOR_SendAudit;
     };
+    false
 };
 
+private _isHeavy = false;
 switch (_op) do {
     case "resync": {
         [true] call MCO_CURATOR_QueueFullScan;
+        _isHeavy = true;
     };
 
     case "los_batch": {
@@ -32,7 +35,10 @@ switch (_op) do {
     };
 
     case "action": {
+        private _aKind = _cmd getOrDefault ["kind", ""];
+        private _aReact = _cmd getOrDefault ["reaction", ""];
         [_cmd] call mco_curator_fnc_executeAction;
+        _isHeavy = !(_aKind == "noop" || { _aKind == "local_react" && { _aReact in ["brace", "stand_to", "relax"] } });
     };
 
     case "zeus_notice": {
@@ -49,3 +55,5 @@ switch (_op) do {
         } forEach allCurators;
     };
 };
+
+_isHeavy

@@ -12,6 +12,7 @@ import json
 import math
 import os
 import statistics
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -57,7 +58,7 @@ Your job is subtle, human-like military coordination that preserves the mission'
 - Two-Way C2: ONLY issue orders to groups with `"orderable": true` (radio-less or dark squads cannot receive orders).
 - For `relay_radio_intel`, ALWAYS pass `from_group`, `to_group`, and `intel_id` matching an item in `fog_of_war_intel` (the server snaps coordinates to that report); `from_group` and `to_group` MUST share the same `faction` (distinct factions such as `IND_G_F` vs `IND_C_F` do not share a radio net unless within 60 m shout range), both must have radios, and never re-relay an `intel_id` already sent to the same `to_group` in `recent_history`; `to_group` may be any group in `available_groups`, `fire_support`, or a site's radio-equipped `garrison_gids` (to warn key HQ/barracks/overwatch defenders without moving them); `delay_s` is only the short HQ-to-recipient rebroadcast lag (3-15s, since the initial spotter-to-HQ delay already elapsed).
 - For `dispatch_investigate`, pick `mode="scout_pair"` to detach a 2-man recon pair from a >=4-man foot squad (keeping the main squad in place), or `mode="cautious_probe"` to advance the whole group/vehicle; never `dispatch_investigate` a group already in `COMBAT` / `Contact!` / `Holding!` / `Flanking` / `Suppressing`.
-- `fire_support` lists radio-equipped static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (with mortar `group_id` whenever >1 mortar exists) for live mortars (check `orderable`, `ammo`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
+- `fire_support` lists radio-equipped static MGs, AA, and mortars: never issue maneuver orders to them; use `modulate_mortar` (with mortar `group_id` whenever >1 mortar exists) for live mortars (check `orderable`, `ammo`, `ammo_types`, `in_range`, and `gun_disabled`) or `relay_radio_intel` to alert static gunners.
 - Hard guardrails (orders violating these will be rejected): skip groups with `cd_s > 0`; at most `maneuver_budget_5m_cap` (2) maneuver orders per 5 minutes (`maneuver_budget_5m_used`); never issue `cqb_clear` or `defend_garrison` to vehicle crews; for `tactical_withdraw`, `pos` MUST be a fallback point away from the threat inside `in_leash`.
 - Use each group's pre-computed `to_intel` (`dist_m`, `brg`, `d_elev_m`, `los`, `steep`, `in_leash`, `road_m`), readiness (`at`, `veh_traits`, `veh_immobile`, `veh_no_gun`, `nvg`), and site `road`/`landmarks`/`high_ground`/`assets`/`neighbors` when planning routes and checking sector anchoring.
 - Never touch LOCKED, FIRE_SUPPORT (with maneuver orders), or in-transit SCRIPTED_QRF groups.
@@ -107,15 +108,22 @@ HAT_A_SCHEMA = {
                     "order": {
                         "type": "string",
                         "enum": ["patrol_shift", "creep_flank", "hunt_area", "cqb_clear", "assault_pos", "defend_garrison"],
+                        "description": "Required for task_maneuver_group.",
                     },
-                    "mode": {"type": "string", "enum": ["scout_pair", "cautious_probe"]},
-                    "action": {"type": "string", "enum": ["illum", "smoke", "suppress", "pause"]},
-                    "color": {"type": "string", "enum": ["red", "white", "green", "yellow"]},
-                    "pos": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
-                    "radius": {"type": "number"},
-                    "delay_s": {"type": "number"},
-                    "pop_smoke": {"type": "boolean"},
-                    "rounds": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["scout_pair", "cautious_probe"], "description": "Required for dispatch_investigate."},
+                    "action": {"type": "string", "enum": ["illum", "smoke", "suppress", "pause"], "description": "Required for modulate_mortar."},
+                    "color": {"type": "string", "enum": ["red", "white", "green", "yellow"], "description": "Required for fire_signal_flare."},
+                    "pos": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "description": "Required [x, y] coordinates for dispatch_investigate, task_maneuver_group, tactical_withdraw, fire_signal_flare (within 350m of an orderable enemy group), and modulate_mortar (except pause).",
+                    },
+                    "radius": {"type": "number", "description": "Optional maneuver radius in meters (60-500)."},
+                    "delay_s": {"type": "number", "description": "Optional HQ-to-recipient relay lag in seconds (3-15)."},
+                    "pop_smoke": {"type": "boolean", "description": "Optional smoke screen flag for tactical_withdraw."},
+                    "rounds": {"type": "integer", "description": "Optional mortar salvo rounds (1-4) for modulate_mortar."},
                 },
                 "required": ["kind"],
             },
@@ -180,7 +188,7 @@ class GeminiCuratorClient:
         self.model = model
         self.thinking_level = thinking_level
         self.hat_b_model = (hat_b_model or "").strip() or "gemini-helium"
-        self.hat_b_thinking_level = (hat_b_thinking_level or "").strip() or "high"
+        self.hat_b_thinking_level = (hat_b_thinking_level or "").strip() or "medium"
         self.api_key = api_key if api_key is not None else os.environ.get("GEMINI_API_KEY", "")
         self.dry_mock = dry_mock
         self.request_timeout_s = float(request_timeout_s if request_timeout_s is not None else os.environ.get("CURATOR_LLM_TIMEOUT", "60.0"))
@@ -203,6 +211,7 @@ class GeminiCuratorClient:
         self.est_cost_usd: float = 0.0
         self._consecutive_errors: int = 0
         self.backoff_until_wall: float = 0.0
+        self._stats_lock = threading.Lock()
 
     def model_for_hat(self, hat: str) -> tuple[str, str]:
         if hat == "B":
@@ -214,12 +223,24 @@ class GeminiCuratorClient:
         return self.dry_mock or bool(self.api_key)
 
     def in_backoff(self) -> bool:
-        return time.monotonic() < self.backoff_until_wall
+        with self._stats_lock:
+            return time.monotonic() < self.backoff_until_wall
 
     def metrics(self) -> GeminiMetrics:
-        p50 = int(statistics.median(self.latencies_ms)) if self.latencies_ms else 0
-        if len(self.latencies_ms) >= 2:
-            s = sorted(self.latencies_ms)
+        with self._stats_lock:
+            lats = list(self.latencies_ms)
+            calls = self.calls
+            errors = self.errors
+            last_error = self.last_error
+            in_tok = self.total_input_tokens
+            cached_tok = self.total_cached_tokens
+            out_tok = self.total_output_tokens
+            thought_tok = self.total_thought_tokens
+            est_cost = self.est_cost_usd
+            backoff_until = self.backoff_until_wall
+        p50 = int(statistics.median(lats)) if lats else 0
+        if len(lats) >= 2:
+            s = sorted(lats)
             p95 = s[min(len(s) - 1, int(len(s) * 0.95))]
         else:
             p95 = p50
@@ -228,19 +249,19 @@ class GeminiCuratorClient:
             "thinking": self.thinking_level,
             "hat_b_model": self.hat_b_model,
             "hat_b_thinking": self.hat_b_thinking_level,
-            "calls": self.calls,
-            "errors": self.errors,
-            "last_error": self.last_error,
+            "calls": calls,
+            "errors": errors,
+            "last_error": last_error,
             "latency_p50_ms": p50,
             "latency_p95_ms": p95,
-            "input_tokens": self.total_input_tokens,
-            "cached_tokens": self.total_cached_tokens,
-            "output_tokens": self.total_output_tokens,
-            "thought_tokens": self.total_thought_tokens,
-            "est_cost_usd": round(self.est_cost_usd, 4),
+            "input_tokens": in_tok,
+            "cached_tokens": cached_tok,
+            "output_tokens": out_tok,
+            "thought_tokens": thought_tok,
+            "est_cost_usd": round(est_cost, 4),
             "configured": bool(self.api_key) or self.dry_mock,
             "mock_mode": self.dry_mock,
-            "backoff_s": max(0, round(self.backoff_until_wall - time.monotonic())),
+            "backoff_s": max(0, round(backoff_until - time.monotonic())),
         }
 
     def build_hat_a_payload(
@@ -369,14 +390,16 @@ class GeminiCuratorClient:
         if self.dry_mock:
             parsed = self._mock_decide(hat, payload)
             ms = int((time.monotonic() - t0) * 1000)
-            self.calls += 1
-            self.latencies_ms.append(ms)
-            if len(self.latencies_ms) > 200:
-                self.latencies_ms = self.latencies_ms[-200:]
+            with self._stats_lock:
+                self.calls += 1
+                self.latencies_ms.append(ms)
+                if len(self.latencies_ms) > 200:
+                    self.latencies_ms = self.latencies_ms[-200:]
             return parsed, ms, {"mock": True}
 
         if not self.api_key:
-            self.last_error = "GEMINI_API_KEY not configured"
+            with self._stats_lock:
+                self.last_error = "GEMINI_API_KEY not configured"
             return (
                 {"rationale": "Gemini API key not configured.", "actions": [{"kind": "noop", "reason": "unconfigured"}]},
                 0,
@@ -417,14 +440,15 @@ class GeminiCuratorClient:
                 out_text, usage = self._rest_interactions(req_model, sys_inst, prompt_text, gen_cfg, response_format)
 
             ms = int((time.monotonic() - t0) * 1000)
-            self.calls += 1
-            self.latencies_ms.append(ms)
-            if len(self.latencies_ms) > 200:
-                self.latencies_ms = self.latencies_ms[-200:]
-            self.last_error = ""
-            self._consecutive_errors = 0
-            self.backoff_until_wall = 0.0
-            self._record_usage(usage, model=req_model)
+            with self._stats_lock:
+                self.calls += 1
+                self.latencies_ms.append(ms)
+                if len(self.latencies_ms) > 200:
+                    self.latencies_ms = self.latencies_ms[-200:]
+                self.last_error = ""
+                self._consecutive_errors = 0
+                self.backoff_until_wall = 0.0
+                self._record_usage(usage, model=req_model)
             try:
                 parsed = json.loads(out_text)
             except json.JSONDecodeError:
@@ -441,19 +465,23 @@ class GeminiCuratorClient:
             return parsed, ms, usage
         except Exception as exc:
             ms = int((time.monotonic() - t0) * 1000)
-            self.errors += 1
-            self._consecutive_errors += 1
-            self.last_error = str(exc)[:240]
+            err_msg = str(exc)[:240]
             retry_after = self._extract_retry_after(exc)
-            if retry_after is not None:
-                wait_s = min(300.0, max(5.0, retry_after))
-            else:
-                wait_s = min(300.0, 10.0 * (2 ** min(5, self._consecutive_errors - 1)))
-            self.backoff_until_wall = time.monotonic() + wait_s
+            with self._stats_lock:
+                now_w = time.monotonic()
+                self.errors += 1
+                if now_w >= self.backoff_until_wall:
+                    self._consecutive_errors += 1
+                self.last_error = err_msg
+                if retry_after is not None:
+                    wait_s = min(300.0, max(5.0, retry_after))
+                else:
+                    wait_s = min(300.0, 10.0 * (2 ** min(5, max(0, self._consecutive_errors - 1))))
+                self.backoff_until_wall = max(self.backoff_until_wall, now_w + wait_s)
             return (
-                {"rationale": f"Gemini error fallback: {self.last_error}", "actions": [{"kind": "noop", "reason": "gemini_error"}]},
+                {"rationale": f"Gemini error fallback: {err_msg}", "actions": [{"kind": "noop", "reason": "gemini_error"}]},
                 ms,
-                {"error": self.last_error, "backoff_s": int(wait_s)},
+                {"error": err_msg, "backoff_s": int(wait_s)},
             )
 
     def _fallback_rationale(self, actions: list[Any]) -> str:

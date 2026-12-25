@@ -32,9 +32,11 @@ MCO_CURATOR_SentClassNames = createHashMap;
 MCO_CURATOR_PendingClassNames = createHashMap;
 MCO_CURATOR_OrdThrottle = createHashMap;
 MCO_CURATOR_OrdCache = createHashMap;
+MCO_CURATOR_VehOrdTypeCache = createHashMap;
 MCO_CURATOR_FastGids = createHashMap;
 MCO_CURATOR_LastGroupTdir = createHashMap;
 MCO_CURATOR_SliceMTick = 0;
+MCO_CURATOR_SliceMCursor = 0;
 MCO_CURATOR_FastPlayers = createHashMap;
 MCO_CURATOR_LastPlayerDir = createHashMap;
 MCO_CURATOR_LastSliceATime = -99;
@@ -94,6 +96,7 @@ MCO_CURATOR_SliceBDefaults = createHashMapFromArray [
     ["vmob", true],
     ["vgun", true],
     ["ma", -1],
+    ["mt", []],
     ["qt", false],
     ["orig", "mission"],
     ["fcoef", -1],
@@ -380,6 +383,16 @@ MCO_CURATOR_SendAudit = {
 MCO_CURATOR_EmitShot = {
     params ["_unit", "_weapon", "_muzzle", "_ammo", "_veh", "_isPlayerShot"];
     if (_weapon in ["Throw", "Put"]) exitWith {};
+    private _now = CBA_missionTime;
+    if (!_isPlayerShot && { (_now - (_unit getVariable ["mco_curator_lastShotT", -99])) < 2.5 }) exitWith {};
+    if (
+        _isPlayerShot
+        && {
+            private _lp = _unit getVariable ["mco_curator_lastPShot", []];
+            !(_lp isEqualTo []) && { (_lp select 0) == _weapon } && { (_lp select 1) == _muzzle } && { (_now - (_lp select 2)) < 2.5 }
+        }
+    ) exitWith {};
+
     private _g = group _unit;
     private _gid = -1;
     private _uUid = -1;
@@ -389,6 +402,9 @@ MCO_CURATOR_EmitShot = {
             _gid = [_g, false] call mco_curator_fnc_assignGid;
         };
         if (_gid >= 0) then { _uUid = [_unit] call MCO_CURATOR_AssignUid; };
+    };
+    if (!_isPlayerShot && { _gid < 0 }) exitWith {
+        _unit setVariable ["mco_curator_lastShotT", _now];
     };
 
     private _inVeh = !isNull _veh;
@@ -412,16 +428,22 @@ MCO_CURATOR_EmitShot = {
         [eyeDirection _unit, getDir _unit] call MCO_CURATOR_VecDir
     };
 
-    private _loud = if (_heavy) then { "h" } else { if (_sup) then { "s" } else { "l" } };
-    private _pUid = if (_isPlayerShot) then { getPlayerUID _unit } else { "" };
-    private _key = if (_isPlayerShot) then {
-        format ["p_%1_%2", if (_pUid != "") then { _pUid } else { name _unit }, _loud]
+    private _pUid = "";
+    private _pBlocked = false;
+    if (_isPlayerShot) then {
+        _pUid = getPlayerUID _unit;
+        private _loud = if (_heavy) then { "h" } else { if (_sup) then { "s" } else { "l" } };
+        private _key = format ["p_%1_%2", if (_pUid != "") then { _pUid } else { name _unit }, _loud];
+        _unit setVariable ["mco_curator_lastPShot", [_weapon, _muzzle, _now]];
+        if ((_now - (MCO_CURATOR_ShotThrottle getOrDefault [_key, -99])) < 2.5) then {
+            _pBlocked = true;
+        } else {
+            MCO_CURATOR_ShotThrottle set [_key, _now];
+        };
     } else {
-        if (_uUid >= 0) then { format ["u_%1", _uUid] } else { format ["g_%1", _gid] }
+        _unit setVariable ["mco_curator_lastShotT", _now];
     };
-    private _now = CBA_missionTime;
-    if ((_now - (MCO_CURATOR_ShotThrottle getOrDefault [_key, -99])) < 2.5) exitWith {};
-    MCO_CURATOR_ShotThrottle set [_key, _now];
+    if (_pBlocked) exitWith {};
 
     private _data = createHashMapFromArray [
         ["player", _isPlayerShot],
@@ -557,12 +579,25 @@ MCO_CURATOR_BindOrdImpact = {
 MCO_CURATOR_EmitOrdnance = {
     params ["_unit", "_ammo", "_proj", ["_veh", objNull]];
     if (_ammo == "") exitWith {};
-    private _isAirVeh = !isNull _veh && { _veh isKindOf "Air" };
-    private _isMortarVeh = !isNull _veh && { _veh isKindOf "StaticMortar" };
-    private _al = toLowerANSI _ammo;
-    private _cacheKey = format ["%1_%2_%3", _ammo, _isAirVeh, _isMortarVeh];
+    private _isAirVeh = false;
+    private _isMortarVeh = false;
+    private _cacheKey = _ammo;
+    if (!isNull _veh) then {
+        private _vt = typeOf _veh;
+        private _vFlags = MCO_CURATOR_VehOrdTypeCache getOrDefault [_vt, []];
+        if (_vFlags isEqualTo []) then {
+            _vFlags = [_veh isKindOf "Air", _veh isKindOf "StaticMortar"];
+            MCO_CURATOR_VehOrdTypeCache set [_vt, _vFlags];
+        };
+        _isAirVeh = _vFlags select 0;
+        _isMortarVeh = _vFlags select 1;
+        if (_isAirVeh) then { _cacheKey = "A_" + _ammo; } else {
+            if (_isMortarVeh) then { _cacheKey = "M_" + _ammo; };
+        };
+    };
     private _cached = MCO_CURATOR_OrdCache getOrDefault [_cacheKey, []];
     if (_cached isEqualTo []) then {
+        private _al = toLowerANSI _ammo;
         private _cfg = configFile >> "CfgAmmo" >> _ammo;
         private _artyLock = getNumber (_cfg >> "artilleryLock") == 1;
         private _sim = toLowerANSI (getText (_cfg >> "simulation"));
@@ -638,24 +673,25 @@ MCO_CURATOR_EmitOrdnance = {
                 }
             }
         };
-        _cached = [_k, _hasSub, _artyLock];
-        MCO_CURATOR_OrdCache set [_cacheKey, _cached];
-    };
-    _cached params ["_kind", "_hasSub", "_artyLock"];
-    if (_kind == "") exitWith {};
-
-    private _col = "white";
-    if ("red" in _al) then { _col = "red"; } else {
-        if ("green" in _al) then { _col = "green"; } else {
-            if ("blue" in _al) then { _col = "blue"; } else {
-                if ("yellow" in _al) then { _col = "yellow"; } else {
-                    if ("purple" in _al) then { _col = "purple"; } else {
-                        if ("orange" in _al) then { _col = "orange"; };
+        private _col = "white";
+        if (_k in ["smoke", "flare"]) then {
+            if ("red" in _al) then { _col = "red"; } else {
+                if ("green" in _al) then { _col = "green"; } else {
+                    if ("blue" in _al) then { _col = "blue"; } else {
+                        if ("yellow" in _al) then { _col = "yellow"; } else {
+                            if ("purple" in _al) then { _col = "purple"; } else {
+                                if ("orange" in _al) then { _col = "orange"; };
+                            };
+                        };
                     };
                 };
             };
         };
+        _cached = [_k, _hasSub, _artyLock, _col];
+        MCO_CURATOR_OrdCache set [_cacheKey, _cached];
     };
+    _cached params ["_kind", "_hasSub", "_artyLock", "_col"];
+    if (_kind == "") exitWith {};
 
     private _p0 = getPosASL (if (!isNull _veh) then { _veh } else { _unit });
     private _dir = if (!isNull _proj) then { round (getDir _proj) } else { if (!isNull _veh) then { round (getDir _veh) } else { [eyeDirection _unit, getDir _unit] call MCO_CURATOR_VecDir } };
@@ -719,36 +755,58 @@ MCO_CURATOR_EmitOrdnance = {
     };
 };
 
-// Helper: Lightweight 2s motion/turret pulse (vehicles, air, active foot squads every 4s, moving/turning players)
+// Helper: Lightweight 2s motion/turret pulse (vehicles, air, capped round-robin active foot squads, moving/turning players)
 MCO_CURATOR_EmitFastMovers = {
+    private _nowM = CBA_missionTime;
     MCO_CURATOR_SliceMTick = MCO_CURATOR_SliceMTick + 1;
-    private _emitFoot = (MCO_CURATOR_SliceMTick mod 2) == 0;
     private _specUnits = if (!isNil "ace_spectator_fnc_players") then { call ace_spectator_fnc_players } else { [] };
     private _activePlayers = (call BIS_fnc_listPlayers) select { !isNull _x && { alive _x } && { !(_x in _specUnits) } };
-    private _playerPos = if (_emitFoot) then { _activePlayers apply { getPosASL _x } } else { [] };
+    private _playerPos = _activePlayers apply { getPosASL _x };
 
     private _gArr = [];
     private _seenFast = createHashMap;
-    {
-        if ([_x] call MCO_CURATOR_IsSkipGroup) then { continue };
-        private _sd = side _x;
-        private _alive = (units _x) select { alive _x };
-        if (_alive isEqualTo []) then { continue };
-        private _ldr = leader _x;
+    private _allG = allGroups;
+    private _nGrps = count _allG;
+    private _startIdx = if (_nGrps > 0) then { MCO_CURATOR_SliceMCursor mod _nGrps } else { 0 };
+    private _footEmitted = 0;
+    private _footMax = 6;
+    private _cursorMoved = false;
+    for "_gi" from 0 to (_nGrps - 1) do {
+        private _idx = (_startIdx + _gi) mod _nGrps;
+        private _grp = _allG select _idx;
+        private _sd = side _grp;
+        if !(_sd in [west, east, independent, civilian]) then { continue };
+        private _units = units _grp;
+        if (_units isEqualTo []) then { continue };
+        private _ldr = leader _grp;
+        if (isNull _ldr || { isPlayer _ldr }) then { continue };
+        private _gid = _grp getVariable ["mco_curator_gid", -1];
+        private _wasFast = (_gid >= 0) && { _gid in MCO_CURATOR_FastGids };
         private _v = vehicle _ldr;
-        private _swIdx = _alive findIf { (vehicle _x) isNotEqualTo _x && { (vehicle _x) isKindOf "StaticWeapon" } };
-        if (_swIdx >= 0) then {
-            private _swVeh = vehicle (_alive select _swIdx);
-            private _allStatic = ({ (vehicle _x) isKindOf "StaticWeapon" } count _alive) == count _alive;
-            if (_allStatic || { ((vehicle _ldr) isKindOf "StaticWeapon") } || { count _alive <= 2 && { _ldr distance2D _swVeh < 25 } }) then {
-                _v = _swVeh;
+        private _inVeh = _v isNotEqualTo _ldr;
+
+        // Fast-skip idle/out-of-budget foot squads before allocating _alive or scanning StaticWeapon
+        if (!_inVeh && { !_wasFast } && { count _units > 3 }) then {
+            if (_sd == civilian || { _footEmitted >= _footMax } || { _playerPos isEqualTo [] }) then { continue };
+            if ((_nowM - (_grp getVariable ["mco_curator_lastM", -99])) < 3.5) then { continue };
+        };
+
+        if ([_grp] call MCO_CURATOR_IsSkipGroup) then { continue };
+        private _alive = _units select { alive _x };
+        if (_alive isEqualTo []) then { continue };
+        if (_inVeh || { count _alive <= 2 }) then {
+            private _swIdx = _alive findIf { (vehicle _x) isNotEqualTo _x && { (vehicle _x) isKindOf "StaticWeapon" } };
+            if (_swIdx >= 0) then {
+                private _swVeh = vehicle (_alive select _swIdx);
+                private _allStatic = ({ (vehicle _x) isKindOf "StaticWeapon" } count _alive) == count _alive;
+                if (_allStatic || { ((vehicle _ldr) isKindOf "StaticWeapon") } || { count _alive <= 2 && { _ldr distance2D _swVeh < 25 } }) then {
+                    _v = _swVeh;
+                    _inVeh = _v isNotEqualTo _ldr;
+                };
             };
         };
-        private _inVeh = _v isNotEqualTo _ldr;
         private _isAir = _inVeh && { _v isKindOf "Air" };
         private _isFast = _isAir || { _inVeh && { abs (speed _v) > 3 } };
-        private _gid = _x getVariable ["mco_curator_gid", -1];
-        private _wasFast = (_gid >= 0) && { _gid in MCO_CURATOR_FastGids };
         private _beh = behaviour _ldr;
 
         private _tDir = -1;
@@ -772,26 +830,41 @@ MCO_CURATOR_EmitFastMovers = {
         private _vx = 0;
         private _vy = 0;
         private _velRead = false;
-        if (!_inVeh && { !_wasFast } && { _emitFoot } && { _sd != civilian }) then {
+        if (
+            !_inVeh
+            && { !_wasFast }
+            && { _sd != civilian }
+            && { _footEmitted < _footMax }
+            && { !(_playerPos isEqualTo []) }
+            && { (_nowM - (_grp getVariable ["mco_curator_lastM", -99])) >= 3.5 }
+        ) then {
             if (_beh == "COMBAT") then {
-                _isActiveFoot = true;
+                if ((_playerPos findIf { _ldr distance2D _x <= 1200 }) >= 0) then {
+                    _isActiveFoot = true;
+                };
             } else {
-                if !(_playerPos isEqualTo []) then {
-                    _vel = velocity _mot;
-                    _vx = round ((_vel select 0) * 10) / 10;
-                    _vy = round ((_vel select 1) * 10) / 10;
-                    _velRead = true;
-                    if ((abs _vx >= 0.35 || { abs _vy >= 0.35 }) && { (_playerPos findIf { _ldr distance2D _x <= 600 }) >= 0 }) then {
-                        _isActiveFoot = true;
-                    };
+                _vel = velocity _mot;
+                _vx = round ((_vel select 0) * 10) / 10;
+                _vy = round ((_vel select 1) * 10) / 10;
+                _velRead = true;
+                if ((abs _vx >= 0.35 || { abs _vy >= 0.35 }) && { (_playerPos findIf { _ldr distance2D _x <= 600 }) >= 0 }) then {
+                    _isActiveFoot = true;
                 };
             };
         };
 
         if (!_isFast && { !_wasFast } && { !_tDirTurn } && { !_isActiveFoot }) then { continue };
         if (_gid < 0) then {
-            _gid = [_x, false] call mco_curator_fnc_assignGid;
+            _gid = [_grp, false] call mco_curator_fnc_assignGid;
             if (_gid < 0) then { continue };
+        };
+        if (_isActiveFoot) then {
+            _footEmitted = _footEmitted + 1;
+            _grp setVariable ["mco_curator_lastM", _nowM];
+            if (_footEmitted >= _footMax && { !_cursorMoved }) then {
+                MCO_CURATOR_SliceMCursor = (_idx + 1) mod _nGrps;
+                _cursorMoved = true;
+            };
         };
         private _pos = getPosASL _mot;
         if (!_velRead) then {
@@ -817,7 +890,7 @@ MCO_CURATOR_EmitFastMovers = {
         };
         if (_isFast) then {
             if (abs _vx >= 0.2 || { abs _vy >= 0.2 }) then { _row set ["v", [_vx, _vy]]; };
-            MCO_CURATOR_FastGids set [_gid, _x];
+            MCO_CURATOR_FastGids set [_gid, _grp];
             _seenFast set [_gid, true];
         } else {
             if (_wasFast) then {
@@ -837,7 +910,7 @@ MCO_CURATOR_EmitFastMovers = {
             MCO_CURATOR_LastGroupTdir deleteAt _gid;
         };
         _gArr pushBack _row;
-    } forEach allGroups;
+    };
 
     private _staleFast = [];
     {
@@ -959,6 +1032,7 @@ MCO_CURATOR_QueueFullScan = {
         MCO_CURATOR_FastGids = createHashMap;
         MCO_CURATOR_LastGroupTdir = createHashMap;
         MCO_CURATOR_SliceMTick = 0;
+        MCO_CURATOR_SliceMCursor = 0;
         MCO_CURATOR_FastPlayers = createHashMap;
         MCO_CURATOR_LastPlayerDir = createHashMap;
         MCO_CURATOR_LastSliceATime = -99;
@@ -1227,55 +1301,68 @@ addMissionEventHandler ["EntityKilled", {
     ["ace_captive", _cData] call mco_curator_fnc_enqueueEvent;
 }] call CBA_fnc_addEventHandler;
 
-// 2b. Throttled player gunfire + weapon/ammo attribution cache + special ordnance FX
+// 2b. Unified throttled player/AI gunfire + weapon/ammo attribution cache + special ordnance FX
 ["CAManBase", "FiredMan", {
     params ["_unit", "_weapon", "_muzzle", "", "_ammo", "_magazine", "_proj", "_veh"];
     if (!isServer || { isNull _unit }) exitWith {};
-    private _recWep = "";
-    private _isExp = false;
-    if (_weapon in ["Throw", "Put"]) then {
-        if (
-            _ammo != ""
-            && { !(_ammo isKindOf "SmokeShell") }
-            && { !(_ammo isKindOf "Chemlight_base") }
-            && { !(_ammo isKindOf "IRStrobeBase") }
-            && { !(_ammo isKindOf "FlareCore") }
-        ) then {
-            if (_magazine != "") then {
-                [_magazine, "CfgMagazines"] call MCO_CURATOR_NoteClassName;
-                _recWep = _magazine;
-            } else {
-                _recWep = _ammo;
-            };
-            _isExp = true;
-        };
-    } else {
-        if (!isNull _veh) then {
-            if ([_weapon] call MCO_CURATOR_IsLethalWeapon) then {
-                [typeOf _veh, "CfgVehicles"] call MCO_CURATOR_NoteClassName;
-                [_weapon, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
-                _recWep = format ["%1 (%2)", typeOf _veh, _weapon];
+    private _nowF = CBA_missionTime;
+    private _isThrowPut = _weapon in ["Throw", "Put"];
+    private _lastFA = _unit getVariable ["mco_curator_lastFA", []];
+    if (
+        _isThrowPut
+        || { _lastFA isEqualTo [] }
+        || { (_lastFA select 0) != _weapon }
+        || { (_lastFA select 1) != _ammo }
+        || { (_nowF - (_lastFA select 2)) >= 2 }
+    ) then {
+        private _recWep = "";
+        private _isExp = false;
+        if (_isThrowPut) then {
+            if (
+                _ammo != ""
+                && { !(_ammo isKindOf "SmokeShell") }
+                && { !(_ammo isKindOf "Chemlight_base") }
+                && { !(_ammo isKindOf "IRStrobeBase") }
+                && { !(_ammo isKindOf "FlareCore") }
+            ) then {
+                if (_magazine != "") then {
+                    [_magazine, "CfgMagazines"] call MCO_CURATOR_NoteClassName;
+                    _recWep = _magazine;
+                } else {
+                    _recWep = _ammo;
+                };
+                _isExp = true;
             };
         } else {
-            if ([_weapon] call MCO_CURATOR_IsLethalWeapon) then {
-                [_weapon, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
-                _recWep = _weapon;
+            if (!isNull _veh) then {
+                if ([_weapon] call MCO_CURATOR_IsLethalWeapon) then {
+                    [typeOf _veh, "CfgVehicles"] call MCO_CURATOR_NoteClassName;
+                    [_weapon, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
+                    _recWep = format ["%1 (%2)", typeOf _veh, _weapon];
+                };
+            } else {
+                if ([_weapon] call MCO_CURATOR_IsLethalWeapon) then {
+                    [_weapon, "CfgWeapons"] call MCO_CURATOR_NoteClassName;
+                    _recWep = _weapon;
+                };
             };
         };
-    };
-    if (_recWep != "") then {
-        private _nowF = CBA_missionTime;
-        private _fa = _unit getVariable ["mco_curator_firedAmmo", nil];
-        if (isNil "_fa") then {
-            _fa = createHashMap;
-            _unit setVariable ["mco_curator_firedAmmo", _fa];
+        if (_recWep != "") then {
+            private _fa = _unit getVariable ["mco_curator_firedAmmo", nil];
+            if (isNil "_fa") then {
+                _fa = createHashMap;
+                _unit setVariable ["mco_curator_firedAmmo", _fa];
+            };
+            if (_ammo != "") then { _fa set [_ammo, [_recWep, _nowF]]; };
+            if (_isExp) then { _unit setVariable ["mco_curator_lastExpWep", [_recWep, _nowF]]; };
+            _unit setVariable ["mco_curator_lastLethalWep", [_recWep, _nowF]];
         };
-        if (_ammo != "") then { _fa set [_ammo, [_recWep, _nowF]]; };
-        if (_isExp) then { _unit setVariable ["mco_curator_lastExpWep", [_recWep, _nowF]]; };
-        _unit setVariable ["mco_curator_lastLethalWep", [_recWep, _nowF]];
+        if (!_isThrowPut) then {
+            _unit setVariable ["mco_curator_lastFA", [_weapon, _ammo, _nowF]];
+        };
     };
-    if (isPlayer _unit) then {
-        [_unit, _weapon, _muzzle, _ammo, _veh, true] call MCO_CURATOR_EmitShot;
+    if (!_isThrowPut) then {
+        [_unit, _weapon, _muzzle, _ammo, _veh, isPlayer _unit] call MCO_CURATOR_EmitShot;
     };
     [_unit, _ammo, _proj, _veh] call MCO_CURATOR_EmitOrdnance;
 }] call CBA_fnc_addClassEventHandler;
@@ -1531,6 +1618,7 @@ addMissionEventHandler ["ExtensionCallback", {
         MCO_CURATOR_FastGids = createHashMap;
         MCO_CURATOR_LastGroupTdir = createHashMap;
         MCO_CURATOR_SliceMTick = 0;
+        MCO_CURATOR_SliceMCursor = 0;
         MCO_CURATOR_FastPlayers = createHashMap;
         MCO_CURATOR_LastPlayerDir = createHashMap;
         MCO_CURATOR_LastSliceATime = -99;
@@ -1542,20 +1630,27 @@ addMissionEventHandler ["ExtensionCallback", {
         [4, 25] call MCO_CURATOR_ScheduleStableScan;
     };
 
-    // Slot priority 1: Poll 1 incoming sidecar command (strictly 1 job per PFH tick)
-    private _handledCmd = false;
+    // Slot priority 1: Poll incoming sidecar commands (up to 4 light cmds OR 1 heavy cmd per 0.25s tick)
+    private _handledHeavy = false;
     if !(missionNamespace getVariable ["MCO_CURATOR_MOCK_CAPTURE", false]) then {
-        private _poll = "mco_curator" callExtension ["poll", []];
-        if ((_poll select 1) == 0 && { (_poll select 0) != "" }) then {
-            [_poll select 0] call mco_curator_fnc_handleCommand;
-            _handledCmd = true;
-        } else {
-            if ((_poll select 1) == 3) then {
-                diag_log format ["[MCO CURATOR] WARNING: truncated command dropped: %1", _poll select 0];
+        for "_ci" from 1 to 4 do {
+            private _poll = "mco_curator" callExtension ["poll", []];
+            private _rc = _poll select 1;
+            if (_rc == 0 && { (_poll select 0) != "" }) then {
+                if ([_poll select 0] call mco_curator_fnc_handleCommand) then {
+                    _handledHeavy = true;
+                    break;
+                };
+            } else {
+                if (_rc == 3) then {
+                    diag_log format ["[MCO CURATOR] WARNING: truncated command dropped: %1", _poll select 0];
+                } else {
+                    if (_rc != 0) then { break; };
+                };
             };
         };
     };
-    if (_handledCmd) exitWith {};
+    if (_handledHeavy) exitWith {};
 
     // Slot priority 2: Execute 1 queued scan / LOS chunk
     if (count MCO_CURATOR_WorkQueue > 0) exitWith {

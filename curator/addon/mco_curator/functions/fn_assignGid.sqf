@@ -107,19 +107,13 @@ if !(str _gid in _roster) then {
     };
 };
 
-// Attach throttled acoustic FiredMan EH and stable unit UID once per living AI unit
-{
-    if (alive _x && {!isPlayer _x}) then {
-        if (!isNil "MCO_CURATOR_AssignUid") then { [_x] call MCO_CURATOR_AssignUid; };
-        if (!(_x getVariable ["mco_curator_firedEh", false])) then {
-            _x setVariable ["mco_curator_firedEh", true];
-            _x addEventHandler ["FiredMan", {
-                params ["_unit", "_weapon", "_muzzle", "", "_ammo", "", "", "_veh"];
-                if (isPlayer _unit) exitWith {};
-                [_unit, _weapon, _muzzle, _ammo, _veh, false] call MCO_CURATOR_EmitShot;
-            }];
+// Assign stable unit UID once per living AI unit (gunfire is tracked via the unified CAManBase FiredMan EH)
+if (!isNil "MCO_CURATOR_AssignUid") then {
+    {
+        if (alive _x && { !isPlayer _x }) then {
+            [_x] call MCO_CURATOR_AssignUid;
         };
-    };
-} forEach (units _grp);
+    } forEach (units _grp);
+};
 
 _gid

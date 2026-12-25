@@ -723,6 +723,7 @@ class LocalReactionScheduler:
                 elif (
                     self._fresh_contact(g, now)
                     or (now - g.last_order_time) < 180.0
+                    or (g.last_order_kind == "tactical_withdraw" and (now - g.last_order_time) < 600.0)
                     or self._cooldown_active(self.moved_at, self.moved_exec, g.gid, now, 180.0, execute)
                 ):
                     continue

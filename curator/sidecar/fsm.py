@@ -631,7 +631,7 @@ class CuratorFSM:
             leash_dist = max(dist_cur, dist_home)
             if leash_dist > max_leash:
                 return False, f"sector_leash_exceeded:{int(leash_dist)}m>{int(max_leash)}m"
-            if (now - g.last_order_time) < 180.0:
+            if g.last_order_kind != "local_react" and (now - g.last_order_time) < 180.0:
                 return False, f"group_cooldown:{int(180 - (now - g.last_order_time))}s"
             if len(self.maneuver_times) >= 2:
                 return False, "maneuver_budget_5m_exceeded"
@@ -736,11 +736,15 @@ class CuratorFSM:
                 if not live_mortars:
                     return False, "no_live_mortar"
                 if m_act != "pause" and m_pos is not None:
+                    need_type = "he" if m_act in ("suppress", "he") else m_act
                     ready = [g for g in live_mortars if g.veh_can_fire and g.mortar_ammo != 0]
                     if not ready:
                         return False, "mortar_out_of_ammo" if any(g.veh_can_fire for g in live_mortars) else "mortar_disabled"
+                    typed = [g for g in ready if (not g.mortar_types) or (need_type in g.mortar_types)]
+                    if not typed:
+                        return False, f"mortar_no_ammo_type:{need_type}"
                     in_rng = []
-                    for g in ready:
+                    for g in typed:
                         mr = self.wm.catalog.vehicle_trait(g.veh_cls).get("mortar_range")
                         if not mr or len(mr) != 2 or (float(mr[0]) <= math.hypot(m_pos[0] - g.pos[0], m_pos[1] - g.pos[1]) <= float(mr[1])):
                             in_rng.append(g)
@@ -754,15 +758,33 @@ class CuratorFSM:
                 else:
                     return False, "mortar_group_required"
             if m_act != "pause" and picked_mortar is not None and m_pos is not None:
+                need_type = "he" if m_act in ("suppress", "he") else m_act
                 if not picked_mortar.veh_can_fire:
                     return False, "mortar_disabled"
                 if picked_mortar.mortar_ammo == 0:
                     return False, "mortar_out_of_ammo"
+                if picked_mortar.mortar_types and need_type not in picked_mortar.mortar_types:
+                    return False, f"mortar_no_ammo_type:{need_type}"
                 m_rng = self.wm.catalog.vehicle_trait(picked_mortar.veh_cls).get("mortar_range")
                 if m_rng and len(m_rng) == 2:
                     d_m = math.hypot(m_pos[0] - picked_mortar.pos[0], m_pos[1] - picked_mortar.pos[1])
                     if d_m < float(m_rng[0]) or d_m > float(m_rng[1]):
                         return False, f"mortar_out_of_range:{int(d_m)}m"
+                if need_type == "he":
+                    for g in self.wm.groups.values():
+                        if not self.wm.is_enemy_side(g.side) or g.count <= g.captives:
+                            continue
+                        if g.units:
+                            near_fr = any(
+                                len(u) >= 4
+                                and int(u[3]) != 2
+                                and math.hypot(float(u[0]) - m_pos[0], float(u[1]) - m_pos[1]) < 80.0
+                                for u in g.units
+                            )
+                        else:
+                            near_fr = math.hypot(g.pos[0] - m_pos[0], g.pos[1] - m_pos[1]) < 80.0
+                        if near_fr:
+                            return False, f"mortar_danger_close:G{g.gid}"
 
         elif kind == "civ_react_area":
             pos = _safe_pos2(action.get("center_pos") or action.get("pos"), self.wm.world_size)

@@ -315,10 +315,10 @@ class TestCuratorRemediation(unittest.TestCase):
         # Verify default all-helium routing, explicit split-hat override, and per-hat official pricing
         dh = GeminiCuratorClient(dry_mock=True)
         self.assertEqual(dh.model_for_hat("A"), ("gemini-helium", "high"))
-        self.assertEqual(dh.model_for_hat("B"), ("gemini-helium", "high"))
+        self.assertEqual(dh.model_for_hat("B"), ("gemini-helium", "medium"))
         sh = GeminiCuratorClient(model="gemini-4-neon", thinking_level="high", hat_b_model="", dry_mock=True)
         self.assertEqual(sh.model_for_hat("A"), ("gemini-4-neon", "high"))
-        self.assertEqual(sh.model_for_hat("B"), ("gemini-helium", "high"))
+        self.assertEqual(sh.model_for_hat("B"), ("gemini-helium", "medium"))
         sh._record_usage({"input": 1_000_000, "cached": 0, "output": 0, "thought": 0}, model=sh.model_for_hat("A")[0])
         sh._record_usage({"input": 1_000_000, "cached": 0, "output": 0, "thought": 0}, model=sh.model_for_hat("B")[0])
         self.assertAlmostEqual(sh.est_cost_usd, 4.50, places=4)
@@ -3388,6 +3388,529 @@ class TestCuratorRemediation(unittest.TestCase):
         air_site_row = next(s for s in pay["sites"] if s["site_id"] == air_bs.site_id)
         self.assertIn(30, air_site_row.get("garrison_gids", []))
         self.assertNotIn(32, air_site_row.get("garrison_gids", []))
+
+    def test_39_auto_mode_multi_op_edge_cases(self) -> None:
+        """AUTO-mode multi-op hardening: Hat A overrides local_react, withdraw protection, UAV tier isolation, QRF timeline dedup, queue burst, GUER & epoch reset."""
+        from typing import Any
+
+        from gemini_client import HAT_A_SCHEMA
+        from server import CuratorApp
+
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=39, mode="AUTO")
+        pipe.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+
+        # 1. Mixed EAST (CUP_O_TK NORM) + hovering OPF_F HIGH UAV + GUER (IND_F NORM) op
+        pipe.step({
+            "k": "scan_meta", "t": 0.0, "ep": "ep_multi39", "world": "Altis", "worldSize": 30720,
+            "enemy_sides": ["EAST", "GUER"], "base_pos": [20776, 7214], "sun": 0.05,
+            "defaults": {"slice_b": {"lkr": "", "srr": True, "b": "AWARE", "lk": False}},
+            "tasks": [["t_1", "ASSIGNED", "Clear Rodopoli", "Clear town", [18750, 16600]]],
+            "markers": [], "meta": {"opStartTime": 0.0},
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 1.0, "ep": "ep_multi39",
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_TK", "fcoef": 1.0, "n": 4, "eff": 4, "p": [18750, 16600, 30], "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_TK", "fcoef": 1.0, "n": 4, "eff": 4, "p": [18780, 16620, 30], "srr": True, "lrp": True, "wp": 1},
+                {"gid": 12, "sd": "EAST", "fac": "OPF_F", "fcoef": 1.15, "n": 2, "eff": 2, "p": [18760, 16610, 140], "vc": "O_UAV_01_F", "vk": "UAV_SENSOR", "lk": True, "lkr": "sleeper", "srr": True, "lrp": True},
+                {"gid": 20, "sd": "GUER", "fac": "IND_F", "fcoef": 1.0, "n": 4, "eff": 4, "p": [10950, 13430, 20], "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 21, "sd": "GUER", "fac": "IND_F", "fcoef": 1.0, "n": 2, "eff": 2, "p": [10960, 13440, 20], "srr": True, "lk": True, "lkr": "garrison"},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 2.0, "ep": "ep_multi39", "resync": False}, llm)
+
+        # Hovering HIGH-tier UAV_SENSOR must NOT inflate CUP_O_TK NORM site tier to HIGH
+        rodo_site = pipe.wm.sites[pipe.wm.groups[10].site_id]
+        self.assertEqual(rodo_site.tier, "NORM")
+        self.assertEqual(pipe.picture.sites[rodo_site.site_id].tier, "NORM")
+
+        # 2. Hat A supersedes uncoordinated local_react (no spurious group_cooldown), while repeat Hat A order IS cooled down
+        pipe.wm.mission_time = 200.0
+        pipe.fsm.record_dispatched("lr_10", {"kind": "local_react", "group_id": 10, "reaction": "march_to_guns", "pos": [18600, 16500], "battle_id": "bt_1", "level": "ALERTED"}, 200.0)
+        self.assertEqual(pipe.wm.groups[10].last_order_kind, "local_react")
+        ok_override, rsn_override = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 10, "order": "creep_flank", "pos": [18620, 16520], "radius": 100}, 1)
+        self.assertTrue(ok_override, rsn_override)
+        pipe.fsm.record_dispatched("act_10", {"kind": "task_maneuver_group", "group_id": 10, "order": "creep_flank", "pos": [18620, 16520]}, 205.0)
+        ok_repeat, rsn_repeat = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 10, "order": "hunt_area", "pos": [18620, 16520], "radius": 100}, 1)
+        self.assertFalse(ok_repeat)
+        self.assertTrue(rsn_repeat.startswith("group_cooldown"))
+
+        # 3. Squad ordered to tactical_withdraw by Hat A must NOT be marched back into combat by local_react for 600s
+        pipe.fsm.record_dispatched("act_wd11", {"kind": "tactical_withdraw", "group_id": 11, "pos": [19100, 16800]}, 210.0)
+        pipe.step({"k": "slice_a", "t": 400.0, "ep": "ep_multi39", "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": f"p{i}", "n": f"P{i}", "p": [18550 + i * 5, 16500, 25], "a": True} for i in range(4)
+        ]}, llm)
+        lr_after_wd: list[dict[str, Any]] = []
+        for dt in range(0, 60, 5):
+            t = 410.0 + dt
+            res = pipe.step({"k": "events", "t": t, "ep": "ep_multi39", "ev": [
+                {"e": "shot", "t": t, "d": {"player": True, "uid": "p0", "name": "P0", "pos": [18550, 16500, 25]}},
+                {"e": "shot", "t": t, "d": {"player": True, "uid": "p1", "name": "P1", "pos": [18555, 16500, 25]}},
+            ]}, llm)
+            lr_after_wd.extend(res["local_reacts"])
+        self.assertFalse(any(r["group_id"] == 11 for r in lr_after_wd))
+
+        # 4. Multi-group dynamic QRF wave consolidates into 1 op_timeline entry per sector
+        pipe.step({
+            "k": "slice_b", "t": 500.0, "ep": "ep_multi39", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_TK", "n": 4, "eff": 4, "p": [18750, 16600, 30], "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_TK", "n": 4, "eff": 4, "p": [18780, 16620, 30], "srr": True, "lrp": True},
+                {"gid": 20, "sd": "GUER", "fac": "IND_F", "n": 4, "eff": 4, "p": [10950, 13430, 20], "srr": True, "lrp": True},
+                {"gid": 21, "sd": "GUER", "fac": "IND_F", "n": 2, "eff": 2, "p": [10960, 13440, 20], "srr": True, "lk": True, "lkr": "garrison"},
+                {"gid": 90, "sd": "EAST", "fac": "CUP_O_TK", "n": 3, "eff": 3, "p": [14450, 17615, 20], "vc": "CUP_O_BTR80A_SLA", "vk": "ARMORED_LR", "qt": True, "srr": True, "lrp": True},
+                {"gid": 91, "sd": "EAST", "fac": "CUP_O_TK", "n": 1, "eff": 1, "p": [14460, 17620, 20], "vc": "CUP_O_Ural_Open_SLA", "vk": "TRANSPORT", "qt": True, "srr": True, "lrp": True},
+                {"gid": 92, "sd": "EAST", "fac": "CUP_O_TK", "n": 6, "eff": 6, "p": [14460, 17620, 20], "vc": "CUP_O_Ural_Open_SLA", "vk": "TRANSPORT", "qt": True, "srr": True, "lrp": True},
+            ],
+        }, llm)
+        qrf_tl = [ev for ev in pipe.picture.op_timeline if ev["key"].startswith("qrf:")]
+        self.assertEqual(len(qrf_tl), 1)
+
+        # 5. GUER (IND_F) works cleanly in AUTO mode & HAT_A_SCHEMA documents pos for flares/mortars
+        ok_guer, rsn_guer = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 20, "order": "patrol_shift", "pos": [10850, 13350], "radius": 100}, 1)
+        self.assertTrue(ok_guer, rsn_guer)
+        schema_any: dict[str, Any] = HAT_A_SCHEMA
+        pos_desc = str(schema_any["properties"]["actions"]["items"]["properties"]["pos"].get("description", ""))
+        self.assertIn("fire_signal_flare", pos_desc)
+        self.assertIn("modulate_mortar", pos_desc)
+
+        # 6. CuratorApp handles 100-command burst without overflow & surfaces SQF err:order_no_comms in AUTO recent_history
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app._llm_busy = True
+        app.handle_ingest({"k": "scan_meta", "t": 0.0, "ep": "ep_app39", "world": "Altis", "worldSize": 30720, "base_pos": [0, 0], "meta": {"opStartTime": 0.0}})
+        app.handle_ingest({"k": "scan_groups", "t": 1.0, "ep": "ep_app39", "g": [{"gid": 5, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [14000, 16000, 20], "srr": True, "lrp": True}]})
+        app.handle_ingest({"k": "scan_done", "t": 2.0, "ep": "ep_app39", "resync": False})
+        with app.lock:
+            for i in range(100):
+                app._enqueue_cmd_locked({"op": "action", "kind": "local_react", "action_id": f"burst_{i}", "group_id": 5, "reaction": "brace", "pos": [14000, 16000]})
+            self.assertEqual(len(app.command_queue), 100)
+        created = app.pipeline.materialize_proposals(
+            "A",
+            {"rationale": "Shift G5.", "actions": [{"kind": "task_maneuver_group", "group_id": 5, "order": "patrol_shift", "pos": [14100, 16050], "radius": 100}]},
+            50, llm, snap_id=1, t_snap=10.0, fsm_st="ACTIVE_CONTACT", dist_intel=[], gt="",
+        )
+        with app.lock:
+            created[0].action_id = app._dispatch_action_locked(created[0].action, 1, 10.0)
+        app.handle_ingest({"k": "action_audit", "t": 12.0, "ep": "ep_app39", "action_id": created[0].action_id, "kind": "task_maneuver_group", "ok": False, "reason": "order_no_comms"})
+        hist = app.pipeline.build_hat_a_payload(llm)["recent_history"]
+        self.assertTrue(any(h["status"] == "REJECTED" and h.get("reason") == "order_no_comms" for h in hist))
+
+        # 7. Epoch switch resets battlefield, reactions, picture, fsm & command_queue cleanly
+        app.handle_ingest({"k": "scan_meta", "t": 5.0, "ep": "ep_app39_next", "world": "Altis", "worldSize": 30720, "base_pos": [0, 0], "meta": {"opStartTime": 5.0}})
+        self.assertEqual(len(app.command_queue), 0)
+        self.assertEqual(len(app.pipeline.battlefield.battles), 0)
+        self.assertEqual(len(app.pipeline.picture.op_timeline), 0)
+        self.assertEqual(app.fsm.state, "STAGING")
+
+    def test_40_qrf_handoff_busy_wake_and_mortar_guards(self) -> None:
+        """QRF dismount re-anchor & check-in graduation, queued Hat A wake under _llm_busy, mortar ammo_types & friendly danger-close."""
+        import time
+
+        from server import CuratorApp
+
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=40, mode="AUTO")
+        pipe.step({
+            "k": "scan_meta", "t": 0.0, "ep": "ep_40", "world": "Altis", "worldSize": 30720,
+            "enemy_sides": ["EAST"], "base_pos": [20776, 7214], "sun": 0.6,
+            "defaults": {"slice_b": {"lkr": "", "srr": True, "b": "AWARE", "lk": False, "qt": False, "mt": []}},
+            "tasks": [["t_1", "ASSIGNED", "Clear Rodopoli", "Clear town", [18750, 16600]]],
+            "markers": [], "meta": {"opStartTime": 0.0},
+        }, llm)
+        pipe.step({
+            "k": "scan_groups", "t": 1.0, "ep": "ep_40",
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 1, "eff": 0, "cap": 1, "p": [18980, 16600, 30], "u": [[18980, 16600, 0, 2, "L", 2]], "lk": True, "lkr": "captive", "srr": False},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 2, "eff": 2, "p": [18000, 16000, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 8, "mt": ["he"], "srr": True, "lrp": True},
+            ],
+        }, llm)
+        pipe.step({"k": "scan_done", "t": 2.0, "ep": "ep_40", "resync": False}, llm)
+
+        # 1. Dynamic QRF spawns 4.4km away in truck -> checked in as SCRIPTED_QRF, not yet orderable
+        pipe.step({
+            "k": "slice_b", "t": 120.0, "ep": "ep_40", "sw": 1, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 1, "eff": 0, "cap": 1, "p": [18980, 16600, 30], "u": [[18980, 16600, 0, 2, "L", 2]], "lk": True, "lkr": "captive", "srr": False},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "n": 2, "eff": 2, "p": [18000, 16000, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 8, "mt": ["he"], "srr": True, "lrp": True},
+                {"gid": 92, "sd": "EAST", "fac": "CUP_O_SLA", "n": 6, "eff": 6, "p": [14460, 17620, 20], "vc": "CUP_O_Ural_Open_SLA", "vk": "TRANSPORT", "qt": True, "srr": True, "lrp": True},
+            ],
+        }, llm)
+        self.assertEqual(pipe.wm.groups[92].role, "SCRIPTED_QRF")
+        self.assertTrue(pipe.picture.groups[92].is_locked_or_qrf)
+        self.assertFalse(any(g["gid"] == 92 for g in pipe.build_hat_a_payload(llm)["available_groups"]))
+        ok_pre, rsn_pre = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 92, "order": "hunt_area", "pos": [18650, 16550], "radius": 120}, 1)
+        self.assertFalse(ok_pre)
+        self.assertIn("SCRIPTED_QRF", rsn_pre)
+
+        # Dismount at AO -> start_pos re-anchors to AO, picture unlocks G92, empty spawn site pruned, maneuver passes leash
+        old_qrf_sid = pipe.picture.groups[92].site_id
+        pipe.step({
+            "k": "slice_b", "t": 240.0, "ep": "ep_40", "sw": 2, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 1, "eff": 0, "cap": 1, "p": [18980, 16600, 30], "u": [[18980, 16600, 0, 2, "L", 2]], "lk": True, "lkr": "captive", "srr": False},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "n": 2, "eff": 2, "p": [18000, 16000, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 8, "mt": ["he"], "srr": True, "lrp": True},
+                {"gid": 92, "sd": "EAST", "fac": "CUP_O_SLA", "n": 6, "eff": 6, "p": [18760, 16610, 30], "vc": "", "vk": "", "qt": False, "srr": True, "lrp": True},
+            ],
+        }, llm)
+        self.assertEqual(pipe.wm.groups[92].role, "MOBILE_RESERVE")
+        self.assertEqual(pipe.wm.groups[92].start_pos[:2], [18760.0, 16610.0])
+        self.assertFalse(pipe.picture.groups[92].is_locked_or_qrf)
+        self.assertEqual(pipe.picture.groups[92].start_pos, [18760, 16610])
+        self.assertEqual(pipe.picture.groups[92].veh_cls, "")
+        self.assertNotIn(old_qrf_sid, pipe.picture.sites)
+        pay = pipe.build_hat_a_payload(llm)
+        self.assertTrue(any(g["gid"] == 92 for g in pay["available_groups"]))
+        ok_post, rsn_post = pipe.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 92, "order": "hunt_area", "pos": [18650, 16550], "radius": 120}, 2)
+        self.assertTrue(ok_post, rsn_post)
+
+        # 2. Mortar ammo_types in Hat A payload + round-type validation + friendly OPFOR danger-close guard
+        fs50 = next(f for f in pay["fire_support"] if f["gid"] == 50)
+        self.assertEqual(fs50.get("ammo_types"), ["he"])
+        ok_ill, rsn_ill = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "illum", "pos": [18500, 16500], "group_id": 50, "rounds": 2}, 2)
+        self.assertFalse(ok_ill)
+        self.assertEqual(rsn_ill, "mortar_no_ammo_type:illum")
+        ok_dc, rsn_dc = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "suppress", "pos": [18720, 16600], "group_id": 50, "rounds": 2}, 2)
+        self.assertFalse(ok_dc)
+        self.assertTrue(rsn_dc.startswith("mortar_danger_close:"))
+        # Clear of live OPFOR (only handcuffed captive G11 is within 80m) -> allowed
+        ok_clr, rsn_clr = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "suppress", "pos": [18950, 16600], "group_id": 50, "rounds": 2}, 2)
+        self.assertTrue(ok_clr, rsn_clr)
+        # Smoke over friendly OPFOR IS allowed when mortar carries smoke rounds
+        pipe.wm.groups[50].mortar_types = ["he", "smoke", "illum"]
+        ok_smk, rsn_smk = pipe.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "smoke", "pos": [18720, 16600], "group_id": 50, "rounds": 2}, 2)
+        self.assertTrue(ok_smk, rsn_smk)
+
+        # 3. Parallel Hat A + Hat B turns (barrier proves true overlap) + same-hat busy wake queuing
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app.handle_ingest({"k": "scan_meta", "t": 0.0, "ep": "ep_app40", "world": "Altis", "worldSize": 30720, "base_pos": [0, 0], "meta": {"opStartTime": 0.0}})
+        app.handle_ingest({
+            "k": "scan_groups", "t": 1.0, "ep": "ep_app40",
+            "g": [
+                {"gid": 5, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [14000, 16000, 20], "srr": True, "lrp": True},
+                {"gid": 6, "sd": "CIV", "fac": "CIV_F", "n": 3, "eff": 3, "p": [14100, 16050, 20]},
+            ],
+        })
+        app.handle_ingest({"k": "scan_done", "t": 2.0, "ep": "ep_app40", "resync": False})
+        app.fsm.state = "ACTIVE_CONTACT"
+        app.wm.mission_time = 200.0
+
+        # Barrier(2) only releases if Hat A and Hat B are genuinely inside llm.decide() at the same time
+        barrier = threading.Barrier(2, timeout=2.0)
+        orig_decide = app.llm.decide
+        seen_hats: list[str] = []
+        seen_lock = threading.Lock()
+
+        def _parallel_decide(hat: str, payload: dict[str, object]) -> tuple[dict[str, object], int, dict[str, object]]:
+            with seen_lock:
+                seen_hats.append(hat)
+                use_barrier = len(seen_hats) <= 2
+            if use_barrier:
+                barrier.wait()
+            return orig_decide(hat, payload)
+
+        app.llm.decide = _parallel_decide  # type: ignore[method-assign]
+        # Single packet wakes BOTH Hat A (ACTIVE_CONTACT cadence) and Hat B (civ_killed) simultaneously
+        app.handle_ingest({"k": "events", "t": 205.0, "ep": "ep_app40", "ev": [{"t": 205.0, "e": "civ_killed", "d": {"gid": 6, "pos": [14100, 16050, 20], "k_player": True}}]})
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (app._llm_busy or len(app.fsm.proposals) < 2):
+            time.sleep(0.02)
+        self.assertEqual(set(seen_hats), {"A", "B"})
+        self.assertTrue(any(p.hat == "A" for p in app.fsm.proposals))
+        self.assertTrue(any(p.hat == "B" for p in app.fsm.proposals))
+        self.assertFalse(app._llm_busy)
+
+        # Director Note wakes Hat A immediately even while Hat B is mid-call
+        app.llm.decide = orig_decide  # type: ignore[method-assign]
+        a_before = sum(1 for p in app.fsm.proposals if p.hat == "A")
+        app._llm_busy_b = True
+        app.add_director_note("Hold the northern ridge", "Zeus")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (app._llm_busy_a or sum(1 for p in app.fsm.proposals if p.hat == "A") <= a_before):
+            time.sleep(0.02)
+        self.assertGreater(sum(1 for p in app.fsm.proposals if p.hat == "A"), a_before)
+        self.assertFalse(app._pending_hat_a_wake)
+        app._llm_busy_b = False
+
+        # Same-hat busy queuing: Director Note while Hat A itself is busy drains right after Hat A completes
+        a_before = sum(1 for p in app.fsm.proposals if p.hat == "A")
+        app._llm_busy_a = True
+        app.add_director_note("Shift south now", "Zeus")
+        self.assertTrue(app._pending_hat_a_wake)
+        self.assertTrue(app._pending_hat_a_urgent)
+        app._run_llm_turn("A")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (app._llm_busy_a or sum(1 for p in app.fsm.proposals if p.hat == "A") < a_before + 2):
+            time.sleep(0.02)
+        self.assertGreaterEqual(sum(1 for p in app.fsm.proposals if p.hat == "A"), a_before + 2)
+        self.assertFalse(app._pending_hat_a_wake)
+
+        # Concurrent LLM failure bumps errors=2 without double-stepping _consecutive_errors backoff
+        err_llm = GeminiCuratorClient(api_key="test-key", dry_mock=False)
+        err_llm.sdk_client = None
+
+        def _boom(*_a: object, **_kw: object) -> tuple[str, dict[str, int]]:
+            raise RuntimeError("429 rate limit")
+
+        err_llm._rest_interactions = _boom  # type: ignore[method-assign]
+        err_llm.decide("A", {})
+        err_llm.decide("B", {})
+        self.assertEqual(err_llm.errors, 2)
+        self.assertEqual(err_llm._consecutive_errors, 1)
+
+        # Epoch reset clears pending Hat A flags
+        app._pending_hat_a_wake = True
+        app._pending_hat_a_urgent = True
+        app.handle_ingest({"k": "scan_meta", "t": 5.0, "ep": "ep_app40_next", "world": "Altis", "worldSize": 30720, "base_pos": [0, 0], "meta": {"opStartTime": 5.0}})
+        self.assertFalse(app._pending_hat_a_wake)
+        self.assertFalse(app._pending_hat_a_urgent)
+
+    def test_41_full_op_lifecycle_integration(self) -> None:
+        """Stateful end-to-end op lifecycle on CuratorApp with real threads, NDJSON command draining, audits, QRF handoff, stand-down, resync, and epoch rollover."""
+        import time
+
+        from server import CuratorApp
+
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app.pipeline.battlefield.los = lambda *a, **k: True  # type: ignore[method-assign]
+        ep = "ep_lifecycle_41"
+        drained_cmds: list[dict[str, object]] = []
+        last_cseq = 0
+
+        def ingest(pkt: dict[str, object]) -> list[dict[str, object]]:
+            nonlocal last_cseq
+            raw_ndjson = app.handle_ingest(pkt, ack_cseq=last_cseq)
+            batch: list[dict[str, object]] = []
+            for line in raw_ndjson.splitlines():
+                if not line.strip():
+                    continue
+                cmd = json.loads(line)
+                cseq = int(cmd.get("_cseq", 0))
+                if cseq > 0:
+                    self.assertGreater(cseq, last_cseq)
+                    last_cseq = cseq
+                batch.append(cmd)
+                drained_cmds.append(cmd)
+            return batch
+
+        # Phase 1: Scan & staging (HQ core garrison, patrol, reserve, mortar, sleeper, civilians)
+        ingest({
+            "k": "scan_meta", "t": 0.0, "ep": ep, "world": "Altis", "worldSize": 30720,
+            "opName": "Operation Lifecycle", "has_mco_op": True, "enemy_sides": ["EAST"], "base_pos": [20776, 7214], "sun": 0.65,
+            "defaults": {"slice_b": {"lkr": "", "srr": True, "b": "AWARE", "lk": False, "qt": False, "mt": []}},
+            "tasks": [["t_obj1", "ASSIGNED", "Clear Rodopoli", "Clear town", [18750, 16600]]],
+            "markers": [{"id": "mco_nai_t_obj1", "p": [18750, 16600], "sz": [350, 350]}],
+            "meta": {"opStartTime": 0.0, "runId": 1},
+        })
+        ingest({
+            "k": "scan_groups", "t": 1.0, "ep": ep,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "lk": True, "lkr": "garrison", "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 4, "eff": 4, "p": [18820, 16640, 30], "u": [[18820, 16640, 0, 0, "L", 2]], "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 12, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 5, "eff": 5, "p": [19150, 16850, 35], "u": [[19150, 16850, 0, 0, "L", 3]], "srr": True, "lrp": True, "wp": 1},
+                {"gid": 13, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 3, "eff": 3, "p": [18770, 16610, 30], "lk": True, "lkr": "sleeper", "srr": False},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "fcoef": 1.0, "n": 2, "eff": 2, "p": [18050, 16100, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 12, "mt": ["he", "smoke"], "srr": True, "lrp": True},
+                {"gid": 60, "sd": "CIV", "fac": "CIV_F", "n": 4, "eff": 4, "p": [18700, 16560, 30]},
+            ],
+        })
+        ingest({"k": "scan_done", "t": 2.0, "ep": ep, "resync": False})
+        self.assertEqual(app.fsm.state, "STAGING")
+        self.assertEqual(app.picture.groups[50].mortar_types, ["he", "smoke"])
+
+        # Phase 2: Players depart base -> LIVING_WORLD, zero combat orders yet
+        ingest({"k": "slice_a", "t": 60.0, "ep": ep, "spec": [], "fobs": [], "rps": [], "p": [
+            {"uid": "u1", "n": "P1", "p": [18450, 16450, 25], "a": True},
+            {"uid": "u2", "n": "P2", "p": [18460, 16455, 25], "a": True},
+        ]})
+        self.assertEqual(app.fsm.state, "LIVING_WORLD")
+        self.assertFalse(any(c.get("op") == "action" for c in drained_cmds))
+
+        # Phase 3: Contact + sustained firefight + civ_killed -> local_react, Hat A + Hat B threads, audit round-trip
+        for step_i in range(6):
+            t_ev = 120.0 + step_i * 6.0
+            ingest({"k": "events", "t": t_ev, "ep": ep, "ev": [
+                {"t": t_ev, "e": "shot", "d": {"player": True, "uid": "u1", "name": "P1", "pos": [18550, 16500, 25]}},
+                {"t": t_ev + 1.0, "e": "shot", "d": {"player": False, "gid": 10, "side": "EAST", "pos": [18750, 16600, 30]}},
+            ]})
+        ingest({
+            "k": "slice_b", "t": 158.0, "ep": ep, "sw": 1, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "b": "COMBAT", "lk": True, "lkr": "garrison", "srr": True, "lrp": True, "k": [["P1", 3.2, True, 157.0, 4.0, [18550, 16500, 25], 1.0]]},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18820, 16640, 30], "u": [[18820, 16640, 0, 0, "L", 2]], "b": "COMBAT", "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 12, "sd": "EAST", "fac": "CUP_O_SLA", "n": 5, "eff": 5, "p": [19150, 16850, 35], "u": [[19150, 16850, 0, 0, "L", 3]], "b": "AWARE", "srr": True, "lrp": True, "wp": 1},
+                {"gid": 13, "sd": "EAST", "fac": "CUP_O_SLA", "n": 3, "eff": 3, "p": [18770, 16610, 30], "lk": True, "lkr": "sleeper", "srr": False},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "n": 2, "eff": 2, "p": [18050, 16100, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 12, "mt": ["he", "smoke"], "srr": True, "lrp": True},
+                {"gid": 60, "sd": "CIV", "fac": "CIV_F", "n": 4, "eff": 4, "p": [18700, 16560, 30]},
+            ],
+        })
+        ingest({"k": "events", "t": 195.0, "ep": ep, "ev": [{"t": 195.0, "e": "civ_killed", "d": {"gid": 60, "pos": [18700, 16560, 30], "k_player": True}}]})
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and (app._llm_busy or not any(p.hat == "A" for p in app.fsm.proposals) or not any(p.hat == "B" for p in app.fsm.proposals)):
+            time.sleep(0.02)
+        ingest({"k": "slice_c", "t": 198.0, "ep": ep, "fps": 48, "ai": 22})
+        self.assertEqual(app.fsm.state, "ACTIVE_CONTACT")
+        self.assertTrue(any(c.get("kind") == "local_react" for c in drained_cmds))
+        self.assertTrue(any(p.hat == "A" for p in app.fsm.proposals))
+        self.assertTrue(any(p.hat == "B" for p in app.fsm.proposals))
+        lr_cmd = next(c for c in drained_cmds if c.get("kind") == "local_react")
+        ingest({"k": "action_audit", "t": 199.0, "ep": ep, "action_id": lr_cmd["action_id"], "kind": "local_react", "ok": True, "reason": "ok"})
+        # Reject an executed proposal via action_audit and confirm rollback
+        exec_pr = next((p for p in app.fsm.proposals if p.status == "executed" and p.action_id), None)
+        if exec_pr is not None:
+            ingest({"k": "action_audit", "t": 200.0, "ep": ep, "action_id": exec_pr.action_id, "kind": exec_pr.action.get("kind", ""), "ok": False, "reason": "order_no_comms"})
+            self.assertEqual(exec_pr.status, "rejected")
+            self.assertEqual(exec_pr.sqf_audit, "err:order_no_comms")
+
+        # Phase 4: Scripted QRF spawns 4km out -> dismounts at AO -> re-anchored & orderable + Director Note while Hat B busy
+        ingest({
+            "k": "slice_b", "t": 220.0, "ep": ep, "sw": 2, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "b": "COMBAT", "lk": True, "lkr": "garrison", "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18820, 16640, 30], "u": [[18820, 16640, 0, 0, "L", 2]], "b": "COMBAT", "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 12, "sd": "EAST", "fac": "CUP_O_SLA", "n": 5, "eff": 5, "p": [19150, 16850, 35], "u": [[19150, 16850, 0, 0, "L", 3]], "b": "AWARE", "srr": True, "lrp": True, "wp": 1},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "n": 2, "eff": 2, "p": [18050, 16100, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 12, "mt": ["he", "smoke"], "srr": True, "lrp": True},
+                {"gid": 92, "sd": "EAST", "fac": "CUP_O_SLA", "n": 6, "eff": 6, "p": [14600, 17500, 20], "vc": "CUP_O_Ural_Open_SLA", "vk": "TRANSPORT", "qt": True, "srr": True, "lrp": True},
+            ],
+        })
+        self.assertTrue(app.picture.groups[92].is_locked_or_qrf)
+        ingest({
+            "k": "slice_b", "t": 260.0, "ep": ep, "sw": 3, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18750, 16600, 30], "u": [[18750, 16600, 0, 0, "L", 1]], "b": "AWARE", "lk": True, "lkr": "garrison", "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18820, 16640, 30], "u": [[18820, 16640, 0, 0, "L", 2]], "b": "COMBAT", "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 12, "sd": "EAST", "fac": "CUP_O_SLA", "n": 5, "eff": 5, "p": [19150, 16850, 35], "u": [[19150, 16850, 0, 0, "L", 3]], "b": "AWARE", "srr": True, "lrp": True, "wp": 1},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "n": 2, "eff": 2, "p": [18050, 16100, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 12, "mt": ["he", "smoke"], "srr": True, "lrp": True},
+                {"gid": 92, "sd": "EAST", "fac": "CUP_O_SLA", "n": 6, "eff": 6, "p": [18780, 16630, 30], "vc": "", "vk": "", "qt": False, "srr": True, "lrp": True},
+            ],
+        })
+        self.assertFalse(app.picture.groups[92].is_locked_or_qrf)
+        ok_qrf, rsn_qrf = app.fsm.validate_action("A", {"kind": "task_maneuver_group", "group_id": 92, "order": "cqb_clear", "pos": [18700, 16580], "radius": 100}, app.wm.snapshot_id)
+        self.assertTrue(ok_qrf, rsn_qrf)
+
+        a_before = sum(1 for p in app.fsm.proposals if p.hat == "A")
+        app._llm_busy_b = True
+        app.add_director_note("Counterattack from the east", "Zeus")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (app._llm_busy_a or sum(1 for p in app.fsm.proposals if p.hat == "A") <= a_before):
+            time.sleep(0.02)
+        app._llm_busy_b = False
+        self.assertGreater(sum(1 for p in app.fsm.proposals if p.hat == "A"), a_before)
+
+        # Phase 5: Mortar guards (round types + friendly danger-close)
+        self.assertEqual(app.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "illum", "pos": [18550, 16500], "group_id": 50, "rounds": 2}, app.wm.snapshot_id), (False, "mortar_no_ammo_type:illum"))
+        self.assertTrue(app.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "suppress", "pos": [18740, 16600], "group_id": 50, "rounds": 2}, app.wm.snapshot_id)[1].startswith("mortar_danger_close:"))
+        self.assertTrue(app.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "smoke", "pos": [18740, 16600], "group_id": 50, "rounds": 2}, app.wm.snapshot_id)[0])
+        self.assertTrue(app.fsm.validate_action("A", {"kind": "modulate_mortar", "action": "suppress", "pos": [18550, 16500], "group_id": 50, "rounds": 2}, app.wm.snapshot_id)[0])
+
+        # Phase 6: Quiet period -> REORGANIZE & stand_down_group command emitted over NDJSON wire
+        app.wm.groups[11].in_combat_episode = True
+        app.wm.groups[11].last_combat_activity = 260.0
+        app.wm.groups[11].last_order_time = 200.0
+        ingest({
+            "k": "slice_b", "t": 900.0, "ep": ep, "sw": 4, "fin": True,
+            "g": [
+                {"gid": 10, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18750, 16600, 30], "b": "AWARE", "lk": True, "lkr": "garrison", "srr": True, "lrp": True},
+                {"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18820, 16640, 30], "b": "COMBAT", "srr": True, "lrp": True, "wp": 4, "lt": "taskPatrol"},
+                {"gid": 12, "sd": "EAST", "fac": "CUP_O_SLA", "n": 5, "eff": 5, "p": [19150, 16850, 35], "b": "AWARE", "srr": True, "lrp": True, "wp": 1},
+                {"gid": 50, "sd": "EAST", "fac": "CUP_O_SLA", "n": 2, "eff": 2, "p": [18050, 16100, 30], "vc": "O_Mortar_01_F", "vk": "STATIC_MORTAR", "ma": 12, "mt": ["he", "smoke"], "srr": True, "lrp": True},
+                {"gid": 92, "sd": "EAST", "fac": "CUP_O_SLA", "n": 6, "eff": 6, "p": [18780, 16630, 30], "b": "AWARE", "srr": True, "lrp": True},
+            ],
+        })
+        self.assertIn(app.fsm.state, ("REORGANIZE", "LIVING_WORLD"))
+        self.assertTrue(any(c.get("kind") == "stand_down_group" and c.get("group_id") == 11 for c in drained_cmds))
+
+        # Phase 7: Mid-op resync + clean epoch rollover + UI snapshot JSON integrity
+        ingest({"k": "scan_meta", "t": 910.0, "ep": ep, "resync": True, "world": "Altis", "worldSize": 30720, "enemy_sides": ["EAST"], "base_pos": [20776, 7214], "meta": {"opStartTime": 0.0}})
+        ingest({"k": "scan_groups", "t": 911.0, "ep": ep, "g": [{"gid": 11, "sd": "EAST", "fac": "CUP_O_SLA", "n": 4, "eff": 4, "p": [18820, 16640, 30], "b": "AWARE", "srr": True, "lrp": True}]})
+        ingest({"k": "scan_done", "t": 912.0, "ep": ep, "resync": True})
+        self.assertFalse(app.fsm.awaiting_resync)
+        self.assertTrue(json.dumps(app.ui_state()))
+        self.assertEqual(app.llm.errors, 0)
+
+        # Wait for any background mock turns before rolling epoch
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and app._llm_busy:
+            time.sleep(0.02)
+        ingest({"k": "scan_meta", "t": 5.0, "ep": "ep_lifecycle_41_next", "world": "Altis", "worldSize": 30720, "base_pos": [20776, 7214], "meta": {"opStartTime": 5.0}})
+        self.assertEqual(app.fsm.state, "STAGING")
+        self.assertEqual(len(app.pipeline.battlefield.battles), 0)
+        self.assertEqual(len(app.pipeline.picture.op_timeline), 0)
+        self.assertFalse(app._pending_hat_a_wake)
+
+    def test_42_real_recording_smoke_replay(self) -> None:
+        """Smoke-test real anonymized Arma 3 telemetry (.jsonl.zst) across replay determinism, dashboard frames, and live CuratorApp ingest."""
+        import re
+        import time
+
+        import replay
+        from server import CuratorApp, build_replay_frames
+
+        fixture = SIDECAR_DIR.parent / "data" / "test_briarwood_slice.jsonl.zst"
+        self.assertTrue(fixture.is_file(), f"Missing fixture: {fixture}")
+
+        # 1. Privacy hygiene: zero Steam64 IDs in committed fixture
+        raw_text = zstd.decompress(fixture.read_bytes()).decode("utf-8")
+        self.assertIsNone(re.search(r"7656119\d{10}", raw_text))
+
+        # 2. Deterministic offline replay with legacy shot upsampler
+        r1 = replay.run_replay(fixture, no_llm=True, upsample_legacy_shots=True)
+        r2 = replay.run_replay(fixture, no_llm=True, upsample_legacy_shots=True)
+        self.assertEqual(r1["decision_digest"], r2["decision_digest"])
+        self.assertGreaterEqual(r1["raw_packets"], 300)
+        self.assertGreaterEqual(r1["sites_discovered"], 15)
+        self.assertGreaterEqual(r1["intel_delivered"], 1)
+        self.assertEqual(r1["final_fsm_state"], "ACTIVE_CONTACT")
+        self.assertEqual(r1["upsample_legacy_shots"]["status"], "on")
+        self.assertGreater(r1["upsample_legacy_shots"]["added"], 0)
+        self.assertGreaterEqual(r1["battlefield"]["sustained"], 1)
+        self.assertGreaterEqual(sum(r1["battlefield"]["local_reacts"].values()), 5)
+        self.assertEqual(r1["llm_metrics"]["errors"], 0)
+
+        # 3. Dashboard replay frame builder handles the .jsonl.zst fixture cleanly
+        frames_res = build_replay_frames(fixture, self.catalog)
+        self.assertEqual(frames_res.get("world"), "Altis")
+        frames = frames_res.get("frames", [])
+        self.assertGreaterEqual(len(frames), 20)
+        ts = [float(fr["mission_time"]) for fr in frames]
+        self.assertEqual(ts, sorted(ts))
+        self.assertTrue(json.dumps(frames_res))
+
+        # 4. Feed every real raw_packet through live CuratorApp in AUTO mode (no crashes, bounded queues, valid UI snapshot)
+        app = CuratorApp(mode="AUTO", dry_mock=True, allow_unauthenticated=True)
+        app.recorder.enabled = False
+        app._llm_busy = True  # deterministic synchronous ingest smoke without racing threads
+        raw_count = 0
+        out_cmds = 0
+        ack = 0
+        for line in raw_text.splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("rec") != "raw_packet":
+                continue
+            raw_count += 1
+            nd = app.handle_ingest(rec["data"], ack_cseq=ack)
+            for cline in nd.splitlines():
+                if not cline.strip():
+                    continue
+                cmd = json.loads(cline)
+                ack = max(ack, int(cmd.get("_cseq", 0)))
+                out_cmds += 1
+        self.assertEqual(raw_count, r1["raw_packets"])
+        self.assertGreater(out_cmds, 0)
+        self.assertLessEqual(len(app.command_queue), 256)
+        self.assertLessEqual(len(app._inflight_cmds), 256)
+        self.assertTrue(json.dumps(app.ui_state()))
+        app._llm_busy = False
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and app._llm_busy:
+            time.sleep(0.01)
 
 
 if __name__ == "__main__":

@@ -20,4 +20,4 @@ exec python3 /app/sidecar/server.py \
     --model "${CURATOR_MODEL:-gemini-helium}" \
     --thinking "${CURATOR_THINKING:-high}" \
     --hat-b-model "${CURATOR_HAT_B_MODEL:-gemini-helium}" \
-    --hat-b-thinking "${CURATOR_HAT_B_THINKING:-high}"
+    --hat-b-thinking "${CURATOR_HAT_B_THINKING:-medium}"

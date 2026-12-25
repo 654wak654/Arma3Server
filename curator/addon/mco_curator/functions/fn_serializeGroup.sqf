@@ -99,16 +99,39 @@ private _vehKind = if (!_inVeh) then { "" } else {
     }
 };
 
+private _isCargoOnly =
+    _inVeh
+    && { !(_v isKindOf "StaticWeapon") }
+    && {
+        ({
+            (_x isEqualTo (driver _v))
+            || { _x isEqualTo (gunner _v) }
+            || { _x isEqualTo (commander _v) }
+            || { _x isEqualTo (effectiveCommander _v) }
+        } count _alive) == 0
+    };
+private _hasOtherCargo =
+    _inVeh
+    && { !(_v isKindOf "StaticWeapon") }
+    && { ((crew _v) findIf { alive _x && { (group _x) isNotEqualTo _grp } }) >= 0 };
 private _qrfTransit = _grp getVariable ["mco_curator_qrf_transit", false];
 if (!_isInitial && { _qrfTransit }) then {
     private _qrfAge = CBA_missionTime - (_grp getVariable ["mco_curator_qrf_since", CBA_missionTime]);
     private _dismounted = !_inVeh;
-    private _groundArrived = (!(_v isKindOf "Air")) && { (behaviour _ldr == "COMBAT") || { (_qrfAge > 45) && { count (waypoints _grp) <= 1 } && { abs (speed _v) <= 3 } } };
+    private _groundArrived =
+        (!(_v isKindOf "Air"))
+        && { !_isCargoOnly }
+        && { !_hasOtherCargo || { _qrfAge > 180 } }
+        && {
+            (behaviour _ldr == "COMBAT")
+            || { (_qrfAge > 45) && { ((currentWaypoint _grp) >= count (waypoints _grp)) || { count (waypoints _grp) <= 1 } } && { abs (speed _v) <= 3 } }
+        };
     if (_dismounted || { _groundArrived }) then {
         _grp setVariable ["mco_curator_qrf_transit", false];
         _qrfTransit = false;
     };
 };
+if (_isCargoOnly) then { _qrfTransit = true; };
 
 private _eff = _alive select {
     !(_x getVariable ["ACE_isUnconscious", false])
@@ -128,9 +151,15 @@ private _hasAt = ({ (secondaryWeapon _x) != "" } count _eff) > 0;
 private _vehMob = if (_inVeh) then { canMove _v } else { true };
 private _vehGun = if (_inVeh) then { canFire _v } else { true };
 private _mortarAmmo = -1;
+private _mortarTypes = [];
 if (_inVeh && { _v isKindOf "StaticMortar" }) then {
     _mortarAmmo = 0;
     { _mortarAmmo = _mortarAmmo + (_x select 1); } forEach (magazinesAmmo _v);
+    private _mags = (getArtilleryAmmo [_v]) apply { toLowerANSI _x };
+    if ((_mags findIf { (_x find "he" >= 0) || { _x find "shell" >= 0 } }) >= 0) then { _mortarTypes pushBack "he"; };
+    if ((_mags findIf { _x find "smoke" >= 0 }) >= 0) then { _mortarTypes pushBack "smoke"; };
+    if ((_mags findIf { (_x find "illum" >= 0) || { _x find "flare" >= 0 } }) >= 0) then { _mortarTypes pushBack "illum"; };
+    if (_mortarTypes isEqualTo [] && { !(_mags isEqualTo []) }) then { _mortarTypes pushBack "he"; };
 };
 
 private _fac = faction _ldr;
@@ -181,6 +210,7 @@ private _row = createHashMapFromArray [
     ["vmob", _vehMob],
     ["vgun", _vehGun],
     ["ma", _mortarAmmo],
+    ["mt", _mortarTypes],
     ["ldr", typeOf _ldr],
     ["rnk", rank _ldr],
     ["wp", count (waypoints _grp)],

@@ -67,8 +67,22 @@ private _isProtected = {
         || { _swIdx >= 0 && { count _alive <= 2 } && { _ldr distance2D (vehicle (_alive select _swIdx)) < 25 } };
     if (_isStaticCrew) exitWith { "static_crew" };
     private _v = vehicle _ldr;
-    // Respect in-transit SCRIPTED_QRF (airborne heli or mounted convoy) until dismount/arrival
+    // Respect in-transit SCRIPTED_QRF (airborne heli, mounted convoy, or cargo-only passenger squad) until dismount/arrival
     if (_v isKindOf "Air") exitWith { "in_transit_air" };
+    if (
+        _v isNotEqualTo _ldr
+        && { !(_v isKindOf "StaticWeapon") }
+        && {
+            ({
+                (_x isEqualTo (driver _v))
+                || { _x isEqualTo (gunner _v) }
+                || { _x isEqualTo (commander _v) }
+                || { _x isEqualTo (effectiveCommander _v) }
+            } count _alive) == 0
+        }
+    ) exitWith {
+        "in_transit_cargo"
+    };
     if (_v isNotEqualTo _ldr && { _grp getVariable ["mco_curator_qrf_transit", false] }) exitWith { "in_transit_qrf" };
     ""
 };
@@ -415,6 +429,7 @@ switch (_kind) do {
         if (_splitDone) exitWith {};
 
         [_grp] call _bumpOrderSeq;
+        [_grp] call CBA_fnc_clearWaypoints;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
         { _x doWatch objNull; } forEach (units _grp);
@@ -458,7 +473,8 @@ switch (_kind) do {
         };
 
         [_grp] call _wakeGrp;
-        [_grp] call _bumpOrderSeq;
+        private _orderSeq = [_grp] call _bumpOrderSeq;
+        [_grp] call CBA_fnc_clearWaypoints;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
         { _x doWatch objNull; } forEach (units _grp);
@@ -512,7 +528,51 @@ switch (_kind) do {
                 _wpS setWaypointSpeed "LIMITED";
             };
             case "cqb_clear": {
-                [_grp, _pos, _rad min 150, 21] spawn lambs_wp_fnc_taskCQB;
+                private _cqbRad = _rad min 150;
+                private _hasBld = ((nearestObjects [_pos, ["House", "Building"], _cqbRad]) findIf {
+                    damage _x < 0.7 && { count (_x buildingPos -1) >= 1 }
+                }) >= 0;
+                if (!_hasBld) then {
+                    private _wpM = _grp addWaypoint [_pos, 30];
+                    _wpM setWaypointType "MOVE";
+                    _wpM setWaypointBehaviour "AWARE";
+                    _wpM setWaypointSpeed "NORMAL";
+                    _wpM setWaypointCompletionRadius 40;
+                    private _wpS = _grp addWaypoint [_pos, (_rad min 150) max 60];
+                    _wpS setWaypointType "SAD";
+                    _wpS setWaypointBehaviour "AWARE";
+                    _wpS setWaypointSpeed "LIMITED";
+                } else {
+                    if (((leader _grp) distance2D _pos) <= _cqbRad) then {
+                        [_grp, _pos, _cqbRad, 21] spawn lambs_wp_fnc_taskCQB;
+                    } else {
+                        private _wpM = _grp addWaypoint [_pos, 25];
+                        _wpM setWaypointType "MOVE";
+                        _wpM setWaypointBehaviour "AWARE";
+                        _wpM setWaypointSpeed "NORMAL";
+                        _wpM setWaypointCompletionRadius 45;
+                        [
+                            {
+                                params ["_g", "_dest", "_cRad", "_seq"];
+                                isNull _g
+                                || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }
+                                || { ({ alive _x } count units _g) == 0 }
+                                || { ((leader _g) distance2D _dest) <= _cRad }
+                            },
+                            {
+                                params ["_g", "_dest", "_cRad", "_seq"];
+                                if (isNull _g || { (_g getVariable ["mco_curator_orderSeq", 0]) != _seq }) exitWith {};
+                                if (({ alive _x } count units _g) == 0) exitWith {};
+                                if (_g getVariable ["mco_curator_locked", false]) exitWith {};
+                                [_g] call CBA_fnc_clearWaypoints;
+                                [_g, _dest, _cRad, 21] spawn lambs_wp_fnc_taskCQB;
+                            },
+                            [_grp, _pos, _cqbRad, _orderSeq],
+                            240,
+                            {}
+                        ] call CBA_fnc_waitUntilAndExecute;
+                    };
+                };
             };
             case "assault_pos": {
                 if ((vehicle (leader _grp)) isEqualTo (leader _grp)) then {
@@ -585,6 +645,7 @@ switch (_kind) do {
         };
 
         private _orderSeq = [_grp] call _bumpOrderSeq;
+        [_grp] call CBA_fnc_clearWaypoints;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
         { _x doWatch objNull; } forEach (units _grp);
@@ -598,18 +659,18 @@ switch (_kind) do {
             if (({ alive _x } count units _g) == 0) exitWith {};
             if (_g getVariable ["mco_curator_locked", false]) exitWith {};
             [_g, "AUTO"] call _unstickFn;
+            _g setCombatMode "YELLOW";
+            _g setSpeedMode "LIMITED";
             private _l = leader _g;
             private _v = vehicle _l;
             private _foot = _v isEqualTo _l;
             private _landV = !_foot && { !(_v isKindOf "Air") } && { !(_v isKindOf "Ship") };
-            private _blds = if (_foot) then {
-                nearestObjects [_dest, ["House", "Building"], 90] select {
+            private _hasBld = _foot && {
+                ((nearestObjects [_dest, ["House", "Building"], 90]) findIf {
                     damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
-                }
-            } else {
-                []
+                }) >= 0
             };
-            if !(_blds isEqualTo []) then {
+            if (_hasBld) then {
                 [_g, _dest, 90, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
                 _g setBehaviour "AWARE";
             } else {
@@ -657,13 +718,13 @@ switch (_kind) do {
             private _wLand = !(_v isKindOf "Air") && { !(_v isKindOf "Ship") };
             private _wPos = if (_wLand) then { [_pos, 250] call _snapRoad } else { _pos };
             _grp setBehaviourStrong "AWARE";
-            _grp setCombatMode "BLUE";
+            _grp setCombatMode "GREEN";
             _grp enableAttack false;
             _grp setSpeedMode "FULL";
             private _wpW = _grp addWaypoint [_wPos, if (_wLand) then { 0 } else { 25 }];
             _wpW setWaypointType "MOVE";
             _wpW setWaypointBehaviour "AWARE";
-            _wpW setWaypointCombatMode "BLUE";
+            _wpW setWaypointCombatMode "GREEN";
             _wpW setWaypointSpeed "FULL";
             _wpW setWaypointCompletionRadius (if (_wLand) then { 25 } else { 45 });
             [
@@ -824,11 +885,28 @@ switch (_kind) do {
         };
 
         if (_pos isEqualTo []) exitWith { [false, "bad_pos"] call _audit; };
+        if (
+            (_mAct in ["suppress", "he"])
+            && {
+                (allGroups findIf {
+                    (side _x in _enemySides)
+                    && {
+                        ({
+                            alive _x
+                            && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+                            && { (_x distance2D _pos) < 80 }
+                        } count units _x) > 0
+                    }
+                }) >= 0
+            }
+        ) exitWith {
+            [false, "mortar_danger_close"] call _audit;
+        };
         private _fired = false;
         private _needles = switch (_mAct) do {
             case "illum": { ["illum", "flare"] };
             case "smoke": { ["smoke"] };
-            default { ["he"] };
+            default { ["he", "shell"] };
         };
         {
             private _m = _x;
@@ -911,14 +989,25 @@ switch (_kind) do {
                     };
                 } else {
                     if (_mood == "flee_away") then {
-                        private _dir = _pos getDir _x;
-                        private _dest = _x getPos [220 + random 130, _dir + (random 40) - 20];
-                        _g setSpeedMode "FULL";
-                        _x doMove _dest;
+                        private _civ = _x;
+                        private _dir = _pos getDir _civ;
+                        private _dest = _civ getPos [220 + random 130, _dir + (random 40) - 20];
+                        if (surfaceIsWater _dest) then {
+                            {
+                                private _cand = _civ getPos [180 + random 90, (_dir + _x) mod 360];
+                                if !(surfaceIsWater _cand) exitWith { _dest = _cand; };
+                            } forEach [90, -90, 135, -135, 180];
+                        };
+                        if !(surfaceIsWater _dest) then {
+                            _g setSpeedMode "FULL";
+                            _civ doMove _dest;
+                        };
                     } else {
                         private _dest = _pos getPos [40 + random 120, random 360];
-                        _g setSpeedMode "LIMITED";
-                        _x doMove _dest;
+                        if !(surfaceIsWater _dest) then {
+                            _g setSpeedMode "LIMITED";
+                            _x doMove _dest;
+                        };
                     };
                 };
                 if ((_forEachIndex mod 2) == 1) then { sleep 0.05; };
@@ -949,44 +1038,51 @@ switch (_kind) do {
         };
         if (_cars isEqualTo []) exitWith { [false, "no_civ_traffic_in_radius"] call _audit; };
 
-        {
-            private _v = _x;
-            private _drv = driver _v;
-            private _g = group _drv;
-            [_g] call _wakeGrp;
-            _g setVariable ["lambs_danger_disableGroupAI", true];
-            _drv setVariable ["lambs_danger_disableAI", true];
-            [_g] call CBA_fnc_clearWaypoints;
-            _g setBehaviour "AWARE";
-            if ((_v distance2D _pos) <= 180) then {
-                _v forceSpeed 0;
-                _g leaveVehicle _v;
-                private _blds = nearestObjects [_v, ["House", "Building"], 100] select { damage _x < 0.7 && { count (_x buildingPos -1) >= 2 } };
-                if !(_blds isEqualTo []) then {
-                    private _shelterPos = selectRandom ((_blds select 0) buildingPos -1);
-                    [
-                        { params ["_u"]; !alive _u || { vehicle _u isEqualTo _u } },
-                        {
-                            params ["_u", "_dest"];
-                            if (alive _u && { vehicle _u isEqualTo _u }) then {
-                                _u forceSpeed -1;
-                                (group _u) setSpeedMode "FULL";
-                                _u doMove _dest;
-                            };
-                        },
-                        [_drv, _shelterPos],
-                        8
-                    ] call CBA_fnc_waitUntilAndExecute;
+        [_cars, _pos, _wakeGrp, _snapRoad] spawn {
+            params ["_cars", "_pos", "_wakeGrp", "_snapRoad"];
+            {
+                private _v = _x;
+                if (isNull _v || { !alive _v }) then { continue };
+                private _drv = driver _v;
+                if (isNull _drv || { !alive _drv }) then { continue };
+                private _g = group _drv;
+                [_g] call _wakeGrp;
+                _g setVariable ["lambs_danger_disableGroupAI", true];
+                _drv setVariable ["lambs_danger_disableAI", true];
+                [_g] call CBA_fnc_clearWaypoints;
+                _g setBehaviour "AWARE";
+                if ((_v distance2D _pos) <= 180) then {
+                    _v forceSpeed 0;
+                    _g leaveVehicle _v;
+                    private _nearB = nearestObjects [_v, ["House", "Building"], 100];
+                    private _bIdx = _nearB findIf { damage _x < 0.7 && { count (_x buildingPos -1) >= 2 } };
+                    if (_bIdx >= 0) then {
+                        private _shelterPos = selectRandom ((_nearB select _bIdx) buildingPos -1);
+                        [
+                            { params ["_u"]; !alive _u || { vehicle _u isEqualTo _u } },
+                            {
+                                params ["_u", "_dest"];
+                                if (alive _u && { vehicle _u isEqualTo _u }) then {
+                                    _u forceSpeed -1;
+                                    (group _u) setSpeedMode "FULL";
+                                    _u doMove _dest;
+                                };
+                            },
+                            [_drv, _shelterPos],
+                            8
+                        ] call CBA_fnc_waitUntilAndExecute;
+                    };
+                } else {
+                    private _away = (_pos getDir _v) + (random 60) - 30;
+                    private _detour = [_v getPos [450, _away], 250] call _snapRoad;
+                    private _wp = _g addWaypoint [_detour, 0];
+                    _wp setWaypointType "MOVE";
+                    _wp setWaypointBehaviour "AWARE";
+                    _wp setWaypointSpeed "NORMAL";
                 };
-            } else {
-                private _away = (_pos getDir _v) + (random 60) - 30;
-                private _detour = [_v getPos [450, _away], 250] call _snapRoad;
-                private _wp = _g addWaypoint [_detour, 0];
-                _wp setWaypointType "MOVE";
-                _wp setWaypointBehaviour "AWARE";
-                _wp setWaypointSpeed "NORMAL";
-            };
-        } forEach _cars;
+                sleep 0.05;
+            } forEach _cars;
+        };
 
         [true, format ["civ_diverted:%1", count _cars]] call _audit;
     };
@@ -999,10 +1095,20 @@ switch (_kind) do {
         if (_fromPos isEqualTo [] || { _toPos isEqualTo [] }) exitWith { [false, "bad_pos"] call _audit; };
         if (count allUnits >= 260) exitWith { [false, "ai_cap_reached"] call _audit; };
 
-        // Pick faction-authentic enemy classes from live mission units (never mismatched)
+        // Pick faction-authentic enemy classes from live mission combat units (never HVTs, sleepers, triggermen, or captives)
         private _eSide = east;
         private _ePool = ["O_G_Soldier_F", "O_G_Soldier_AR_F", "O_G_Soldier_SL_F"];
-        private _missionEnemies = allUnits select { alive _x && { side group _x in _enemySides } && { vehicle _x isEqualTo _x } };
+        private _missionEnemies = allUnits select {
+            alive _x
+            && { side group _x in _enemySides }
+            && { vehicle _x isEqualTo _x }
+            && { !(captive _x) }
+            && { !(_x getVariable ["ace_captives_isHandcuffed", false]) }
+            && { !(_x getVariable ["mco_is_hvt", false]) }
+            && { !(_x getVariable ["mco_is_triggerman", false]) }
+            && { (combatMode group _x) isNotEqualTo "BLUE" }
+            && { (primaryWeapon _x) != "" }
+        };
         if !(_missionEnemies isEqualTo []) then {
             private _sample = selectRandom _missionEnemies;
             _eSide = side group _sample;
@@ -1020,8 +1126,14 @@ switch (_kind) do {
             // Scheduled search for clear road/ground spot (avoids unscheduled server frame spikes)
             private _spawnPos = _fromPos;
             if (_sKind == "civ_vehicle") then {
-                private _rds = _fromPos nearRoads 120;
-                if !(_rds isEqualTo []) then { _spawnPos = getPosATL (_rds select 0); };
+                private _rds = (_fromPos nearRoads 120) select { count (roadsConnectedTo _x) > 0 };
+                if (_rds isEqualTo []) then { _rds = _fromPos nearRoads 120; };
+                private _clearRds = _rds select { (nearestObjects [getPosATL _x, ["AllVehicles", "House"], 8]) isEqualTo [] };
+                if !(_clearRds isEqualTo []) then {
+                    _spawnPos = getPosATL (_clearRds select 0);
+                } else {
+                    if !(_rds isEqualTo []) then { _spawnPos = getPosATL (_rds select 0); };
+                };
             } else {
                 _spawnPos = if (!isNil "MCO_OP_FindSafePos") then {
                     [_fromPos, 0, 80, 6, 0.35] call MCO_OP_FindSafePos
@@ -1199,6 +1311,7 @@ switch (_kind) do {
 
         [_grp] call _wakeGrp;
         [_grp] call _bumpOrderSeq;
+        [_grp] call CBA_fnc_clearWaypoints;
         _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
         [_grp, "AUTO"] call _unstickGrp;
         { _x doWatch objNull; } forEach (units _grp);
@@ -1224,7 +1337,15 @@ switch (_kind) do {
                 { _x setWaypointBehaviour "AWARE"; _x setWaypointSpeed "LIMITED"; } forEach (waypoints _grp);
             };
         } else {
-            if (_duty == "GARRISON" && { _onFoot } && { count (nearestObjects [_homePos, ["House", "Building"], 90]) > 0 }) then {
+            if (
+                _duty == "GARRISON"
+                && { _onFoot }
+                && {
+                    ((nearestObjects [_homePos, ["House", "Building"], 90]) findIf {
+                        damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
+                    }) >= 0
+                }
+            ) then {
                 [_grp, _homePos, 85, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
                 _grp setBehaviour "AWARE";
             } else {
@@ -1265,7 +1386,26 @@ switch (_kind) do {
         };
         if (_pos isEqualTo [] && { _reaction != "relax" }) exitWith { [false, "bad_pos"] call _audit; };
         private _moves = _reaction in ["march_to_guns", "release_and_cover"];
-        if (_moves && { (vehicle _ldr) isKindOf "Air" }) exitWith { [false, "in_transit_air"] call _audit; };
+        private _ldrVeh = vehicle _ldr;
+        if (_moves && { _ldrVeh isKindOf "Air" }) exitWith { [false, "in_transit_air"] call _audit; };
+        if (
+            _moves
+            && { _ldrVeh isNotEqualTo _ldr }
+            && { !(_ldrVeh isKindOf "StaticWeapon") }
+            && {
+                ({
+                    (_x isEqualTo (driver _ldrVeh))
+                    || { _x isEqualTo (gunner _ldrVeh) }
+                    || { _x isEqualTo (commander _ldrVeh) }
+                    || { _x isEqualTo (effectiveCommander _ldrVeh) }
+                } count _alive) == 0
+            }
+        ) exitWith {
+            [false, "in_transit_cargo"] call _audit;
+        };
+        if (_moves && { _ldrVeh isNotEqualTo _ldr } && { _grp getVariable ["mco_curator_qrf_transit", false] }) exitWith {
+            [false, "in_transit_qrf"] call _audit;
+        };
         private _eff = _alive select {
             !isPlayer _x
             && { !(_x getVariable ["ACE_isUnconscious", false]) }
@@ -1394,6 +1534,7 @@ switch (_kind) do {
                 };
                 _grp enableAttack true;
                 { _x setUnitPos "AUTO"; _x doFollow (leader _grp); } forEach _eff;
+                [_grp] call CBA_fnc_clearWaypoints;
                 _grp = [_grp, true, true] call lambs_wp_fnc_taskReset;
                 [_grp, "AUTO"] call _unstickGrp;
                 {
@@ -1447,10 +1588,10 @@ switch (_kind) do {
                                 if (({ alive _x } count units _g) == 0) exitWith {};
                                 private _l = leader _g;
                                 if ((vehicle _l) isNotEqualTo _l || { (behaviour _l) == "COMBAT" }) exitWith {};
-                                private _blds = (nearestObjects [_dest, ["House", "Building"], 80]) select {
+                                private _hasBld = ((nearestObjects [_dest, ["House", "Building"], 80]) findIf {
                                     damage _x < 0.7 && { count (_x buildingPos -1) >= 2 }
-                                };
-                                if !(_blds isEqualTo []) then {
+                                }) >= 0;
+                                if (_hasBld) then {
                                     [_g, _dest, 80, [], false, false, -1, false] call lambs_wp_fnc_taskGarrison;
                                     _g setBehaviour "AWARE";
                                     _g enableAttack true;

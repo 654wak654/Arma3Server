@@ -356,12 +356,15 @@ class CuratorApp:
         self.arma_connected = False
         self.last_arma_wall = 0.0
         self.ext_stats: dict[str, Any] = {"ext": "", "sent": 0, "dropped": 0}
-        self.command_queue: collections.deque[dict[str, Any]] = collections.deque(maxlen=64)
-        self._inflight_cmds: collections.deque[tuple[int, float, dict[str, Any]]] = collections.deque(maxlen=64)
+        self.command_queue: collections.deque[dict[str, Any]] = collections.deque(maxlen=256)
+        self._inflight_cmds: collections.deque[tuple[int, float, dict[str, Any]]] = collections.deque(maxlen=256)
         self._cmd_seq: int = 0
         self._last_ext_seq: int = 0
         self.sse_clients: list[queue.Queue[str]] = []
-        self._llm_busy = False
+        self._llm_busy_a = False
+        self._llm_busy_b = False
+        self._pending_hat_a_wake = False
+        self._pending_hat_a_urgent = False
         self._resync_pending = False
         self._last_resync_sent_wall = 0.0
         self._epoch_first_pkt_wall = 0.0
@@ -378,6 +381,15 @@ class CuratorApp:
         self._tile_prefix = os.environ.get("CURATOR_TILES_PREFIX", "map-tiles").strip("/")
         self._maps_prefix = os.environ.get("CURATOR_MAPS_PREFIX", "curator-maps").strip("/")
         self._modpack_bytes: bytes = json.dumps({"vehicles": self.catalog.vehicles}, separators=(",", ":")).encode("utf-8")
+
+    @property
+    def _llm_busy(self) -> bool:
+        return self._llm_busy_a or self._llm_busy_b
+
+    @_llm_busy.setter
+    def _llm_busy(self, value: bool) -> None:
+        self._llm_busy_a = bool(value)
+        self._llm_busy_b = bool(value)
 
     def fetch_atlas(self, world: str) -> IslandAtlas | None:
         w = world.strip()
@@ -458,7 +470,7 @@ class CuratorApp:
     def _enqueue_cmd_locked(self, cmd: dict[str, Any]) -> None:
         if self.wm.epoch and cmd.get("op") != "resync" and "ep" not in cmd:
             cmd["ep"] = self.wm.epoch
-        if len(self.command_queue) >= (self.command_queue.maxlen or 64):
+        if len(self.command_queue) >= (self.command_queue.maxlen or 256):
             sys.stderr.write("[MCO CURATOR] WARNING: command_queue overflow, dropping oldest cmd\n")
         self.command_queue.append(cmd)
 
@@ -521,7 +533,7 @@ class CuratorApp:
                     sys.stderr.write(f"[MCO CURATOR] WARNING: oversized command ({len(enc_chk)} B) dropped: op={cmd.get('op')} kind={cmd.get('kind')}\n")
                     self.fsm.rollback_dispatched(str(cmd.get("action_id", "")), picture=self.picture)
                     continue
-                if len(self._inflight_cmds) >= (self._inflight_cmds.maxlen or 64):
+                if len(self._inflight_cmds) >= (self._inflight_cmds.maxlen or 256):
                     sys.stderr.write("[MCO CURATOR] WARNING: _inflight_cmds overflow, dropping oldest unacked cmd\n")
                 self._inflight_cmds.append((int(cmd["_cseq"]), now_w, cmd))
             # Drop very old unacked commands (>60s wall time) if extension vanished
@@ -613,9 +625,11 @@ class CuratorApp:
                 fallback_epoch=f"op_{int(time.time())}",
             )
             if reset_done:
-                self.command_queue = collections.deque((c for c in self.command_queue if c.get("op") == "resync"), maxlen=64)
-                self._inflight_cmds = collections.deque((item for item in self._inflight_cmds if item[2].get("op") == "resync"), maxlen=64)
+                self.command_queue = collections.deque((c for c in self.command_queue if c.get("op") == "resync"), maxlen=256)
+                self._inflight_cmds = collections.deque((item for item in self._inflight_cmds if item[2].get("op") == "resync"), maxlen=256)
                 self._action_seq = 0
+                self._pending_hat_a_wake = False
+                self._pending_hat_a_urgent = False
                 self._epoch_first_pkt_wall = time.time()
                 if kind != "scan_meta":
                     self._resync_pending = True
@@ -649,7 +663,13 @@ class CuratorApp:
                 self.broadcast_state()
                 return self.drain_commands_ndjson(ack_cseq=ack_cseq)
 
-            res = self.pipeline.step(pkt, self.llm, llm_busy=self._llm_busy, allow_stand_downs=True)
+            res = self.pipeline.step(
+                pkt,
+                self.llm,
+                llm_busy_a=self._llm_busy_a,
+                llm_busy_b=self._llm_busy_b,
+                allow_stand_downs=True,
+            )
             if kind == "scan_meta" and self.wm.atlas is None and self._tile_meta_url:
                 threading.Thread(target=self.fetch_atlas, args=(self.wm.world,), daemon=True).start()
             if kind == "scan_done":
@@ -690,11 +710,20 @@ class CuratorApp:
 
             wake_a = bool(res["wake_a"])
             wake_b = bool(res["wake_b"])
+            if (
+                self._llm_busy_a
+                and self.fsm.has_waking_intel(res["new_intel"])
+                and self.picture.has_orderable_assets()
+                and self.fsm.state not in ("STAGING", "CONCLUDED")
+            ):
+                self._pending_hat_a_wake = True
             if wake_a:
-                self._llm_busy = True
+                self._llm_busy_a = True
+                self._pending_hat_a_wake = False
+                self._pending_hat_a_urgent = False
                 self.fsm.last_hat_a_call = self.wm.mission_time
-            elif wake_b:
-                self._llm_busy = True
+            if wake_b:
+                self._llm_busy_b = True
                 self.fsm.last_hat_b_call = self.wm.mission_time
 
             should_push_state = (
@@ -713,7 +742,7 @@ class CuratorApp:
 
         if wake_a:
             threading.Thread(target=self._run_llm_turn, args=("A",), daemon=True).start()
-        elif wake_b:
+        if wake_b:
             threading.Thread(target=self._run_llm_turn, args=("B",), daemon=True).start()
 
         return self.drain_commands_ndjson(ack_cseq=ack_cseq)
@@ -774,24 +803,47 @@ class CuratorApp:
                         {"proposal": asdict(pr), "prompt": payload, "response": parsed, "usage": rec_usage},
                     )
         finally:
-            wake_b_followup = False
+            next_hat = ""
             with self.lock:
-                self._llm_busy = False
-                if (
-                    hat == "A"
-                    and not self.fsm.awaiting_resync
+                ready = (
+                    not self.fsm.awaiting_resync
                     and self.fsm.mode != "PAUSED"
                     and not (self.fsm.mode == "AUTO" and self.fsm.is_zeus_yielding())
                     and self.llm.is_ready
                     and not self.llm.in_backoff()
-                    and self.fsm.should_wake_hat_b([], has_urgent_note=False)
-                ):
-                    self._llm_busy = True
-                    self.fsm.last_hat_b_call = self.wm.mission_time
-                    wake_b_followup = True
+                )
+                if hat == "A":
+                    self._llm_busy_a = False
+                    if self._pending_hat_a_wake:
+                        urgent = self._pending_hat_a_urgent
+                        self._pending_hat_a_wake = False
+                        self._pending_hat_a_urgent = False
+                        if (
+                            self.fsm.mode != "PAUSED"
+                            and self.llm.is_ready
+                            and not self.llm.in_backoff()
+                            and self.fsm.state not in ("STAGING", "CONCLUDED")
+                            and (
+                                urgent
+                                or (
+                                    ready
+                                    and self.picture.has_orderable_assets()
+                                    and (self.wm.mission_time - self.fsm.last_hat_a_call) >= 12.0
+                                )
+                            )
+                        ):
+                            self._llm_busy_a = True
+                            self.fsm.last_hat_a_call = self.wm.mission_time
+                            next_hat = "A"
+                else:
+                    self._llm_busy_b = False
+                    if ready and self.fsm.should_wake_hat_b([], has_urgent_note=False):
+                        self._llm_busy_b = True
+                        self.fsm.last_hat_b_call = self.wm.mission_time
+                        next_hat = "B"
         self.broadcast_state()
-        if wake_b_followup:
-            threading.Thread(target=self._run_llm_turn, args=("B",), daemon=True).start()
+        if next_hat:
+            threading.Thread(target=self._run_llm_turn, args=(next_hat,), daemon=True).start()
 
     def _enqueue_zeus_notice_locked(self, tag: str, pr: Any) -> None:
         act = pr.action if isinstance(pr.action, dict) else {}
@@ -856,16 +908,21 @@ class CuratorApp:
             self.fsm.director_notes.append(note)
             self.recorder.write("director_note", self.wm.mission_time, note)
             self.log_event("ZEUS", f"Note ({author}): {text}")
-            should_wake = (
+            can_wake = (
                 (self.fsm.mode != "PAUSED")
-                and (not self._llm_busy)
                 and self.llm.is_ready
                 and (not self.llm.in_backoff())
                 and (self.fsm.state not in ("STAGING", "CONCLUDED"))
             )
+            should_wake = can_wake and (not self._llm_busy_a)
             if should_wake:
-                self._llm_busy = True
+                self._llm_busy_a = True
+                self._pending_hat_a_wake = False
+                self._pending_hat_a_urgent = False
                 self.fsm.last_hat_a_call = self.wm.mission_time
+            elif can_wake:
+                self._pending_hat_a_wake = True
+                self._pending_hat_a_urgent = True
         self.broadcast_state()
         if should_wake:
             threading.Thread(target=self._run_llm_turn, args=("A",), daemon=True).start()
@@ -1326,7 +1383,7 @@ def make_handler(app: CuratorApp, role: str = "ui") -> type[BaseHTTPRequestHandl
                     if "hat_b_model" in body:
                         app.llm.hat_b_model = str(body.get("hat_b_model") or "").strip() or "gemini-helium"
                     if "hat_b_thinking" in body:
-                        app.llm.hat_b_thinking_level = str(body.get("hat_b_thinking") or "").strip() or "high"
+                        app.llm.hat_b_thinking_level = str(body.get("hat_b_thinking") or "").strip() or "medium"
                     res = {
                         "ok": True,
                         "model": app.llm.model,
@@ -1385,7 +1442,7 @@ def main() -> int:
     ap.add_argument("--model", default=os.environ.get("CURATOR_MODEL", "gemini-helium"))
     ap.add_argument("--thinking", default=os.environ.get("CURATOR_THINKING", "high"))
     ap.add_argument("--hat-b-model", default=os.environ.get("CURATOR_HAT_B_MODEL", "gemini-helium"))
-    ap.add_argument("--hat-b-thinking", default=os.environ.get("CURATOR_HAT_B_THINKING", "high"))
+    ap.add_argument("--hat-b-thinking", default=os.environ.get("CURATOR_HAT_B_THINKING", "medium"))
     ap.add_argument("--mode", default=os.environ.get("CURATOR_MODE", "SHADOW"))
     ap.add_argument("--token", default=os.environ.get("MCO_CURATOR_TOKEN", ""))
     ap.add_argument("--dry-mock", action="store_true", help="Run deterministic mock brain instead of calling Gemini API")

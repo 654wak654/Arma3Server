@@ -26,6 +26,7 @@ _SAFE_REJECT_PREFIXES = (
     "unknown_order",
     "bad_pos",
     "mortar_group_required",
+    "mortar_no_ammo_type",
     "relay_no_comms:diff_faction",
 )
 
@@ -268,7 +269,7 @@ class CuratorPipeline:
             elif pr.status == "rejected":
                 raw_rsn = str(pr.guardrail_reason or "")
                 safe_rsn = next((p for p in _SAFE_REJECT_PREFIXES if raw_rsn.startswith(p)), None)
-                if safe_rsn is None and self.fsm.mode == "AUTO" and raw_rsn.startswith("order_no_comms"):
+                if safe_rsn is None and self.fsm.mode == "AUTO" and (raw_rsn.startswith("order_no_comms") or pr.sqf_audit == "err:order_no_comms"):
                     safe_rsn = "order_no_comms"
                 if safe_rsn is not None:
                     history.append(_hist_entry(pr, "REJECTED", safe_rsn))
@@ -316,6 +317,8 @@ class CuratorPipeline:
         llm: GeminiCuratorClient,
         *,
         llm_busy: bool = False,
+        llm_busy_a: bool | None = None,
+        llm_busy_b: bool | None = None,
         allow_stand_downs: bool = True,
     ) -> PipelineStepResult:
         """Advance WorldModel -> C2Engine -> CommanderPicture -> CuratorFSM for one telemetry packet."""
@@ -440,22 +443,25 @@ class CuratorPipeline:
 
         wake_a = False
         wake_b = False
+        busy_a = llm_busy if llm_busy_a is None else llm_busy_a
+        busy_b = llm_busy if llm_busy_b is None else llm_busy_b
         if (
             not self.fsm.awaiting_resync
             and self.fsm.mode != "PAUSED"
             and not (self.fsm.mode == "AUTO" and self.fsm.is_zeus_yielding())
-            and not llm_busy
             and llm.is_ready
             and not llm.in_backoff()
         ):
-            wake_a = self.picture.has_orderable_assets() and self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
-            if wake_a and not self.fsm.has_waking_intel(new_intel):
-                cand_payload = self.build_hat_a_payload(llm)
-                cand_digest = self.hat_a_digest(cand_payload)
-                if cand_digest == self.last_hat_a_digest and (self.wm.mission_time - self.last_hat_a_digest_t) < 300.0:
-                    wake_a = False
-                    self.fsm.last_hat_a_call = self.wm.mission_time
-            wake_b = (not wake_a) and self.fsm.should_wake_hat_b(signals, has_urgent_note=False)
+            if not busy_a:
+                wake_a = self.picture.has_orderable_assets() and self.fsm.should_wake_hat_a(new_intel, has_urgent_note=False)
+                if wake_a and not self.fsm.has_waking_intel(new_intel):
+                    cand_payload = self.build_hat_a_payload(llm)
+                    cand_digest = self.hat_a_digest(cand_payload)
+                    if cand_digest == self.last_hat_a_digest and (self.wm.mission_time - self.last_hat_a_digest_t) < 300.0:
+                        wake_a = False
+                        self.fsm.last_hat_a_call = self.wm.mission_time
+            if not busy_b:
+                wake_b = self.fsm.should_wake_hat_b(signals, has_urgent_note=False)
 
         return {
             "signals": signals,

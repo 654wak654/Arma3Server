@@ -133,6 +133,7 @@ class GroupState:
     veh_can_move: bool = True
     veh_can_fire: bool = True
     mortar_ammo: int = -1
+    mortar_types: list[str] = field(default_factory=list)
     leader_cls: str = ""
     leader_rank: str = "PRIVATE"
     waypoints: int = 0
@@ -580,7 +581,8 @@ class WorldModel:
             sid = f"site_{cl[0].gid}"
             start_str = sum(m.start_count for m in cl)
             cur_str = sum(m.combat_effective for m in cl)
-            tier = max((m.tier for m in cl), key=lambda t: tier_rank.get(t, 1))
+            tier_pool = [m for m in cl if m.veh_cat not in ("AIR_SENSOR", "UAV_SENSOR")] or cl
+            tier = max((m.tier for m in tier_pool), key=lambda t: tier_rank.get(t, 1))
 
             prev = prev_sites.get(sid)
             if prev is not None:
@@ -1685,12 +1687,15 @@ class WorldModel:
             existing.veh_can_fire = bool(gd["vgun"])
         if "ma" in gd:
             existing.mortar_ammo = int(gd["ma"])
+        if "mt" in gd and isinstance(gd["mt"], list):
+            existing.mortar_types = [str(x) for x in gd["mt"] if isinstance(x, str)]
         if gd.get("ldr"):
             existing.leader_cls = str(gd["ldr"])
         if gd.get("rnk"):
             existing.leader_rank = str(gd["rnk"])
         if "wp" in gd:
             existing.waypoints = int(gd["wp"])
+        was_qrf = existing.scripted_qrf_active
         if "qt" in gd:
             existing.scripted_qrf_active = bool(gd["qt"])
         if gd.get("orig"):
@@ -1718,6 +1723,8 @@ class WorldModel:
 
         existing.radio_tier = self._classify_radio(existing)
         existing.role = self._classify_role(existing)
+        if was_qrf and not existing.scripted_qrf_active and existing.is_dynamic_spawn:
+            existing.start_pos = list(existing.pos)
         if not existing.initial_duty and self.is_enemy_side(existing.side):
             lt_l = existing.lambs_tactic.lower()
             ut_l = existing.lambs_task.lower()

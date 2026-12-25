@@ -85,6 +85,7 @@ class CommanderIntelItem:
     sender_veh_mob: bool | None = None
     sender_veh_gun: bool | None = None
     sender_mortar_ammo: int | None = None
+    sender_mortar_types: list[str] | None = None
     battle_id: str = ""
     battle_trend: str = ""
     battle_state: str = ""
@@ -393,6 +394,7 @@ class C2Engine:
                                 "vmob": g.veh_can_move,
                                 "vgun": g.veh_can_fire,
                                 "ma": g.mortar_ammo,
+                                "mt": list(g.mortar_types),
                             }
                             for g in alive_with_comms
                         ],
@@ -857,6 +859,7 @@ class C2Engine:
             sender_veh_mob=grp.veh_can_move,
             sender_veh_gun=grp.veh_can_fire,
             sender_mortar_ammo=grp.mortar_ammo,
+            sender_mortar_types=list(grp.mortar_types),
             battle_id=str(rel.meta.get("battle_id", "")) if kind == "battle" else "",
             battle_trend=str(rel.meta.get("trend", "")) if kind == "battle" else "",
             battle_state=str(rel.meta.get("state", "")) if kind == "battle" else "",
@@ -895,6 +898,7 @@ class C2Engine:
             sender_veh_mob=grp.veh_can_move,
             sender_veh_gun=grp.veh_can_fire,
             sender_mortar_ammo=grp.mortar_ammo,
+            sender_mortar_types=list(grp.mortar_types),
         )
 
     def _raise_site_jumpiness(self, site_id: str, level: str) -> None:

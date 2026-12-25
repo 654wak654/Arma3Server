@@ -52,6 +52,7 @@ class BelievedGroup:
     veh_can_move: bool = True
     veh_can_fire: bool = True
     mortar_ammo: int = -1
+    mortar_types: list[str] = field(default_factory=list)
     ordered_pos: list[int] | None = None
     last_report_t: float = 0.0
     last_order_time: float = -999.0
@@ -239,8 +240,11 @@ class CommanderPicture:
                 bg = self.groups[g.gid]
                 bg.site_id = g.site_id
                 if has_comms and g.combat_effective > 0:
+                    bg.role = g.role
+                    bg.is_locked_or_qrf = g.role in ("LOCKED", "SCRIPTED_QRF")
                     bg.believed_eff = g.combat_effective
                     bg.believed_pos = [round(g.pos[0]), round(g.pos[1])]
+                    bg.start_pos = [round(g.start_pos[0]), round(g.start_pos[1])]
                     bg.radio = g.radio_tier
                     bg.tactic = g.lambs_tactic or g.lambs_task or g.behaviour
                     bg.veh = g.veh_cat or g.veh_cls
@@ -250,6 +254,7 @@ class CommanderPicture:
                     bg.veh_can_move = g.veh_can_move
                     bg.veh_can_fire = g.veh_can_fire
                     bg.mortar_ammo = g.mortar_ammo
+                    bg.mortar_types = list(g.mortar_types)
                     bg.ordered_pos = None
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
@@ -288,6 +293,7 @@ class CommanderPicture:
                 veh_can_move=True if (is_resync and not has_comms) else g.veh_can_move,
                 veh_can_fire=True if (is_resync and not has_comms) else g.veh_can_fire,
                 mortar_ammo=-1 if (is_resync and not has_comms) else g.mortar_ammo,
+                mortar_types=[] if (is_resync and not has_comms) else list(g.mortar_types),
                 last_report_t=now,
                 last_order_time=g.last_order_time,
                 status=status,
@@ -381,9 +387,55 @@ class CommanderPicture:
         for g in wm.groups.values():
             if not g.is_dynamic_spawn or not wm.is_enemy_side(g.side):
                 continue
-            if g.gid in self._reported_qrf_gids:
-                continue
             if g.combat_effective <= 0 or not c2.can_receive_order(g):
+                continue
+            if g.gid in self._reported_qrf_gids:
+                bg = self.groups.get(g.gid)
+                if bg is None or bg.role != "SCRIPTED_QRF" or g.role == "SCRIPTED_QRF":
+                    continue
+                old_sid = bg.site_id
+                bg.site_id = g.site_id
+                bg.role = g.role
+                bg.radio = g.radio_tier
+                bg.believed_eff = g.combat_effective
+                bg.believed_pos = [round(g.pos[0]), round(g.pos[1])]
+                bg.start_pos = [round(g.start_pos[0]), round(g.start_pos[1])]
+                bg.veh = g.veh_cat or g.veh_cls
+                bg.veh_cls = g.veh_cls
+                bg.tactic = g.lambs_tactic or g.lambs_task or g.behaviour
+                bg.has_nvg = g.has_nvg
+                bg.has_at = g.has_at
+                bg.veh_can_move = g.veh_can_move
+                bg.veh_can_fire = g.veh_can_fire
+                bg.mortar_ammo = g.mortar_ammo
+                bg.mortar_types = list(g.mortar_types)
+                bg.last_report_t = now
+                bg.status = "ACTIVE"
+                bg.believed_orderable = g.radio_tier in ("SR", "LR")
+                bg.is_locked_or_qrf = g.role in ("LOCKED", "SCRIPTED_QRF")
+                if old_sid != g.site_id:
+                    old_bs = self.sites.get(old_sid)
+                    if old_bs is not None and g.gid in old_bs.gids:
+                        old_bs.gids.remove(g.gid)
+                        old_bs.start_strength = max(0, old_bs.start_strength - bg.start_count)
+                        if old_bs.gids:
+                            self._recompute_site(old_bs)
+                        else:
+                            del self.sites[old_sid]
+                    bs = self._ensure_site(wm, g.site_id, now)
+                    if bs is not None:
+                        sc = wm.sites.get(g.site_id)
+                        if sc is not None:
+                            sc.hq_known = True
+                            sc.missed_checkin_reported = False
+                        bs.checkin_status = "OK"
+                        bs.last_report_t = now
+                        if g.gid not in bs.gids:
+                            bs.gids.append(g.gid)
+                            bs.start_strength += bg.start_count
+                        self._recompute_site(bs)
+                elif old_sid in self.sites:
+                    self._recompute_site(self.sites[old_sid])
                 continue
             self._reported_qrf_gids.add(g.gid)
             if g.origin == "mission":
@@ -407,6 +459,7 @@ class CommanderPicture:
                 veh_can_move=g.veh_can_move,
                 veh_can_fire=g.veh_can_fire,
                 mortar_ammo=g.mortar_ammo,
+                mortar_types=list(g.mortar_types),
                 last_report_t=now,
                 last_order_time=g.last_order_time,
                 status="ACTIVE",
@@ -416,8 +469,7 @@ class CommanderPicture:
             )
             if g.origin == "mission":
                 place = wm.atlas.describe_pos(g.pos[0], g.pos[1]) if wm.atlas else g.site_id
-                v_lbl = g.veh_cat or "infantry"
-                self._record_timeline(now, f"qrf:{g.gid}", f"Reinforcement G{g.gid} ({v_lbl}, {g.combat_effective}) checked in near {place}", dedup_s=60.0)
+                self._record_timeline(now, f"qrf:{place}", f"Reinforcements checked in near {place}", dedup_s=120.0)
             bs = self._ensure_site(wm, g.site_id, now)
             if bs is not None:
                 sc = wm.sites.get(g.site_id)
@@ -476,6 +528,8 @@ class CommanderPicture:
                     bg.veh_can_fire = item.sender_veh_gun
                 if item.sender_mortar_ammo is not None:
                     bg.mortar_ammo = item.sender_mortar_ammo
+                if item.sender_mortar_types is not None:
+                    bg.mortar_types = list(item.sender_mortar_types)
                 bg.last_report_t = now
                 bg.status = "ACTIVE"
                 bg.believed_orderable = bg.radio in ("SR", "LR")
@@ -572,6 +626,7 @@ class CommanderPicture:
                         veh_can_move=bool(r.get("vmob", wg.veh_can_move)),
                         veh_can_fire=bool(r.get("vgun", wg.veh_can_fire)),
                         mortar_ammo=int(r.get("ma", wg.mortar_ammo)),
+                        mortar_types=[str(x) for x in r["mt"]] if isinstance(r.get("mt"), list) else list(wg.mortar_types),
                         last_report_t=now,
                         last_order_time=wg.last_order_time,
                         status="ACTIVE",
@@ -608,6 +663,8 @@ class CommanderPicture:
                         bg.veh_can_fire = bool(r["vgun"])
                     if "ma" in r:
                         bg.mortar_ammo = int(r["ma"])
+                    if isinstance(r.get("mt"), list):
+                        bg.mortar_types = [str(x) for x in r["mt"]]
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
                     bg.believed_orderable = bg.radio in ("SR", "LR")
@@ -915,6 +972,8 @@ class CommanderPicture:
                 }
                 if bg.mortar_ammo >= 0:
                     fs_obj["ammo"] = bg.mortar_ammo
+                if bg.mortar_types:
+                    fs_obj["ammo_types"] = list(bg.mortar_types)
                 if not bg.veh_can_fire:
                     fs_obj["gun_disabled"] = True
                 m_range = None

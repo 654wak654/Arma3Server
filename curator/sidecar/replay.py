@@ -206,7 +206,8 @@ def run_replay(
     decision_stream: list[dict[str, Any]] = []
     recorded_seed: int | None = None
     recorded_mode: str = "SHADOW"
-    busy_until: float = -1.0
+    busy_until_a: float = -1.0
+    busy_until_b: float = -1.0
     sim_action_seq: int = 0
     upsampler: LegacyShotUpsampler | None = None
     upsample_status = "off"
@@ -218,7 +219,7 @@ def run_replay(
             upsample_status = "on"
 
     def _run_hat_turn(hat: str) -> None:
-        nonlocal busy_until, sim_action_seq
+        nonlocal busy_until_a, busy_until_b, sim_action_seq
         snap_id = pipe.wm.snapshot_id
         t_snap = pipe.wm.mission_time
         fsm_st = pipe.fsm.state
@@ -237,7 +238,10 @@ def run_replay(
 
         parsed, latency_ms, usage = llm.decide(hat, payload)
         if not no_llm and latency_ms > 0:
-            busy_until = max(busy_until, t_snap + (latency_ms / 1000.0))
+            if hat == "A":
+                busy_until_a = max(busy_until_a, t_snap + (latency_ms / 1000.0))
+            else:
+                busy_until_b = max(busy_until_b, t_snap + (latency_ms / 1000.0))
         if "error" not in usage:
             created = pipe.materialize_proposals(
                 hat,
@@ -323,7 +327,7 @@ def run_replay(
                 emit("director_note", float(entry.get("t", pipe.wm.mission_time)), data)
                 if (
                     pipe.fsm.state not in ("STAGING", "CONCLUDED")
-                    and pipe.wm.mission_time >= busy_until
+                    and pipe.wm.mission_time >= busy_until_a
                     and llm.is_ready
                     and not llm.in_backoff()
                 ):
@@ -346,8 +350,9 @@ def run_replay(
             if kind == "action_audit":
                 continue
 
-            is_busy = (not no_llm) and (pipe.wm.mission_time < busy_until)
-            res = pipe.step(data, llm, llm_busy=is_busy, allow_stand_downs=True)
+            busy_a = (not no_llm) and (pipe.wm.mission_time < busy_until_a)
+            busy_b = (not no_llm) and (pipe.wm.mission_time < busy_until_b)
+            res = pipe.step(data, llm, llm_busy_a=busy_a, llm_busy_b=busy_b, allow_stand_downs=True)
             for tr in res["transitions"]:
                 emit("fsm_transition", pipe.wm.mission_time, {"transition": tr, "state": pipe.fsm.state})
                 decision_stream.append({"k": "fsm", "t": round(pipe.wm.mission_time, 1), "tr": tr})
@@ -361,10 +366,10 @@ def run_replay(
                 emit("local_react", pipe.wm.mission_time, lr)
                 decision_stream.append({"k": "local_react", "t": round(pipe.wm.mission_time, 1), "gid": lr["group_id"], "reaction": lr["reaction"]})
 
-            # Exact single-hat wake semantics matching live server.py (never both A and B on same packet)
-            hat = "A" if res["wake_a"] else ("B" if res["wake_b"] else "")
-            if hat:
-                _run_hat_turn(hat)
+            if res["wake_a"]:
+                _run_hat_turn("A")
+            if res["wake_b"]:
+                _run_hat_turn("B")
 
     if rec_out is not None:
         rec_out.close()
