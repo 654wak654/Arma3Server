@@ -163,6 +163,7 @@ class GroupState:
     lock_class: str = ""       # derived: "" | explicit | captive | sleeper | hvt | garrison | triggerman | spotter | core | satellite | pinned
     objective_id: str = ""
     objective_role: str = ""   # "core" | "satellite" | ""
+    mission_role: str = ""     # explicit mission tag: "" | "reserve" | "c2_hub"
     last_order_kind: str = ""
 
     @property
@@ -1700,6 +1701,8 @@ class WorldModel:
             existing.scripted_qrf_active = bool(gd["qt"])
         if gd.get("orig"):
             existing.origin = str(gd["orig"])
+        if "mr" in gd:
+            existing.mission_role = str(gd["mr"] or "")
 
         if "k" in gd:
             perceps: list[PerceptionEntry] = []

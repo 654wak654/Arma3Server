@@ -60,6 +60,7 @@ class BelievedGroup:
     believed_orderable: bool = False
     is_locked_or_qrf: bool = False
     lock_class: str = ""
+    mission_role: str = ""
 
 
 @dataclass
@@ -161,6 +162,8 @@ class CommanderPicture:
         """Infer own-side baseline strategic role strictly from baseline OOB & static assets."""
         members = [wm.groups[gid] for gid in gids if gid in wm.groups]
         has_hvt = any(m.lock_class == "hvt" or m.lock_reason == "hvt" for m in members)
+        has_c2_hub = any(m.mission_role == "c2_hub" for m in members)
+        has_explicit_res = any(not m.locked and m.mission_role == "reserve" for m in members)
         has_air = any("AIR_SENSOR" in a for a in site_assets)
         has_mortar = any(m.veh_cat == "STATIC_MORTAR" for m in members)
         has_aa = any(
@@ -175,7 +178,7 @@ class CommanderPicture:
         )
         if has_hvt and has_air:
             return "hq_airbase"
-        if has_hvt:
+        if has_hvt or has_c2_hub:
             return "command_hq"
         if has_air:
             return "airfield_hub"
@@ -188,7 +191,7 @@ class CommanderPicture:
             not m.locked and m.veh_cat in ("ARMORED_LR", "ARMED_TECH", "TRANSPORT")
             for m in members
         )
-        if mob_eff >= 6 or (mob_eff >= 4 and has_mob_veh):
+        if has_explicit_res or mob_eff >= 6 or (mob_eff >= 4 and has_mob_veh):
             return "mobile_reserve"
         return "outpost"
 
@@ -259,6 +262,7 @@ class CommanderPicture:
                     bg.last_report_t = now
                     bg.status = "ACTIVE"
                     bg.believed_orderable = g.radio_tier in ("SR", "LR")
+                    bg.mission_role = g.mission_role
                 continue
 
             # Initial scan baseline (or resync discovery): silent groups start at baseline start OOB
@@ -300,6 +304,7 @@ class CommanderPicture:
                 believed_orderable=has_comms and (g.radio_tier in ("SR", "LR")),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
                 lock_class=g.lock_class,
+                mission_role=g.mission_role,
             )
 
         for sid, sc in wm.sites.items():
@@ -413,6 +418,7 @@ class CommanderPicture:
                 bg.status = "ACTIVE"
                 bg.believed_orderable = g.radio_tier in ("SR", "LR")
                 bg.is_locked_or_qrf = g.role in ("LOCKED", "SCRIPTED_QRF")
+                bg.mission_role = g.mission_role
                 if old_sid != g.site_id:
                     old_bs = self.sites.get(old_sid)
                     if old_bs is not None and g.gid in old_bs.gids:
@@ -466,6 +472,7 @@ class CommanderPicture:
                 believed_orderable=g.radio_tier in ("SR", "LR"),
                 is_locked_or_qrf=g.role in ("LOCKED", "SCRIPTED_QRF"),
                 lock_class=g.lock_class,
+                mission_role=g.mission_role,
             )
             if g.origin == "mission":
                 place = wm.atlas.describe_pos(g.pos[0], g.pos[1]) if wm.atlas else g.site_id
@@ -1010,6 +1017,8 @@ class CommanderPicture:
             }
             if bg.has_at:
                 g_obj["at"] = True
+            if bg.mission_role:
+                g_obj["mission_role"] = bg.mission_role
             if bg.veh_cls and not bg.veh_can_move:
                 g_obj["veh_immobile"] = True
             if bg.veh_cls and not bg.veh_can_fire:

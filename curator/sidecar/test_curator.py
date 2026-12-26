@@ -3912,6 +3912,88 @@ class TestCuratorRemediation(unittest.TestCase):
         while time.monotonic() < deadline and app._llm_busy:
             time.sleep(0.01)
 
+    def test_43_mission_role_reserve_and_c2_hub(self) -> None:
+        """Verify explicit mission_role ('reserve' / 'c2_hub') tagging surfaces cleanly in site roles & Hat A."""
+        llm = GeminiCuratorClient(dry_mock=True)
+        pipe = CuratorPipeline(self.catalog, seed=43, mode="SHADOW")
+        pipe.reset_for_epoch("ep_43", world="Altis", seed=43)
+
+        pipe.step(
+            {
+                "k": "scan_meta",
+                "t": 100.0,
+                "ep": "ep_43",
+                "resync": False,
+                "world": "Altis",
+                "worldSize": 30720,
+                "mission": "CO33_MCo_Base",
+                "opName": "Test43",
+                "run_id": 43,
+                "has_mco_op": True,
+                "base_pos": [20793, 7249],
+                "meta": {"epoch": "ep_43", "opStartTime": 100.0, "ambientSpawns": 0, "roster": {}},
+                "markers": [],
+                "tasks": [],
+                "defaults": {"slice_b": {"mr": "", "lk": False, "lkr": "", "lrp": False, "srr": True, "vr": False}},
+            },
+            llm,
+        )
+        pipe.step(
+            {
+                "k": "scan_groups",
+                "t": 101.0,
+                "ep": "ep_43",
+                "g": [
+                    {
+                        "gid": 1,
+                        "sd": "EAST",
+                        "fac": "CUP_O_SLA",
+                        "fcoef": 1.0,
+                        "n": 4,
+                        "p": [14000, 16000, 20],
+                        "dir": 0,
+                        "b": "AWARE",
+                        "lk": False,
+                        "lrp": True,
+                        "srr": True,
+                        "mr": "reserve",
+                        "ldr": "CUP_O_sla_Soldier_SL",
+                        "wp": 1,
+                    },
+                    {
+                        "gid": 2,
+                        "sd": "EAST",
+                        "fac": "CUP_O_SLA",
+                        "fcoef": 1.0,
+                        "n": 3,
+                        "p": [16500, 17200, 25],
+                        "dir": 0,
+                        "b": "AWARE",
+                        "lk": False,
+                        "lrp": True,
+                        "srr": True,
+                        "mr": "c2_hub",
+                        "ldr": "CUP_O_sla_Officer",
+                        "wp": 1,
+                    },
+                ],
+            },
+            llm,
+        )
+        pipe.step({"k": "scan_done", "t": 102.0, "ep": "ep_43", "resync": False}, llm)
+
+        self.assertEqual(pipe.wm.groups[1].mission_role, "reserve")
+        self.assertEqual(pipe.wm.groups[2].mission_role, "c2_hub")
+        res_sid = pipe.wm.groups[1].site_id
+        hub_sid = pipe.wm.groups[2].site_id
+        self.assertEqual(pipe.picture.sites[res_sid].site_role, "mobile_reserve")
+        self.assertEqual(pipe.picture.sites[hub_sid].site_role, "command_hq")
+
+        hat_a = pipe.build_hat_a_payload(llm)
+        by_gid = {g["gid"]: g for g in hat_a["available_groups"]}
+        self.assertEqual(by_gid[1].get("mission_role"), "reserve")
+        self.assertEqual(by_gid[2].get("mission_role"), "c2_hub")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

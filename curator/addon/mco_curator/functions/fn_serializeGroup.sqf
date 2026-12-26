@@ -215,7 +215,8 @@ private _row = createHashMapFromArray [
     ["rnk", rank _ldr],
     ["wp", count (waypoints _grp)],
     ["qt", _qrfTransit],
-    ["orig", _grp getVariable ["mco_curator_origin", "mission"]]
+    ["orig", _grp getVariable ["mco_curator_origin", "mission"]],
+    ["mr", _grp getVariable ["mco_curator_role", ""]]
 ];
 if (_inVeh) then { _row set ["vid", netId _v]; };
 if (abs _vx >= 0.2 || { abs _vy >= 0.2 }) then { _row set ["v", [_vx, _vy]]; };

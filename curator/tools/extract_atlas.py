@@ -420,9 +420,81 @@ def extract_landcover(bridge: BridgeClient, world_size: int, nx: int, ny: int, s
     return lc_step, lc_nx, lc_ny, bytes(trees), bytes(houses)
 
 
-def extract_buildings(bridge: BridgeClient, land_tiles: list[tuple[int, int]]) -> tuple[int, bytes]:
-    print(f"[6/8] Extracting rotated building footprints over {len(land_tiles)} land tiles...", flush=True)
+ICONIC_STRUCT_TOKENS: tuple[str, ...] = (
+    "wreck",
+    "ship",
+    "crane",
+    "dome",
+    "castle",
+    "stadium",
+    "lighthouse",
+    "radar",
+    "spp_",
+    "dp_",
+    "factory",
+    "hangar",
+    "pier",
+    "quay",
+    "jetty",
+    "dam",
+    "reservoir",
+    "silo",
+    "hospital",
+    "church",
+    "airport",
+    "bunker",
+    "fortress",
+    "heliport",
+    "temple",
+    "mine",
+    "quarry",
+    "amphitheater",
+    "gh_",
+    "hotel",
+    "research",
+    "miloffices",
+    "barracks",
+    "cargo_tower",
+    "cargo_hq",
+    "solar",
+    "smokestack",
+    "substation",
+    "transformer",
+    "tank_big",
+    "tanks",
+)
+
+SKIP_STRUCT_TOKENS: tuple[str, ...] = (
+    "wall_",
+    "fence",
+    "wire",
+    "lamp",
+    "pole",
+    "sign_",
+    "bench_",
+    "garbage",
+    "junk",
+    "runway_edgelight",
+    "runway_papi",
+    "runway_beton",
+    "runway_main",
+    "sidewalk",
+    "curb",
+    "railing",
+    "hedge",
+    "grave_",
+    "tomb",
+)
+
+
+def extract_buildings(
+    bridge: BridgeClient,
+    world_size: int,
+    land_tiles: list[tuple[int, int]],
+) -> tuple[int, bytes, dict[str, Any]]:
+    print(f"[6/8] Extracting rotated building footprints + unique set-pieces over {len(land_tiles)} land tiles...", flush=True)
     seen: dict[str, tuple[int, int, int, int, int, int]] = {}
+    raw_structs: dict[str, tuple[str, int, int, int, int, int, int, int]] = {}
     t0 = time.time()
     tiles_per_batch = 8
     for b in range(0, len(land_tiles), tiles_per_batch):
@@ -430,8 +502,11 @@ def extract_buildings(bridge: BridgeClient, land_tiles: list[tuple[int, int]]) -
         centers_sqf = "[" + ",".join(f"[{cx},{cy},0]" for cx, cy in chunk) + "]"
         sqf = f"""
         private _seen = createHashMap;
+        private _seenEx = createHashMap;
         private _out = [];
+        private _outEx = [];
         private _types = ["HOUSE", "BUILDING", "CHURCH", "CHAPEL", "FUELSTATION", "HOSPITAL", "FORTRESS", "BUNKER", "RUIN", "QUAY"];
+        private _exTypes = ["SHIPWRECK", "LIGHTHOUSE", "WATERTOWER", "VIEW-TOWER", "TRANSMITTER", "STACK", "POWERSOLAR", "POWERWIND"];
         {{
             private _objs = nearestTerrainObjects [_x, _types, 720, false, true];
             {{
@@ -444,10 +519,13 @@ def extract_buildings(bridge: BridgeClient, land_tiles: list[tuple[int, int]]) -
                     private _l = round (((_b1 select 1) - (_b0 select 1)) max 0);
                     if (_w >= 3 || {{ _l >= 3 }}) then {{
                         private _p = getPosATL _x;
+                        private _pz = round ((getPosASL _x) select 2);
                         private _px = (round (_p select 0)) max 0 min 65535;
                         private _py = (round (_p select 1)) max 0 min 65535;
-                        private _d = (((round (getDir _x)) mod 180) + 180) mod 180;
-                        private _cl = toLowerANSI (typeOf _x);
+                        private _d360 = (((round (getDir _x)) mod 360) + 360) mod 360;
+                        private _d = _d360 mod 180;
+                        private _rawCls = typeOf _x;
+                        private _cl = toLowerANSI _rawCls;
                         private _kd = 0;
                         if ("bunker" in _cl || {{ "barracks" in _cl }} || {{ "cargo_hq" in _cl }} || {{ "cargo_house" in _cl }} || {{ "cargo_patrol" in _cl }} || {{ "cargo_tower" in _cl }} || {{ "miloffices" in _cl }} || {{ "radar" in _cl }} || {{ "fortress" in _cl }}) then {{
                             _kd = 1;
@@ -464,26 +542,123 @@ def extract_buildings(bridge: BridgeClient, land_tiles: list[tuple[int, int]]) -
                                 }};
                             }};
                         }};
-                        _out pushBack [_id, _px, _py, (_w max 2 min 250), (_l max 2 min 250), _d, _kd];
+                        private _bp = if (_rawCls != "") then {{ count (_x buildingPos -1) }} else {{ 0 }};
+                        _out pushBack [_id, _px, _py, (_w max 2 min 250), (_l max 2 min 250), _d, _kd, _rawCls, _pz, _d360, _bp];
                     }};
                 }};
             }} forEach _objs;
+            private _exObjs = nearestTerrainObjects [_x, _exTypes, 720, false, true];
+            {{
+                private _id = str _x;
+                if (!(_id in _seen) && {{ !(_id in _seenEx) }}) then {{
+                    _seenEx set [_id, true];
+                    private _rawCls = typeOf _x;
+                    if (_rawCls != "") then {{
+                        private _bb = boundingBoxReal _x;
+                        _bb params ["_b0", "_b1"];
+                        private _w = round (((_b1 select 0) - (_b0 select 0)) max 0);
+                        private _l = round (((_b1 select 1) - (_b0 select 1)) max 0);
+                        if (_w >= 3 || {{ _l >= 3 }}) then {{
+                            private _p = getPosASL _x;
+                            private _px = (round (_p select 0)) max 0 min 65535;
+                            private _py = (round (_p select 1)) max 0 min 65535;
+                            private _pz = round (_p select 2);
+                            private _d360 = (((round (getDir _x)) mod 360) + 360) mod 360;
+                            private _bp = count (_x buildingPos -1);
+                            _outEx pushBack [_id, _rawCls, _px, _py, _pz, (_w max 2 min 250), (_l max 2 min 250), _d360, _bp];
+                        }};
+                    }};
+                }};
+            }} forEach _exObjs;
         }} forEach {centers_sqf};
-        toJSON _out
+        toJSON [_out, _outEx]
         """
-        rows = bridge.exec_json(sqf, timeout_ms=45000)
-        for oid, bx, by, bw, bl, bd, bkind in rows:
+        rows, ex_rows = bridge.exec_json(sqf, timeout_ms=45000)
+        for oid, bx, by, bw, bl, bd, bkind, raw_cls, bz, d360, bpos in rows:
             if oid not in seen:
                 seen[oid] = (int(bx), int(by), int(bw), int(bl), int(bd), int(bkind))
+            if raw_cls and oid not in raw_structs:
+                raw_structs[oid] = (str(raw_cls), int(bx), int(by), int(bz), int(bw), int(bl), int(d360), int(bpos))
+        for oid, raw_cls, bx, by, bz, bw, bl, d360, bpos in ex_rows:
+            if raw_cls and oid not in raw_structs:
+                raw_structs[oid] = (str(raw_cls), int(bx), int(by), int(bz), int(bw), int(bl), int(d360), int(bpos))
         if (b // tiles_per_batch) % 10 == 0 or b + tiles_per_batch >= len(land_tiles):
             print(f"    tiles {min(b + tiles_per_batch, len(land_tiles))}/{len(land_tiles)} -> {len(seen)} buildings ({time.time() - t0:.1f}s)", flush=True)
+
+    # Catch offshore shipwrecks beyond land tile radii in one island-wide query
+    mid = world_size / 2.0
+    rad = math.ceil(world_size * 0.75)
+    wreck_sqf = f"""
+    private _out = [];
+    {{
+        private _rawCls = typeOf _x;
+        if (_rawCls != "") then {{
+            private _bb = boundingBoxReal _x;
+            _bb params ["_b0", "_b1"];
+            private _w = round (((_b1 select 0) - (_b0 select 0)) max 0);
+            private _l = round (((_b1 select 1) - (_b0 select 1)) max 0);
+            private _p = getPosASL _x;
+            private _d360 = (((round (getDir _x)) mod 360) + 360) mod 360;
+            _out pushBack [str _x, _rawCls, (round (_p select 0)) max 0 min 65535, (round (_p select 1)) max 0 min 65535, round (_p select 2), (_w max 2 min 250), (_l max 2 min 250), _d360, count (_x buildingPos -1)];
+        }};
+    }} forEach (nearestTerrainObjects [[{mid}, {mid}, 0], ["SHIPWRECK"], {rad}, false, true]);
+    toJSON _out
+    """
+    for oid, raw_cls, bx, by, bz, bw, bl, d360, bpos in bridge.exec_json(wreck_sqf, timeout_ms=25000):
+        if raw_cls and oid not in raw_structs:
+            raw_structs[oid] = (str(raw_cls), int(bx), int(by), int(bz), int(bw), int(bl), int(d360), int(bpos))
 
     ordered = sorted(seen.values(), key=lambda r: (r[1] >> 8, r[0] >> 8, r[0], r[1]))
     buf = bytearray(len(ordered) * 8)
     for i, (bx, by, bw, bl, bd, bkind) in enumerate(ordered):
         struct.pack_into("<HHBBBB", buf, i * 8, bx, by, bw, bl, bd, bkind)
-    print(f"    packed {len(ordered)} buildings ({len(buf):,} bytes raw)", flush=True)
-    return len(ordered), bytes(buf)
+
+    # Build compact unique_structures table (rare classes < 25 instances or iconic set-pieces)
+    cls_counts: dict[str, int] = {}
+    for row in raw_structs.values():
+        cls_counts[row[0]] = cls_counts.get(row[0], 0) + 1
+
+    kept_classes: set[str] = set()
+    for cls_name, cnt in cls_counts.items():
+        cl = cls_name.lower()
+        if any(tok in cl for tok in SKIP_STRUCT_TOKENS):
+            continue
+        if cnt < 25 or any(tok in cl for tok in ICONIC_STRUCT_TOKENS):
+            kept_classes.add(cls_name)
+
+    kept_rows = [
+        r
+        for r in raw_structs.values()
+        if r[0] in kept_classes
+        and (max(r[4], r[5]) >= 4 or r[7] >= 2 or any(tok in r[0].lower() for tok in ("wreck", "lighthouse", "radar", "crane", "bunker", "tower")))
+    ]
+    used_classes = sorted({r[0] for r in kept_rows})
+    disp_names: dict[str, str] = {}
+    if used_classes:
+        cls_list_sqf = json.dumps(used_classes)
+        dn_sqf = f"""
+        private _out = [];
+        {{
+            _out pushBack [_x, getText (configFile >> "CfgVehicles" >> _x >> "displayName")];
+        }} forEach {cls_list_sqf};
+        toJSON _out
+        """
+        for cn, dn in bridge.exec_json(dn_sqf, timeout_ms=25000):
+            disp_names[str(cn)] = str(dn or "")
+
+    cls_index = {cn: idx for idx, cn in enumerate(used_classes)}
+    unique_classes = [[cn, disp_names.get(cn, ""), cls_counts.get(cn, 0)] for cn in used_classes]
+    unique_items = sorted(
+        [[cls_index[r[0]], r[1], r[2], r[3], r[4], r[5], r[6], r[7]] for r in kept_rows],
+        key=lambda item: (item[0], item[1], item[2]),
+    )
+    unique_structures: dict[str, Any] = {"classes": unique_classes, "items": unique_items}
+    print(
+        f"    packed {len(ordered)} buildings ({len(buf):,} bytes raw), "
+        f"{len(unique_items)} unique set-piece structures across {len(unique_classes)} classes",
+        flush=True,
+    )
+    return len(ordered), bytes(buf), unique_structures
 
 
 def extract_forest_grid(
@@ -785,7 +960,7 @@ def main() -> int:
         roads, bridges, land_tiles = extract_roads(bridge, world_size, nx, ny, step, elev)
         landmarks = extract_landmarks(bridge, land_tiles)
         lc_step, lc_nx, lc_ny, trees_bytes, houses_bytes = extract_landcover(bridge, world_size, nx, ny, step, elev)
-        bldg_count, bldg_bytes = extract_buildings(bridge, land_tiles)
+        bldg_count, bldg_bytes, unique_structures = extract_buildings(bridge, world_size, land_tiles)
         forest_bytes = extract_forest_grid(bridge, nx, ny, step, land_tiles)
 
         elev_arr = array.array("h", elev)
@@ -813,6 +988,7 @@ def main() -> int:
                 "format": "HHBBBB",
                 "data_b64": base64.b64encode(bldg_bytes).decode("ascii"),
             },
+            "unique_structures": unique_structures,
             "landcover": {
                 "step": lc_step,
                 "nx": lc_nx,
